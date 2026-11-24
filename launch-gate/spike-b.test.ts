@@ -129,14 +129,28 @@ async function pollRequest(
   }
 }
 
-/** The newest request row for this caller above `afterId` — how a turn whose POST is
- *  still in flight is located without depending on stream buffering. */
-async function pollForNewRequest(afterId: number, deadlineMs: number, label: string): Promise<RequestRow> {
+/** The first CHAT request row for this caller above `afterId` — how a turn whose POST
+ *  is still in flight is located without depending on stream buffering.
+ *
+ *  `kind = 'chat'` is load-bearing: a finished turn's detached title job writes a
+ *  `kind = 'title'` row shortly AFTER its claim is released, so it can land above
+ *  `afterId` before the turn under test claims. Matching it made B(c) SIGKILL the app
+ *  before the crash turn existed (root-caused from captured app logs, N0 REV 23).
+ *  `threadId`, when given, pins the row to the thread the turn was posted to. */
+async function pollForNewRequest(
+  afterId: number,
+  deadlineMs: number,
+  label: string,
+  threadId?: string,
+): Promise<RequestRow> {
   const until = Date.now() + deadlineMs;
+  const threadClause = threadId === undefined ? "" : " AND threadId = ?";
+  const params: Array<number | string> =
+    threadId === undefined ? [afterId, MEMBER_A.userId] : [afterId, MEMBER_A.userId, threadId];
   for (;;) {
     const rows = await oracleQuery<RequestRow>(
-      `SELECT ${REQUEST_COLUMNS} FROM assistant_requests WHERE id > ? AND userId = ? ORDER BY id LIMIT 1`,
-      [afterId, MEMBER_A.userId],
+      `SELECT ${REQUEST_COLUMNS} FROM assistant_requests WHERE id > ? AND userId = ? AND kind = 'chat'${threadClause} ORDER BY id LIMIT 1`,
+      params,
     );
     if (rows.length === 1) return rows[0];
     if (Date.now() > until) {
@@ -470,7 +484,7 @@ describe("SPIKE B(c) — the crash path: SIGKILL, restart, lease, fence", () => 
       () => undefined,
       () => undefined,
     );
-    crashed = await pollForNewRequest(before, 20_000, "B(c) crash claim");
+    crashed = await pollForNewRequest(before, 20_000, "B(c) crash claim", threadId);
     expect(crashed.status).toBe("running");
 
     const { pgid } = readState().processes.app;
