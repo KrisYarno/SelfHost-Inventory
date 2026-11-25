@@ -50,11 +50,18 @@ const WooCommerceBillingSchema = z.object({
   email: z.string().optional().nullable(),
 });
 
+// display_key/display_value are WooCommerce's DISPLAY COPIES of the meta entry.
+// When a plugin stores an array on a line item, display_value arrives as a JSON
+// object or array (prod, 2026-11-24: "Expected string, received object" at
+// line_items[n].meta_data[m].display_value). A string-only schema rejected the
+// WHOLE order for one meta row, skipping it on the sync and answering the
+// webhook 400. They are typed unknown, like `value`; the only reader
+// (normalizeLineItem's variant-name fallback) already uses string values only.
 const WooCommerceLineItemMetaSchema = z.object({
   key: z.string(),
   value: z.unknown(),
-  display_key: z.string().optional(),
-  display_value: z.string().optional(),
+  display_key: z.unknown().optional(),
+  display_value: z.unknown().optional(),
 }).passthrough();
 
 const WooCommerceLineItemSchema = z.object({
