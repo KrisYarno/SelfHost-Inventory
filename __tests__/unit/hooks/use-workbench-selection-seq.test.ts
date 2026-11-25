@@ -52,6 +52,7 @@ const store = () => useWorkbench.getState();
 
 beforeEach(() => {
   store().clearOrder();
+  useWorkbench.setState({ orderSource: "manual" });
   store().clearQueue();
 });
 
@@ -110,5 +111,41 @@ describe("FR2-1 — selectionSeq moves with every new selection", () => {
     store().addToQueue("Q-1");
     store().removeFromQueue(0);
     expect(seq()).toBe(before);
+  });
+});
+
+describe("F3 S1 (plan M2-1) — beginOpen: an open is a new selection from the tap", () => {
+  it("bumps it by one and returns the new generation", () => {
+    store().selectExternalOrder(ORDER, ROWS, 1);
+    const before = seq();
+    const returned = store().beginOpen();
+    expect(returned).toBe(before + 1);
+    expect(seq()).toBe(returned);
+  });
+
+  it("each open gets its own generation", () => {
+    const first = store().beginOpen();
+    const second = store().beginOpen();
+    expect(second).toBe(first + 1);
+  });
+
+  it("puts the cart in store mode, from Manual", () => {
+    expect(store().orderSource).toBe("manual");
+    store().beginOpen();
+    expect(store().orderSource).toBe("wc-order");
+  });
+
+  it("does NOT clear the cart: the order, its lines, its skipped lines and the reference stay until the build replaces them", () => {
+    store().selectExternalOrder(ORDER, ROWS, 1);
+    store().addItem({ id: 777, name: "Manual Vial", currentQuantity: 9 } as unknown as ProductWithQuantity, 1, "manual");
+    const { selectionSeq: before, ...rest } = store();
+    store().beginOpen();
+    const { selectionSeq: after, ...restAfter } = store();
+    expect(after).toBe(before + 1);
+    expect(restAfter).toEqual(rest);
+    expect(restAfter.orderItems).toBe(rest.orderItems);
+    expect(restAfter.selectedExternalOrder).toBe(rest.selectedExternalOrder);
+    expect(restAfter.unmappedExternalItems).toBe(rest.unmappedExternalItems);
+    expect(restAfter.orderReference).toBe("9001");
   });
 });

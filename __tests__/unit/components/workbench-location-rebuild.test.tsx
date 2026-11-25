@@ -82,7 +82,7 @@ jest.mock("@/components/workbench/order-queue", () => ({ OrderQueue: () => null 
 jest.mock("@/components/products/product-map-dialog", () => ({ ProductMapDialog: () => null }));
 
 type SelectorProps = {
-  onOrderSelected: (order: unknown) => void;
+  onOrderSelected: (orderId: string, orderNumber: string) => void;
   stockLoading?: boolean;
 };
 let selectorProps: SelectorProps | null;
@@ -107,6 +107,7 @@ import WorkbenchPage from "@/app/(app)/workbench/page";
 import { useWorkbench } from "@/hooks/use-workbench";
 import type { ExternalOrder } from "@/types/external-orders";
 import type { ProductWithQuantity } from "@/types/product";
+import { makeQueueOrderReply } from "../../fixtures/workbench-queue";
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -176,6 +177,7 @@ let fetchMock: jest.Mock;
 let freshOrder: ExternalOrder;
 
 const orderFetches = () => fetchMock.mock.calls.filter((call) => String(call[0]) === ORDER_URL);
+const queueFetches = () => fetchMock.mock.calls.filter((call) => String(call[0]).startsWith("/api/workbench/queue"));
 
 function renderPage() {
   const queryClient = new QueryClient({
@@ -213,12 +215,18 @@ beforeEach(() => {
     if (String(url) === ORDER_URL) {
       return { ok: true, json: async () => freshOrder } as unknown as Response;
     }
+    if (String(url).startsWith("/api/workbench/queue?orderId=")) {
+      const orderId = new URL(String(url), "http://x").searchParams.get("orderId") ?? "";
+      return { ok: true, json: async () => makeQueueOrderReply({ id: orderId }) } as unknown as Response;
+    }
     return { ok: true, json: async () => ({}) } as unknown as Response;
   });
   global.fetch = fetchMock as unknown as typeof fetch;
   act(() => {
     useWorkbench.getState().clearOrder();
+    useWorkbench.setState({ orderSource: "manual" });
   });
+  localStorage.clear();
 });
 
 afterAll(() => setWidth(1024));
@@ -377,9 +385,12 @@ describe("F0-1 (e) — selection is blocked until this location's stock is here"
 
     expect(selectorProps?.stockLoading).toBe(true);
     act(() => {
-      selectorProps!.onOrderSelected(makeOrder([LINE]));
+      selectorProps!.onOrderSelected(freshOrder.id, freshOrder.orderNumber);
     });
     expect(useWorkbench.getState().selectedExternalOrder).toBeNull();
+    expect(orderFetches()).toHaveLength(0);
+    expect(queueFetches()).toHaveLength(0);
+    expect(screen.queryByText(/^Opening #/)).toBeNull();
   });
 
   it("on the first load the selector waits too", () => {
@@ -391,15 +402,16 @@ describe("F0-1 (e) — selection is blocked until this location's stock is here"
     expect(selectorProps?.stockLoading).toBe(true);
   });
 
-  it("once the rows have arrived, a selection builds from them", () => {
+  it("once the rows have arrived, a selection builds from them", async () => {
     const { rerender } = renderPage();
     switchToOverflow(rerender);
     overflowArrives(rerender);
 
     expect(selectorProps?.stockLoading).toBe(false);
     act(() => {
-      selectorProps!.onOrderSelected(makeOrder([LINE]));
+      selectorProps!.onOrderSelected(freshOrder.id, freshOrder.orderNumber);
     });
+    await waitFor(() => expect(useWorkbench.getState().selectedExternalOrder?.orderNumber).toBe("9001"));
     const state = useWorkbench.getState();
     expect(state.selectedExternalOrder?.orderNumber).toBe("9001");
     // Built from Overflow's rows, where there is none of it.

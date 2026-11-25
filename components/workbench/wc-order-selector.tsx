@@ -16,7 +16,6 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { noLocationSentence, type LocationListState } from "@/lib/locations/no-location-sentence";
-import type { ExternalOrder } from "@/types/external-orders";
 import type { SelectedExternalOrder } from "@/types/workbench";
 
 // Facelift F3 S1 (plan M1-2): the sentence moved to
@@ -29,7 +28,12 @@ export { noLocationSentence };
 // ---------------------------------------------------------------------------
 
 interface WCOrderSelectorProps {
-  onOrderSelected: (order: ExternalOrder) => void;
+  /**
+   * Facelift F3 S1 (plan M2-2): the page opens the order by id. It reads the
+   * order itself (and its deduction), so the list row is never the build's
+   * source.
+   */
+  onOrderSelected: (orderId: string, orderNumber: string) => void;
   selectedOrder: SelectedExternalOrder | null;
   onClear: () => void;
   /**
@@ -251,7 +255,7 @@ export function WCOrderSelector({
             return (
               <button
                 key={order.id}
-                onClick={() => onOrderSelected(order)}
+                onClick={() => onOrderSelected(order.id, order.orderNumber)}
                 disabled={noLocation || stockLoading || stockFailed}
                 className={cn(
                   "flex w-full items-center justify-between gap-2 rounded-lg",

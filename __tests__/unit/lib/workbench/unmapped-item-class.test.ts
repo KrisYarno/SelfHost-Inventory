@@ -57,7 +57,9 @@ beforeEach(() => {
   jest.clearAllMocks();
   act(() => {
     useWorkbench.getState().clearOrder();
+    useWorkbench.setState({ orderSource: "manual" });
   });
+  localStorage.clear();
 });
 
 it("stamps the structural class on all three push sites", () => {

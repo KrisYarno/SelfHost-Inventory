@@ -1,6 +1,7 @@
 import { ProductWithQuantity } from "./product";
 import type { ExternalOrder } from "./external-orders";
 import type { SkippedLineClass } from "@/lib/workbench/skipped-lines";
+import type { OrderDeduction } from "@/lib/reconciliation/order-deduction-state";
 
 // Order item represents a product in the current order
 export interface OrderItem {
@@ -33,6 +34,17 @@ export interface SelectedExternalOrder {
   // were not known to be any one location's.
   builtAtLocationId: number | null;
   builtCartCount: number;
+  // Facelift F3 S1 (plan M2-1): what the build read about the order, captured
+  // at the open and again at every rebuild, for the status gates and the
+  // completion dialog's acknowledgements. `status` is the internal status and
+  // `storeName` the integration's name, both from the detail read; `deduction`
+  // is the queue's answer for this order, or the unknown deduction when that
+  // read failed (never "nothing deducted"). Optional: a build that read none
+  // of them still type-checks, and an absent deduction is not a clear one.
+  status?: string;
+  nativeStatus?: string | null;
+  storeName?: string;
+  deduction?: OrderDeduction;
 }
 
 // Unmapped item from a WC order that couldn't be added to the cart.
@@ -111,11 +123,17 @@ export interface WorkbenchState {
   selectExternalOrder: (
     order: ExternalOrder,
     products: ProductWithQuantity[],
-    locationId: number | null
+    locationId: number | null,
+    deduction?: OrderDeduction
   ) => void;
   clearExternalOrder: () => void;
   // FR2-1: bumps `selectionSeq` alone, so every order read in flight is stale.
   invalidateInFlightReads: () => void;
+  // Facelift F3 S1 (plan M2-1): a store order's open begins. Bumps
+  // `selectionSeq` (every read in flight is stale), puts the cart in store
+  // mode, and returns the new generation the open's reads are scoped to. The
+  // cart is NOT cleared: the build that lands replaces it.
+  beginOpen: () => number;
 
   // Computed values
   getTotalItems: () => number;

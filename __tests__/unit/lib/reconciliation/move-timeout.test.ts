@@ -16,6 +16,7 @@ import {
   isMoveRefusal,
   moveAbortSignal,
   moveUnanswered,
+  timeoutSignal,
   MOVE_TIMEOUT_MS,
   MOVE_UNANSWERED_SENTENCE,
 } from '@/lib/reconciliation/move-timeout';
@@ -67,6 +68,28 @@ describe('moveAbortSignal — the clock, GUARDED', () => {
   it('returns undefined — never throws — where AbortSignal.timeout is absent', () => {
     delete (AbortSignal as unknown as { timeout?: typeof original }).timeout;
     expect(moveAbortSignal()).toBeUndefined();
+  });
+});
+
+describe('timeoutSignal — the same guard at a caller-chosen clock (F3 S1 M2, ruling D1)', () => {
+  const original = AbortSignal.timeout;
+  afterEach(() => {
+    (AbortSignal as unknown as { timeout?: typeof original }).timeout = original;
+  });
+  it('asks AbortSignal.timeout for exactly the given ms', () => {
+    const spy = jest.spyOn(AbortSignal, 'timeout');
+    timeoutSignal(15_000);
+    expect(spy).toHaveBeenCalledWith(15_000);
+    spy.mockRestore();
+  });
+  it('returns undefined — never throws — where AbortSignal.timeout is absent', () => {
+    delete (AbortSignal as unknown as { timeout?: typeof original }).timeout;
+    expect(timeoutSignal(15_000)).toBeUndefined();
+  });
+  it('the workbench page reads orders at 15 s through it', () => {
+    const src = readFileSync(join(process.cwd(), 'app/(app)/workbench/page.tsx'), 'utf8');
+    expect(src).toMatch(/timeoutSignal\(ORDER_READ_TIMEOUT_MS\)/);
+    expect(src).toMatch(/const ORDER_READ_TIMEOUT_MS = 15_000;/);
   });
 });
 

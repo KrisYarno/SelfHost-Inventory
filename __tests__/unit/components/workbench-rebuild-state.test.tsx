@@ -71,7 +71,7 @@ jest.mock("@/components/workbench/order-queue", () => ({ OrderQueue: () => null 
 jest.mock("@/components/products/product-map-dialog", () => ({ ProductMapDialog: () => null }));
 
 type SelectorProps = {
-  onOrderSelected: (order: unknown) => void;
+  onOrderSelected: (orderId: string, orderNumber: string) => void;
   onClear: () => void;
   stockLoading?: boolean;
   stockFailed?: boolean;
@@ -109,6 +109,7 @@ import { useWorkbench } from "@/hooks/use-workbench";
 import type { ExternalOrder } from "@/types/external-orders";
 import type { ProductWithQuantity } from "@/types/product";
 import { queryClient as appQueryClient } from "@/lib/query-client";
+import { makeQueueOrderReply } from "../../fixtures/workbench-queue";
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -200,6 +201,7 @@ const stockFetches = (locationId: number) =>
   );
 const orderFetches = (id = "ord-x") =>
   fetchMock.mock.calls.filter(([u]) => String(u) === `/api/orders/external/${id}`);
+const queueFetches = () => fetchMock.mock.calls.filter(([u]) => String(u).startsWith("/api/workbench/queue"));
 
 let qc: QueryClient;
 const newClient = () => new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -260,12 +262,17 @@ beforeEach(() => {
     if (url.pathname.startsWith("/api/orders/external/")) {
       return orderReply[url.pathname.split("/").pop() as string]();
     }
+    if (url.pathname === "/api/workbench/queue") {
+      return ok(makeQueueOrderReply({ id: url.searchParams.get("orderId") ?? "" }));
+    }
     return ok({});
   });
   global.fetch = fetchMock as unknown as typeof fetch;
   act(() => {
     useWorkbench.getState().clearOrder();
+    useWorkbench.setState({ orderSource: "manual" });
   });
+  localStorage.clear();
 });
 
 afterAll(() => setWidth(1024));
@@ -568,8 +575,9 @@ describe("FR1-1 (f) — a rebuild's order read that resolves after the operator 
     expect(useWorkbench.getState().selectedExternalOrder).toBeNull();
     await waitFor(() => expect(selectorProps).not.toBeNull());
     act(() => {
-      selectorProps!.onOrderSelected(ORDER_Y);
+      selectorProps!.onOrderSelected(ORDER_Y.id, ORDER_Y.orderNumber);
     });
+    await waitFor(() => expect(useWorkbench.getState().selectedExternalOrder?.id).toBe("ord-y"));
     const y = useWorkbench.getState();
     expect(y.selectedExternalOrder?.id).toBe("ord-y");
     expect(y.selectedExternalOrder?.builtAtLocationId).toBe(2);
@@ -596,8 +604,9 @@ describe("FR1-1 (f) — a rebuild's order read that resolves after the operator 
       selectorProps!.onClear();
     });
     act(() => {
-      selectorProps!.onOrderSelected(ORDER_Y);
+      selectorProps!.onOrderSelected(ORDER_Y.id, ORDER_Y.orderNumber);
     });
+    await waitFor(() => expect(useWorkbench.getState().selectedExternalOrder?.id).toBe("ord-y"));
     await act(async () => held.reject(new TypeError("Failed to fetch")));
     await act(async () => {});
 
@@ -681,9 +690,12 @@ describe("FR1-1 (e) — the order rows and the page's selection gate", () => {
     await waitFor(() => expect(selectorProps?.stockFailed).toBe(true));
     expect(selectorProps?.stockLoading).toBe(false);
     act(() => {
-      selectorProps!.onOrderSelected(ORDER_X);
+      selectorProps!.onOrderSelected(ORDER_X.id, ORDER_X.orderNumber);
     });
     expect(useWorkbench.getState().selectedExternalOrder).toBeNull();
+    expect(orderFetches()).toHaveLength(0);
+    expect(queueFetches()).toHaveLength(0);
+    expect(screen.queryByText(/^Opening #/)).toBeNull();
   });
 
   it("while this location's rows are being re-read, the rows wait and the page refuses a selection", async () => {
@@ -697,15 +709,19 @@ describe("FR1-1 (e) — the order rows and the page's selection gate", () => {
     });
     await waitFor(() => expect(selectorProps?.stockLoading).toBe(true));
     act(() => {
-      selectorProps!.onOrderSelected(ORDER_X);
+      selectorProps!.onOrderSelected(ORDER_X.id, ORDER_X.orderNumber);
     });
     expect(useWorkbench.getState().selectedExternalOrder).toBeNull();
+    expect(orderFetches()).toHaveLength(0);
+    expect(queueFetches()).toHaveLength(0);
+    expect(screen.queryByText(/^Opening #/)).toBeNull();
 
     await act(async () => reread.resolve(ok({ inventory: STOCK[1] })));
     await waitFor(() => expect(selectorProps?.stockLoading).toBe(false));
     act(() => {
-      selectorProps!.onOrderSelected(ORDER_X);
+      selectorProps!.onOrderSelected(ORDER_X.id, ORDER_X.orderNumber);
     });
+    await waitFor(() => expect(useWorkbench.getState().selectedExternalOrder?.id).toBe("ord-x"));
     expect(useWorkbench.getState().selectedExternalOrder?.builtAtLocationId).toBe(1);
   });
 });
@@ -750,8 +766,9 @@ describe("FR2-1 — a clear-and-reselect of the SAME order is a new selection", 
     });
     await waitFor(() => expect(selectorProps?.stockLoading).toBe(false));
     act(() => {
-      selectorProps!.onOrderSelected(ORDER_X);
+      selectorProps!.onOrderSelected(ORDER_X.id, ORDER_X.orderNumber);
     });
+    await waitFor(() => expect(useWorkbench.getState().selectedExternalOrder?.id).toBe("ord-x"));
     const state = useWorkbench.getState();
     expect(state.selectedExternalOrder?.id).toBe("ord-x");
     expect(state.selectedExternalOrder?.builtAtLocationId).toBe(2);
@@ -1122,9 +1139,12 @@ describe("FR2-6 — with no location selected the rows are told so", () => {
     await act(async () => {});
     expect(fetchMock.mock.calls.filter(([u]) => String(u).startsWith("/api/inventory/current-fast"))).toHaveLength(0);
     act(() => {
-      selectorProps!.onOrderSelected(ORDER_X);
+      selectorProps!.onOrderSelected(ORDER_X.id, ORDER_X.orderNumber);
     });
     expect(useWorkbench.getState().selectedExternalOrder).toBeNull();
+    expect(orderFetches()).toHaveLength(0);
+    expect(queueFetches()).toHaveLength(0);
+    expect(screen.queryByText(/^Opening #/)).toBeNull();
   });
 
   it("with a location, `noLocation` is false", async () => {

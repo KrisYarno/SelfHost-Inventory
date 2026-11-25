@@ -102,6 +102,7 @@ beforeEach(() => {
   window.sessionStorage.setItem(RECEIVING_PROMPT_SESSION_KEY, "1");
   act(() => {
     useWorkbench.getState().clearOrder();
+    useWorkbench.setState({ orderSource: "manual" });
   });
   useJournalStore.getState().clearAllAdjustments();
   jest.spyOn(console, "error").mockImplementation(() => {});

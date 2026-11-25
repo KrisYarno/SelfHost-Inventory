@@ -41,8 +41,17 @@ export function isTimeoutAbort(err: unknown): boolean {
  * on the browser's own clock rather than failing before it starts.
  */
 export function moveAbortSignal(): AbortSignal | undefined {
+  return timeoutSignal(MOVE_TIMEOUT_MS);
+}
+
+/**
+ * The SAME guard for any caller-chosen clock (facelift F3 S1, M2 ruling D1): the
+ * workbench's order reads time out at their own 15 s, but through this one
+ * guard, so no page ever calls `AbortSignal.timeout` itself (pinned below).
+ */
+export function timeoutSignal(ms: number): AbortSignal | undefined {
   return typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-    ? AbortSignal.timeout(MOVE_TIMEOUT_MS)
+    ? AbortSignal.timeout(ms)
     : undefined;
 }
 
