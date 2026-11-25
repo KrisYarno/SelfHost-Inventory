@@ -1,0 +1,169 @@
+/**
+ * @jest-environment node
+ *
+ * Facelift F3 S1, plan M1-1 — the ONE owner of the store-order status rules
+ * (G1-23, G2s-6, G2s-13; REV 3 R2-9).
+ *
+ * Pins every row of the status-word table, both arms of `isEligibleStatus`
+ * (native wins; the internal fallback), `orderGate` for each internal status,
+ * and that `refunded` and `failed` gate as cancelled (OC-12).
+ */
+
+import {
+  CANCELLED_NATIVE,
+  CANCELLED_SENTENCE,
+  ORDER_LINKING_FROM,
+  PAID_CUSTOM_STATUSES,
+  PAID_NATIVE,
+  UNPAID_ACK,
+  isEligibleStatus,
+  orderGate,
+  statusWord,
+} from "@/lib/workbench/order-status";
+
+const pair = (internalStatus: string, nativeStatus: string) => ({ internalStatus, nativeStatus });
+
+describe("the constants", () => {
+  it("are the plan's exact lists and strings", () => {
+    expect(PAID_CUSTOM_STATUSES).toEqual(["ready-pickup", "out-delivery"]);
+    expect(PAID_NATIVE).toEqual(["processing", "completed", "ready-pickup", "out-delivery"]);
+    expect(CANCELLED_NATIVE).toEqual(["cancelled", "refunded", "failed", "trash", "trashed"]);
+    expect(ORDER_LINKING_FROM).toBe("2026-08-14");
+    expect(CANCELLED_SENTENCE).toBe("This order was cancelled in Woo: nothing to deduct.");
+    expect(UNPAID_ACK).toBe("This order isn't paid yet.");
+  });
+});
+
+describe("statusWord — every row of the table", () => {
+  it.each([
+    ["processing", "Processing"],
+    ["completed", "Completed in Woo"],
+    ["on-hold", "On hold"],
+    ["pending", "Pending payment"],
+    ["checkout-draft", "Draft"],
+    ["ldsp-queued", "Queued"],
+    ["ready-pickup", "Ready for pickup"],
+    ["out-delivery", "Out for delivery"],
+    ["cancelled", "Cancelled"],
+    ["refunded", "Refunded"],
+    ["failed", "Failed"],
+    ["trash", "Deleted in Woo"],
+    ["trashed", "Deleted in Woo"],
+  ])("native %s reads %s", (native, word) => {
+    expect(statusWord(pair("pending", native))).toBe(word);
+  });
+
+  it("is lowercased before the lookup", () => {
+    expect(statusWord(pair("processing", "Out-Delivery"))).toBe("Out for delivery");
+    expect(statusWord(pair("processing", "PROCESSING"))).toBe("Processing");
+  });
+
+  it("anything else: the native word, hyphens as spaces, first letter capitalised (R2-9)", () => {
+    expect(statusWord(pair("pending", "awaiting-payment"))).toBe("Awaiting payment");
+    expect(statusWord(pair("pending", "partially-shipped-now"))).toBe("Partially shipped now");
+    expect(statusWord(pair("pending", "draft"))).toBe("Draft");
+  });
+
+  it("an Object.prototype spelling falls through to the generic rule, never a function", () => {
+    expect(statusWord(pair("pending", "constructor"))).toBe("Constructor");
+    expect(statusWord(pair("pending", "__proto__"))).toBe("__proto__");
+  });
+
+  it("an empty native status reads as an empty word (the schema makes it non-null)", () => {
+    expect(statusWord(pair("pending", ""))).toBe("");
+  });
+});
+
+describe("isEligibleStatus — native wins, then the internal fallback (R2-9)", () => {
+  it.each(["processing", "completed", "ready-pickup", "out-delivery"])(
+    "native %s is paid whatever the internal status says",
+    (native) => {
+      for (const internal of ["pending", "processing", "fulfilled", "cancelled"]) {
+        expect(isEligibleStatus(pair(internal, native))).toBe(true);
+      }
+    },
+  );
+
+  it("the copy's internal 'pending' with native 'processing' reads as paid", () => {
+    expect(isEligibleStatus(pair("pending", "processing"))).toBe(true);
+  });
+
+  it.each(["cancelled", "refunded", "failed", "trash", "trashed"])(
+    "native %s is not paid even when the internal status says processing or fulfilled",
+    (native) => {
+      expect(isEligibleStatus(pair("processing", native))).toBe(false);
+      expect(isEligibleStatus(pair("fulfilled", native))).toBe(false);
+    },
+  );
+
+  it("an unruled native status falls back to the internal one: processing and fulfilled are paid", () => {
+    expect(isEligibleStatus(pair("processing", "some-gateway-state"))).toBe(true);
+    expect(isEligibleStatus(pair("fulfilled", "some-gateway-state"))).toBe(true);
+    expect(isEligibleStatus(pair("pending", "some-gateway-state"))).toBe(false);
+    expect(isEligibleStatus(pair("cancelled", "some-gateway-state"))).toBe(false);
+  });
+
+  it.each(["pending", "on-hold", "checkout-draft", "awaiting-payment", "ldsp-queued"])(
+    "native %s with internal pending is not paid",
+    (native) => {
+      expect(isEligibleStatus(pair("pending", native))).toBe(false);
+    },
+  );
+
+  it("every comparison is lowercased, on both statuses", () => {
+    expect(isEligibleStatus(pair("pending", "Out-Delivery"))).toBe(true);
+    expect(isEligibleStatus(pair("PROCESSING", "Some-State"))).toBe(true);
+    expect(isEligibleStatus(pair("processing", "REFUNDED"))).toBe(false);
+  });
+
+  it("a missing native status at runtime reads as 'no rule', never throws", () => {
+    const loose = { internalStatus: "processing", nativeStatus: undefined as unknown as string };
+    expect(isEligibleStatus(loose)).toBe(true);
+    expect(orderGate(loose)).toBe("ok");
+    expect(statusWord(loose)).toBe("");
+  });
+});
+
+describe("orderGate — for each internal status", () => {
+  it("internal pending: unpaid under an unpaid native, ok under a paid one, cancelled under a cancel one", () => {
+    expect(orderGate(pair("pending", "pending"))).toBe("unpaid");
+    expect(orderGate(pair("pending", "on-hold"))).toBe("unpaid");
+    expect(orderGate(pair("pending", "checkout-draft"))).toBe("unpaid");
+    expect(orderGate(pair("pending", "awaiting-payment"))).toBe("unpaid");
+    expect(orderGate(pair("pending", "ldsp-queued"))).toBe("unpaid");
+    expect(orderGate(pair("pending", "out-delivery"))).toBe("ok");
+    expect(orderGate(pair("pending", "ready-pickup"))).toBe("ok");
+    expect(orderGate(pair("pending", "processing"))).toBe("ok");
+    expect(orderGate(pair("pending", "cancelled"))).toBe("cancelled");
+  });
+
+  it("internal processing: ok", () => {
+    expect(orderGate(pair("processing", "processing"))).toBe("ok");
+    expect(orderGate(pair("processing", "some-gateway-state"))).toBe("ok");
+  });
+
+  it("internal fulfilled: ok", () => {
+    expect(orderGate(pair("fulfilled", "completed"))).toBe("ok");
+    expect(orderGate(pair("fulfilled", "some-gateway-state"))).toBe("ok");
+  });
+
+  it("internal cancelled: cancelled, whatever the native status says", () => {
+    expect(orderGate(pair("cancelled", "cancelled"))).toBe("cancelled");
+    expect(orderGate(pair("cancelled", "processing"))).toBe("cancelled");
+    expect(orderGate(pair("cancelled", "some-gateway-state"))).toBe("cancelled");
+  });
+
+  it("refunded and failed map to cancelled (OC-12), as do trash and trashed", () => {
+    for (const native of ["refunded", "failed", "trash", "trashed"]) {
+      expect(orderGate(pair("cancelled", native))).toBe("cancelled");
+      expect(orderGate(pair("processing", native))).toBe("cancelled");
+      expect(orderGate(pair("pending", native))).toBe("cancelled");
+    }
+  });
+
+  it("is lowercased", () => {
+    expect(orderGate(pair("CANCELLED", "processing"))).toBe("cancelled");
+    expect(orderGate(pair("pending", "On-Hold"))).toBe("unpaid");
+    expect(orderGate(pair("pending", "Refunded"))).toBe("cancelled");
+  });
+});

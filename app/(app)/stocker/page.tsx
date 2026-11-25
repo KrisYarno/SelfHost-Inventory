@@ -18,7 +18,7 @@ import { cn } from "@/lib/utils";
 import { exportToCSV } from "@/lib/export-utils";
 import { useLocation } from "@/contexts/location-context";
 import { PageHeader } from "@/components/layout/page-header";
-import { noLocationSentence } from "@/components/workbench/wc-order-selector";
+import { noLocationSentence } from "@/lib/locations/no-location-sentence";
 import {
   StockInTransferDialog,
   type StockInProduct,

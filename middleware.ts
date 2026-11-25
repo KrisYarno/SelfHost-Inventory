@@ -67,6 +67,13 @@ const rateLimitedRoutes = ["/api/", "/auth/"];
 //   the admin user editor's cached reads (5-min staleTime). The route has NO
 //   per-user limit, so this bucket is its only throttle (read-only, a small
 //   table).
+// - The WORKBENCH QUEUE (facelift F3 S1, `/api/workbench/queue`): every packer's
+//   workbench polls the To pack list every 30 s per open tab, refetches it on
+//   focus and after every stock write (`invalidateInventoryCaches`), opens each
+//   order through it (`?orderId=`, again on every rebuild), and pages Show all
+//   and the Older fold through it, all on devices behind one office IP. 240. The
+//   route has NO per-user limit, so this bucket is its only throttle (read-only,
+//   at most 1,000 orders classified per call under a 3 s budget).
 const PER_IP_LIMIT_OVERRIDES: ReadonlyMap<string, number> = new Map([
   ["/api/reconciliation/orders/search", 240],
   ["/api/inventory/adjust", 120],
@@ -76,6 +83,7 @@ const PER_IP_LIMIT_OVERRIDES: ReadonlyMap<string, number> = new Map([
   ["/api/products/optimized", 120],
   ["/api/csrf", 240],
   ["/api/locations", 120],
+  ["/api/workbench/queue", 240],
 ]);
 
 export async function middleware(request: NextRequest) {

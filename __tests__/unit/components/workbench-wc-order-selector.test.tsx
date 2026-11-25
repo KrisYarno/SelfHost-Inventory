@@ -33,7 +33,7 @@ jest.mock("@/hooks/use-external-orders", () => ({
   }),
 }));
 
-import { WCOrderSelector, noLocationSentence } from "@/components/workbench/wc-order-selector";
+import { WCOrderSelector } from "@/components/workbench/wc-order-selector";
 
 const renderSelector = (stockLoading: boolean, stockFailed?: boolean) => {
   const onOrderSelected = jest.fn();
@@ -262,20 +262,5 @@ describe("F1-9 — the order rows' location states", () => {
     expect(orderRow()).toBeEnabled();
     expect(orderRow()).toHaveTextContent("Select");
     expect(orderRow()).not.toHaveTextContent("Loading locations…");
-  });
-});
-
-describe("F1-9 — `noLocationSentence`, the ladder the rows and the workbench grid share", () => {
-  it("first match wins: loading, failed with nothing loaded, zero, then the caller's sentence", () => {
-    const unselected = "Choose a location to see products.";
-    expect(noLocationSentence({ isLoading: true, loadFailed: true, count: 0 }, unselected)).toBe("Loading locations…");
-    expect(noLocationSentence({ isLoading: false, loadFailed: true, count: 0 }, unselected)).toBe(
-      "Couldn't load locations."
-    );
-    expect(noLocationSentence({ isLoading: false, loadFailed: false, count: 0 }, unselected)).toBe(
-      "No locations configured."
-    );
-    expect(noLocationSentence({ isLoading: false, loadFailed: false, count: 3 }, unselected)).toBe(unselected);
-    expect(noLocationSentence({ isLoading: false, loadFailed: true, count: 3 }, unselected)).toBe(unselected);
   });
 });

@@ -36,7 +36,7 @@ import {
   classifySkippedLine,
 } from "@/lib/workbench/skipped-lines";
 import { IntentChip } from "@/components/inventory/intent-chip";
-import { noLocationSentence } from "@/components/workbench/wc-order-selector";
+import { noLocationSentence } from "@/lib/locations/no-location-sentence";
 import type { WorkbenchIntent } from "@/lib/inventory/intent";
 
 // ---------------------------------------------------------------------------

@@ -23,7 +23,8 @@ import {
   type MoveResponse,
   type MoveTarget,
 } from "@/components/workbench/move-batch-dialog";
-import { WCOrderSelector, noLocationSentence } from "@/components/workbench/wc-order-selector";
+import { WCOrderSelector } from "@/components/workbench/wc-order-selector";
+import { noLocationSentence } from "@/lib/locations/no-location-sentence";
 import { UnmappedItemsAlert } from "@/components/workbench/unmapped-items-alert";
 import { FloatingCartButton } from "@/components/workbench/floating-cart-button";
 import { MobileCartSheet } from "@/components/workbench/mobile-cart-sheet";
