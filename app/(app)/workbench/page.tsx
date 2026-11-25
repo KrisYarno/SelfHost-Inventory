@@ -747,8 +747,10 @@ export default function WorkbenchPage() {
             // that waits forever leaves the operator on a spinner with no way
             // back. The server's transaction budget is 30 s (`STOCK_TX_OPTIONS`),
             // so 60 s is past every answer it can give. GUARDED — a browser
-            // without `AbortSignal.timeout` runs on its own clock rather than
-            // throwing before the fetch.
+            // without `AbortSignal.timeout` still aborts at the module's 60 s,
+            // through `timeoutSignal`'s `AbortController` fallback (that abort
+            // is the module's own, named `TimeoutError`), rather than throwing
+            // before the fetch.
             signal: moveAbortSignal(),
           });
         } catch (err) {
@@ -935,6 +937,13 @@ export default function WorkbenchPage() {
     message: string;
     canRetry?: boolean;
   } | null>(null);
+  // F3 S1 FR2 (FD1-5): the cart refusal (CR1-4) says what to do first; once
+  // the cart is empty it no longer holds, so it goes and the row opens on a tap.
+  useEffect(() => {
+    if (orderItems.length === 0) {
+      setOpenError((error) => (error?.message === CART_IN_THE_WAY_SENTENCE ? null : error));
+    }
+  }, [orderItems.length]);
 
   /**
    * F0-1 (e), OC1-1, made a STATE by FR1-1 (b): THE REBUILD. A selected store
@@ -1081,9 +1090,12 @@ export default function WorkbenchPage() {
     // F3 S1 FR1 (CR1-4): a cart with lines and no store order is work the open
     // would replace without a word (the build replaces the cart). Refused, and
     // said under the row; S3 replaces this with a confirm.
+    // FR2 (FD1-5): no Retry, since the same open is refused again until the
+    // cart is empty; the refusal goes once it is (the effect beside
+    // `openError`), or on a tab change.
     const before = useWorkbench.getState();
     if (before.orderItems.length > 0 && before.selectedExternalOrder === null) {
-      setOpenError({ orderId, orderNumber, message: CART_IN_THE_WAY_SENTENCE });
+      setOpenError({ orderId, orderNumber, message: CART_IN_THE_WAY_SENTENCE, canRetry: false });
       return;
     }
     setOpenError(null);
@@ -1171,16 +1183,41 @@ export default function WorkbenchPage() {
   const [checking, setChecking] = useState<{ seq: number } | null>(null);
   const checkingOrder = checking !== null && checking.seq === selectionSeq;
   const checkReadSeqRef = useRef(0);
-  const recheckOrderFacts = (orderId: string) => {
-    const seq = useWorkbench.getState().selectionSeq;
-    const mine = ++checkReadSeqRef.current;
-    setChecking({ seq });
-    void readOrderDeduction(orderId).then((reply) => {
-      if (!pageAliveRef.current || mine !== checkReadSeqRef.current) return;
-      restampOrderFacts(seq, orderId, orderFactsFrom(reply, orderId));
-      setChecking(null);
-    });
-  };
+  /** The generation the latest check was issued under (FR2, FD1-2). */
+  const checkIssuedSeqRef = useRef<number | null>(null);
+  const recheckOrderFacts = useCallback(
+    (orderId: string) => {
+      const seq = useWorkbench.getState().selectionSeq;
+      const mine = ++checkReadSeqRef.current;
+      checkIssuedSeqRef.current = seq;
+      setChecking({ seq });
+      void readOrderDeduction(orderId).then((reply) => {
+        if (!pageAliveRef.current || mine !== checkReadSeqRef.current) return;
+        restampOrderFacts(seq, orderId, orderFactsFrom(reply, orderId));
+        setChecking(null);
+      });
+    },
+    [restampOrderFacts]
+  );
+
+  /**
+   * F3 S1 FR2 (FD1-2): A NEW GENERATION WHILE THE DIALOG IS OPEN IS CHECKED
+   * AGAIN. The check is scoped to its generation, so a selection change while
+   * the dialog is open (the flip-back's bare `invalidateInFlightReads`, a
+   * rebuild's build) ended it unanswered, and Complete went live on facts
+   * nobody re-read. So while the dialog is open for a store order, every new
+   * generation re-issues the check, and "Checking #N…" holds Complete again
+   * until its own answer lands. `restampOrderFacts` keeps the generation, so
+   * an answer never re-issues it: one read per generation (pinned).
+   */
+  const checkOrderId = showCompleteDialog ? (selectedExternalOrder?.id ?? null) : null;
+  useEffect(() => {
+    if (checkOrderId === null) return;
+    // The store's generation now, not this render's: the open's own check was
+    // issued under it in the click that opened the dialog.
+    if (checkIssuedSeqRef.current === useWorkbench.getState().selectionSeq) return;
+    recheckOrderFacts(checkOrderId);
+  }, [checkOrderId, selectionSeq, recheckOrderFacts]);
 
   /**
    * F3 S1 (plan M3-4; Kris round 3): the selected store order's own gates. A

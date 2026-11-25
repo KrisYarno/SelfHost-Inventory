@@ -26,9 +26,11 @@ export type MoveUnanswered = { error: typeof MOVE_UNANSWERED_SENTENCE; code: "TI
 
 /**
  * `AbortSignal.timeout` rejects the fetch with a `DOMException` NAMED
- * `TimeoutError`, and so does this module's own fallback clock below. The NAME
- * is what is checked, not the class: an abort can arrive from another realm,
- * and a plain `AbortController` abort (name `AbortError`) is deliberately NOT
+ * `TimeoutError`. A browser without it aborts at this module's clock all the
+ * same, through `timeoutSignal`'s `AbortController` fallback below, and that
+ * fallback is this module's own abort: it names its reason `TimeoutError` too.
+ * The NAME is what is checked, not the class: an abort can arrive from another
+ * realm. Any other abort (a hand abort, name `AbortError`) is deliberately NOT
  * this — nobody aborts a move by hand.
  */
 export function isTimeoutAbort(err: unknown): boolean {

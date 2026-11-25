@@ -503,6 +503,29 @@ describe("M3-3 — the folds", () => {
     expect(orderRow("8002")).not.toHaveTextContent("units deducted here");
   });
 
+  it("[FR2 FD1-4] a Partly row with units deducted outside its lines says so after its 'N of M'; without them it does not", async () => {
+    const user = userEvent.setup();
+    const ELSEWHERE_ROW = makeQueueRow({
+      id: "p-2",
+      orderNumber: "8003",
+      bucket: "partly",
+      deduction: makeQueueDeduction({ state: "partly", reasons: ["owed"], orderedUnits: 3, takenUnits: 0, elsewhereUnits: 2 }),
+    });
+    queues["to-pack"] = listState({
+      data: makeQueueListReply({ orders: [ROW_9001, PARTLY_ROW, ELSEWHERE_ROW], counts: { toPack: 1, partly: 2, older: 0 } }),
+    });
+    renderList();
+    await user.click(screen.getByRole("button", { name: "Partly deducted (2)" }));
+    expect(
+      within(orderRow("8003")).getByText(
+        "0 of 3 units deducted here (bundle parts counted) · some deducted outside its lines"
+      )
+    ).toBeInTheDocument();
+    // Control: elsewhereUnits 0 keeps the line as it was.
+    expect(within(orderRow("8001")).getByText("2 of 5 units deducted here (bundle parts counted)")).toBeInTheDocument();
+    expect(orderRow("8001")).not.toHaveTextContent("deducted outside its lines");
+  });
+
   it("Older than 7 days (N): its read is enabled on the FIRST expand only, and stays enabled", async () => {
     const user = userEvent.setup();
     renderList();
@@ -872,5 +895,15 @@ describe("M3-3 (R2-8) — the open error sits under its row, outside the row's b
   it("no error, no alert", () => {
     renderList();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("[FR2 FD1-5] the cart refusal cannot be retried either: its sentence, no Retry", () => {
+    const CART_IN_THE_WAY = "Clear or complete the cart before opening an order.";
+    renderList({
+      openError: { orderId: "ord-1", orderNumber: "9001", message: CART_IN_THE_WAY, canRetry: false },
+    });
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent(CART_IN_THE_WAY);
+    expect(within(alert).queryByRole("button")).toBeNull();
   });
 });

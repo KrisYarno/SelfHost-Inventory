@@ -53,8 +53,14 @@
  *   - and a tolerance-balanced substitution credits the ordered products it
  *     stood in for (`tolerance.equivalentGroups[].shortfall[]`), capped at what
  *     each still lacks, so the ordered product's cart row says so. The credit
- *     is per product only: the substitute's own units are already in
+ *     is per product only: an unordered substitute's own units are already in
  *     `elsewhereUnits`, and one deduction is not counted twice.
+ *   - A ROW NOTE NEVER SHOWS WITHOUT THE BAND (F3 S1 FR2, FD1-1): when the
+ *     substitute is itself an ORDERED product (2 x 5 mg and 1 x 10 mg ordered,
+ *     the 10 mg fulfilled and one more 10 mg deducted), its extra unit is in
+ *     no term above, yet the 5 mg is credited. The band and the
+ *     acknowledgement read `elsewhereUnits` alone, so it is never less than
+ *     the noted units: `elsewhereByProduct` non-empty means `elsewhereUnits > 0`.
  *
  * THE MATCHER'S TOLERANCE IS HONOURED, NOT RE-SPELLED: a product is owed only
  * while its kind AFTER tolerance is non-null, so a balanced substitution (two
@@ -83,7 +89,10 @@ export type OrderDeduction = {
   orderedUnits: number;
   /** Σ over ordered products of min(ordered, max(ledger, fulfilled)); null when unknown. */
   takenUnits: number | null;
-  /** Σ over ordered products of elsewhere(p), plus every unordered product's ledger units; null when unknown. */
+  /**
+   * Σ over ordered products of elsewhere(p), plus every unordered product's
+   * ledger units, and never less than Σ elsewhereByProduct (FD1-1); null when unknown.
+   */
   elsewhereUnits: number | null;
   /** Ordered products only, each with elsewhereFor(p) > 0; null when unknown. */
   elsewhereByProduct: Record<number, number> | null;
@@ -139,7 +148,8 @@ function larger(direct: number | undefined, bundled: number | undefined): number
  *   credit(p)       Σ the units of p in every balanced tolerance group's shortfall
  *   elsewhereFor(p) min(ordered(p) - fulfilled(p), elsewhere(p) + credit(p)), ordered p only
  *
- *   elsewhereUnits  Σ elsewhere(p) over ordered p + Σ ledger(p) over p with ordered(p) === 0
+ *   elsewhereUnits  max(Σ elsewhere(p) over ordered p + Σ ledger(p) over p with ordered(p) === 0,
+ *                       Σ elsewhereFor(p))
  *
  * State: `undefined` match -> unknown (`match-error`). Otherwise
  *   any = rawFulfilledUnits > 0 OR some p has ledger(p) > 0;
@@ -225,6 +235,12 @@ export function orderDeductionState(
       elsewhereUnits += ledgerP;
     }
   }
+
+  // FD1-1: the floor that keeps a row note from showing without the band and
+  // the acknowledgement (an ORDERED substitute's credit is in no term above).
+  let notedUnits = 0;
+  for (const units of Object.values(elsewhereByProduct)) notedUnits += units;
+  elsewhereUnits = Math.max(elsewhereUnits, notedUnits);
 
   const reasons: DeductionReason[] = [];
   let state: DeductionState;

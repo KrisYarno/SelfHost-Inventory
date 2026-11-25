@@ -37,8 +37,9 @@ interface ToPackListProps {
   opening: { orderId: string; orderNumber: string } | null;
   /**
    * Why the last open failed; shown under that order's row with its Retry
-   * (R2-8). `canRetry: false` (an ended session, FR1 OC-5) shows no Retry: a
-   * retry cannot succeed until the operator signs in again.
+   * (R2-8). `canRetry: false` shows no Retry where a retry cannot succeed: an
+   * ended session (FR1 OC-5) until the operator signs in again, and the cart
+   * refusal (FR2 FD1-5) until the cart is empty.
    */
   openError: { orderId: string; orderNumber: string; message: string; canRetry?: boolean } | null;
   onRetryOpen: () => void;
@@ -276,6 +277,10 @@ export function ToPackList({
                 deduction.takenUnits !== null && (
                   <p className="text-xs text-muted-foreground">
                     {`${deduction.takenUnits} of ${deduction.orderedUnits} units deducted here (bundle parts counted)`}
+                    {/* F3 S1 FR2 (FD1-4): "N of M" counts the order's own lines only, so
+                        a substitute, a manual cart or an Adjust says itself. */}
+                    {/* Orchestrator, FR2 copy: no count here. `elsewhereUnits` is floored at the noted ordered units (FD1-1), so a number would overstate what physically left when one 10 mg stood in for two 5 mg. */}
+                    {(deduction.elsewhereUnits ?? 0) > 0 && " · some deducted outside its lines"}
                   </p>
                 )
               ))}
@@ -543,7 +548,8 @@ function Fold({
 
 /**
  * Why the last open failed, OUTSIDE the row's button, with its own Retry
- * (R2-8) — unless a retry cannot work (an ended session, FR1 OC-5).
+ * (R2-8) — unless a retry cannot work (an ended session, FR1 OC-5; the cart
+ * refusal, FR2 FD1-5).
  */
 function OpenErrorLine({
   error,

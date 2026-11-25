@@ -652,6 +652,8 @@ describe("F3 S1 FR1 (CR1-4) — an open never silently replaces a cart that is n
       orderId: "ord-x",
       orderNumber: "9001",
       message: "Clear or complete the cart before opening an order.",
+      // FR2 (FD1-5): no Retry: the same open is refused until the cart is empty.
+      canRetry: false,
     });
     expect(orderFetches("ord-x")).toHaveLength(0);
     expect(queueFetches("ord-x")).toHaveLength(0);
@@ -661,14 +663,51 @@ describe("F3 S1 FR1 (CR1-4) — an open never silently replaces a cart that is n
     expect(after.selectedExternalOrder).toBeNull();
     expect(after.selectionSeq).toBe(before.selectionSeq);
 
-    // Once the cart is cleared, the same row opens (its Retry included).
-    act(() => {
-      useWorkbench.getState().clearOrder();
-    });
+    // FR2 (FD1-5): the page's retry does nothing for it.
     act(() => {
       selectorProps!.onRetryOpen!();
     });
+    await act(async () => {});
+    expect(orderFetches("ord-x")).toHaveLength(0);
+
+    // Once the cart is empty (its one line removed: no new selection), the
+    // refusal goes on its own, and a tap on the same row opens it.
+    act(() => {
+      useWorkbench.getState().removeItem(MAIN_ROWS[0].id);
+    });
+    expect(useWorkbench.getState().orderItems).toHaveLength(0);
+    await waitFor(() => expect(selectorProps!.openError).toBeNull());
+    tap(ORDER_X);
     await waitFor(() => expect(useWorkbench.getState().selectedExternalOrder?.id).toBe("ord-x"));
+  });
+
+  it("[FR2 FD1-5] the cart refusal clears on a tab change, the cart still holding its lines", async () => {
+    await renderReady();
+    act(() => {
+      useWorkbench.getState().addItem(MAIN_ROWS[0], 2, "manual");
+    });
+    tap(ORDER_X);
+    expect((await listOpenError()).message).toBe("Clear or complete the cart before opening an order.");
+
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Manual" }));
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "To pack" }));
+    await waitFor(() => expect(selectorProps!.openError).toBeNull());
+    // The tab cleared it, not an empty cart.
+    expect(useWorkbench.getState().orderItems).toHaveLength(1);
+  });
+
+  it("[FR2 FD1-5] control: any other open error stays when the cart empties", async () => {
+    selectXAtMain();
+    await renderReady();
+    orderReply["ord-y"] = async () => status(500);
+    tap(ORDER_Y);
+    expect((await listOpenError()).message).toBe("Couldn't open #9002");
+
+    act(() => {
+      useWorkbench.getState().clearOrder();
+    });
+    await act(async () => {});
+    expect(selectorProps!.openError).toMatchObject({ orderId: "ord-y", message: "Couldn't open #9002" });
   });
 
   it("control: an empty cart opens at once, and a store order's own cart is replaced by the open (S3's confirm, not this fix)", async () => {

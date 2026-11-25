@@ -28,9 +28,32 @@ import {
 } from "@/lib/reconciliation/match";
 import {
   UNKNOWN_DEDUCTION,
-  orderDeductionState,
+  orderDeductionState as realOrderDeductionState,
   type OrderDeduction,
 } from "@/lib/reconciliation/order-deduction-state";
+
+// ---------------------------------------------------------------------------
+// [FR2 FD1-1] THE PROPERTY, checked on every case: a row note implies the band
+// ---------------------------------------------------------------------------
+
+/**
+ * A result that notes a product (`elsewhereByProduct` has a key) with no
+ * `elsewhereUnits` would show the row note with no band and no
+ * acknowledgement: those read `elsewhereUnits` alone.
+ */
+const notesWithoutBand = (d: OrderDeduction): boolean =>
+  d.elsewhereByProduct !== null && Object.keys(d.elsewhereByProduct).length > 0 && !((d.elsewhereUnits ?? 0) > 0);
+
+/**
+ * Every case in this suite calls the module through here, so each one checks
+ * the property on its own result (a filtered run included). The inversion
+ * case at the end proves the check bites.
+ */
+function orderDeductionState(...args: Parameters<typeof realOrderDeductionState>): OrderDeduction {
+  const result = realOrderDeductionState(...args);
+  expect(notesWithoutBand(result)).toBe(false);
+  return result;
+}
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -168,8 +191,9 @@ describe("orderDeductionState — the plan's cases", () => {
     expect(result.takenUnits).toBe(1);
     // [FR1 A3] The substitute is a deduction outside the order's lines: its unit
     // counts, and the 5 mg it stood in for is credited (full is view-only, so
-    // no band shows; the queue still says it).
-    expect(result.elsewhereUnits).toBe(1);
+    // no band shows; the queue still says it). [FR2 FD1-1] elsewhereUnits is
+    // never less than the noted units: max(1 substitute unit, 2 noted) = 2.
+    expect(result.elsewhereUnits).toBe(2);
     expect(result.elsewhereByProduct).toEqual({ [MG5]: 2 });
   });
 
@@ -185,8 +209,9 @@ describe("orderDeductionState — the plan's cases", () => {
       orderedUnits: 2,
       // Ordered products only: the 5 mg's own units were never taken.
       takenUnits: 0,
-      // [FR1 A3] the substitute's unit, and the 5 mg line it stood in for.
-      elsewhereUnits: 1,
+      // [FR1 A3] the substitute's unit, and the 5 mg line it stood in for;
+      // [FR2 FD1-1] never less than the noted units: max(1, 2).
+      elsewhereUnits: 2,
       elsewhereByProduct: { [MG5]: 2 },
       untrackedLines: 0,
     });
@@ -446,6 +471,30 @@ describe("orderDeductionState — the plan's cases", () => {
     expect(result.orderedUnits).toBe(3);
   });
 
+  it("[FR2 FD1-3, registered] the accepted reading: a WPC order plus a balanced substitute reads partly (fails closed)", () => {
+    // The parent (1 bundle of OTHER x1 and 5 mg x2) expands to OTHER 1 and
+    // 5 mg 2; the children name OTHER 1 and 5 mg 2 again. OTHER was fulfilled
+    // on its child line, and the two 5 mg were packed as one 10 mg (an Adjust):
+    // truly packed. But the matcher's tolerance balances its SUMMED ordered side
+    // (5 mg ordered 4, mass 2000, against the 10 mg's 1000), so no group
+    // balances and the 5 mg stays owed. Reading it right needs `match.ts`
+    // (registered, not built here); until then it is partly, never full.
+    const items = itemsOf(
+      [line(OTHER, 1, 0, true), line(MG5, 2, 0, true), line(OTHER, 1, 1), line(MG5, 2)],
+      { bundleLines: 1 },
+    );
+    const match = matched(items, [out(OTHER, 1), out(MG10, 1)], FAMILY);
+    expect(match.tolerance?.equivalentGroups ?? []).toEqual([]);
+    expect(match.perProduct.find((p) => p.productId === MG5)?.kind).toBe("missing");
+    const result = orderDeductionState(match, items, factsOf(1));
+    expect(result.state).toBe("partly");
+    expect(result.reasons).toEqual(["owed"]);
+    // Still raised: the 10 mg is a product the order never named. No credit,
+    // so no row note.
+    expect(result.elsewhereUnits).toBe(1);
+    expect(result.elsewhereByProduct).toEqual({});
+  });
+
   it("[FR1 A3] partly with a tolerance substitute: elsewhere, and the ordered product it stood in for is credited", () => {
     // 2 x 5 mg packed as 1 x 10 mg (an Adjust), the other line still owed.
     const items = itemsOf([line(MG5, 2), line(OTHER, 1)]);
@@ -454,10 +503,32 @@ describe("orderDeductionState — the plan's cases", () => {
     const result = orderDeductionState(match, items, factsOf(0));
     expect(result.state).toBe("partly");
     expect(result.reasons).toEqual(["owed"]);
-    // The band and the acknowledgement: the substitute's own unit.
-    expect(result.elsewhereUnits).toBe(1);
+    // The band and the acknowledgement: the substitute's own unit, floored at
+    // the noted units ([FR2 FD1-1]: max(1, 2)).
+    expect(result.elsewhereUnits).toBe(2);
     // The row note goes on the ORDERED product; the substitute has no row.
     expect(result.elsewhereByProduct).toEqual({ [MG5]: 2 });
+  });
+
+  it("[FR2 FD1-1] the substitute is itself an ORDERED product: the noted units raise elsewhereUnits, so the band shows with the note", () => {
+    // 2 x 5 mg, 1 x 10 mg and one other line ordered. The 10 mg line was
+    // fulfilled (fulfilledQty 1, its ledger unit), and one more 10 mg was
+    // deducted against the order: the tolerance balances that extra 10 mg
+    // against the two 5 mg. The other line is still owed.
+    const items = itemsOf([line(MG5, 2), line(MG10, 1, 1), line(OTHER, 1)]);
+    const match = matched(items, [out(MG10, 2)], FAMILY);
+    expect(match.perProduct.find((p) => p.productId === MG10)?.kind).toBeNull();
+    expect(match.tolerance?.equivalentGroups[0].shortfall).toEqual([{ productId: MG5, units: 2, hundredths: 500 }]);
+    // The module itself (not the checking wrapper), so a regression reads as
+    // the numbers below rather than as the property's boolean.
+    const result = realOrderDeductionState(match, items, factsOf(1));
+    expect(result.state).toBe("partly");
+    expect(result.reasons).toEqual(["owed"]);
+    expect(result.elsewhereByProduct).toEqual({ [MG5]: 2 });
+    // The 10 mg's extra unit is in no other term (its ordered unit was
+    // fulfilled, and it is not an unordered product), so without the floor
+    // this read 0: a row note with no band and no acknowledgement.
+    expect(result.elsewhereUnits).toBeGreaterThanOrEqual(2);
   });
 
   it("[FR1 A3] the shortfall credit is capped at what the ordered product still lacks", () => {
@@ -523,6 +594,25 @@ describe("UNKNOWN_DEDUCTION", () => {
     expect(a.reasons).toEqual(["match-error"]);
     a.reasons.push("owed");
     expect(UNKNOWN_DEDUCTION("match-error", 7).reasons).toEqual(["match-error"]);
+  });
+});
+
+describe("[FR2 FD1-1] the property's check bites (an inversion fixture)", () => {
+  it("a noted product with no elsewhere units is caught; with units, or with no note, it is not", () => {
+    const base: OrderDeduction = {
+      state: "partly",
+      reasons: ["owed"],
+      orderedUnits: 4,
+      takenUnits: 1,
+      elsewhereUnits: 0,
+      elsewhereByProduct: { [MG5]: 2 },
+      untrackedLines: 0,
+    };
+    expect(notesWithoutBand(base)).toBe(true);
+    expect(notesWithoutBand({ ...base, elsewhereUnits: null })).toBe(true);
+    expect(notesWithoutBand({ ...base, elsewhereUnits: 2 })).toBe(false);
+    expect(notesWithoutBand({ ...base, elsewhereByProduct: {} })).toBe(false);
+    expect(notesWithoutBand(UNKNOWN_DEDUCTION("read-failed"))).toBe(false);
   });
 });
 

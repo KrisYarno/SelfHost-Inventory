@@ -509,6 +509,60 @@ describe("FR1 (A3, CR1-1 + SEC-1) — substitutes and extras raise the elsewhere
   });
 });
 
+describe("FR2 (FD1-1) — the substitute is itself an ORDERED product: the band, the acknowledgement and the row note appear together (REAL classifier)", () => {
+  // 2 x Widget 10mg (501, still owed), 2 x Gadget 5mg (502) and 1 x Gadget
+  // 10mg (598), whose line was fulfilled (so the build skips it). One more
+  // Gadget 10mg was deducted against the order: the tolerance balances it
+  // against the two Gadget 5mg, which are credited.
+  const GADGET_10 = 598;
+  const ORDER = {
+    ...orderWith("processing", "processing"),
+    items: [
+      line("l-1", 501, 2, "Widget 10mg"),
+      line("l-2", 502, 2, "Gadget 5mg"),
+      { ...line("l-3", GADGET_10, 1, "Gadget 10mg"), fulfilledQty: 1 } as unknown as ExternalItem,
+    ],
+  } as ExternalOrder;
+  const ITEMS: OrderItems = {
+    lines: [
+      { productId: 501, quantity: 2, fulfilledQty: 0, fromBundle: false, itemId: "l-1" },
+      { productId: 502, quantity: 2, fulfilledQty: 0, fromBundle: false, itemId: "l-2" },
+      { productId: GADGET_10, quantity: 1, fulfilledQty: 1, fromBundle: false, itemId: "l-3" },
+    ],
+    unmappedLines: 0,
+    unmappedUnits: 0,
+    bundleLines: 0,
+    unresolvableBundleLines: 0,
+  };
+  const FACTS: ProductFacts[] = [
+    { productId: 501, productName: "Widget 10mg", baseName: null, unit: null, hundredths: null },
+    { productId: 502, productName: "Gadget 5mg", baseName: "Gadget", unit: "mg", hundredths: 500 },
+    { productId: GADGET_10, productName: "Gadget 10mg", baseName: "Gadget", unit: "mg", hundredths: 1000 },
+  ];
+
+  it("partly, the 5 mg credited: the band and the note on its row, and the dialog's acknowledgement", () => {
+    const match = matchOrder({ items: ITEMS, deducted: [{ productId: GADGET_10, out: 2, corrected: 0 }], products: FACTS });
+    expect(match.tolerance?.equivalentGroups).toHaveLength(1);
+    const d = orderDeductionState(match, ITEMS, { rawFulfilledUnits: 1 });
+    expect(d).toMatchObject({ state: "partly", reasons: ["owed"], elsewhereByProduct: { 502: 2 } });
+    expect(d.elsewhereUnits).toBeGreaterThan(0);
+    act(() => {
+      useWorkbench.getState().selectExternalOrder(ORDER, ROWS as unknown as ProductWithQuantity[], 1, d);
+    });
+    const page = renderPage();
+    expect(screen.getByTestId("order-deduction-band")).toHaveTextContent(ELSEWHERE_BAND);
+    const note = screen.getByText("2 already deducted for this order elsewhere");
+    const row = note.closest("div.rounded-xl") as HTMLElement;
+    expect(within(row).getByRole("heading", { name: "Gadget 5mg" })).toBeInTheDocument();
+    page.unmount();
+
+    renderDialog();
+    expect(screen.getByText(COUNTER(0, 1))).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: ELSEWHERE_ACK })).toBeInTheDocument();
+    expect(dialogComplete()).toBeDisabled();
+  });
+});
+
 describe("M3-4 (G1-3) — the deduction could not be checked: the band and the acknowledgement", () => {
   it("the page: the band, no row notes, Complete live", () => {
     seed("processing", "processing", UNKNOWN_DEDUCTION("read-failed"));
@@ -857,18 +911,103 @@ describe("FR1 (B1) — opening the dialog from the page re-reads the order's fac
     expect(fulfilCalls()).toHaveLength(0);
   });
 
-  it("a stale answer (the selection moved while it was out) does nothing", async () => {
+  it("a stale answer (the selection moved while it was out) does nothing; the new selection is checked on its own (FR2 FD1-2)", async () => {
     seed("processing", "processing", deduction());
     openFromPage();
+    const stale = queueAnswer;
+    holdQueue();
     // A new build of the order lands while the read is out (a rebuild).
     seed("processing", "processing", deduction());
     const current = useWorkbench.getState().selectedExternalOrder;
-    await answer(replyWith({ internalStatus: "cancelled", nativeStatus: "cancelled", bucket: "not-eligible" }));
+    expect(queueCalls()).toHaveLength(2);
+    await act(async () => stale.resolve(await ok(replyWith({ internalStatus: "cancelled", nativeStatus: "cancelled", bucket: "not-eligible" }))()));
+    await act(async () => {});
     expect(useWorkbench.getState().selectedExternalOrder).toBe(current);
     expect(inDialog().queryByRole("alert")).toBeNull();
-    // The check died with its selection: nothing holds Complete.
+    // FR2 (FD1-2): the check died with its selection, and the new selection's
+    // own check holds Complete until ITS answer lands.
+    expect(inDialog().getByText("Checking #9001…")).toBeInTheDocument();
+    expect(dialogAction()).toBeDisabled();
+    await answer(replyWith({ deduction: makeQueueDeduction({ state: "none", orderedUnits: 3 }), elsewhereByProduct: {} }));
     expect(inDialog().queryByText("Checking #9001…")).toBeNull();
     expect(dialogAction()).toBeEnabled();
+    expect(queueCalls()).toHaveLength(2);
+  });
+
+  it("FR2 (FD1-2): a bare invalidateInFlightReads while the dialog is open re-checks, and Complete waits for the answer", async () => {
+    seed("processing", "processing", deduction());
+    openFromPage();
+    await answer(replyWith({ deduction: makeQueueDeduction({ state: "none", orderedUnits: 3 }), elsewhereByProduct: {} }));
+    expect(dialogAction()).toBeEnabled();
+    expect(queueCalls()).toHaveLength(1);
+
+    holdQueue();
+    // The flip-back's bump: nothing changes but the generation.
+    act(() => {
+      useWorkbench.getState().invalidateInFlightReads();
+    });
+    expect(queueCalls()).toHaveLength(2);
+    expect(String(queueCalls()[1][0])).toBe("/api/workbench/queue?orderId=ord-1");
+    expect(inDialog().getByText("Checking #9001…")).toBeInTheDocument();
+    expect(dialogAction()).toBeDisabled();
+    await clickPastDisabled(dialogAction());
+    expect(fulfilCalls()).toHaveLength(0);
+
+    // What the re-check found gates the completion: a deduction since.
+    await answer(
+      replyWith({
+        bucket: "partly",
+        deduction: makeQueueDeduction({ state: "partly", reasons: ["owed"], orderedUnits: 3, takenUnits: 1, elsewhereUnits: 1 }),
+        elsewhereByProduct: { 501: 1 },
+      })
+    );
+    expect(inDialog().queryByText("Checking #9001…")).toBeNull();
+    expect(inDialog().getByRole("checkbox", { name: ELSEWHERE_ACK })).toBeInTheDocument();
+    expect(dialogAction()).toBeDisabled();
+  });
+
+  it("FR2 (FD1-2): no re-check loop — exactly one read per bump, and none for a re-stamp", async () => {
+    seed("processing", "processing", deduction());
+    openFromPage();
+    expect(queueCalls()).toHaveLength(1);
+    // The answer re-stamps the selection (a new object, the same generation).
+    const before = useWorkbench.getState().selectedExternalOrder;
+    await answer(replyWith({ deduction: makeQueueDeduction({ state: "none", orderedUnits: 3 }), elsewhereByProduct: {} }));
+    expect(useWorkbench.getState().selectedExternalOrder).not.toBe(before);
+    expect(queueCalls()).toHaveLength(1);
+
+    holdQueue();
+    act(() => {
+      useWorkbench.getState().invalidateInFlightReads();
+    });
+    expect(queueCalls()).toHaveLength(2);
+    // A second bump while that read is out: one more read, and only the latest counts.
+    const second = queueAnswer;
+    holdQueue();
+    act(() => {
+      useWorkbench.getState().invalidateInFlightReads();
+    });
+    expect(queueCalls()).toHaveLength(3);
+    await act(async () => second.resolve(await ok(replyWith({ internalStatus: "cancelled", nativeStatus: "cancelled", bucket: "not-eligible" }))()));
+    await act(async () => {});
+    expect(inDialog().queryByRole("alert")).toBeNull();
+    expect(dialogAction()).toBeDisabled();
+    await answer(replyWith({ deduction: makeQueueDeduction({ state: "none", orderedUnits: 3 }), elsewhereByProduct: {} }));
+    expect(dialogAction()).toBeEnabled();
+    // Settled: the answers re-stamped, and nothing re-issued.
+    await act(async () => {});
+    expect(queueCalls()).toHaveLength(3);
+  });
+
+  it("FR2 (FD1-2): a bump while the dialog is closed issues no read", async () => {
+    seed("processing", "processing", deduction());
+    dialogStub = false;
+    renderPage();
+    act(() => {
+      useWorkbench.getState().invalidateInFlightReads();
+    });
+    await act(async () => {});
+    expect(queueCalls()).toHaveLength(0);
   });
 
   it.each<[string, () => Promise<void>]>([
