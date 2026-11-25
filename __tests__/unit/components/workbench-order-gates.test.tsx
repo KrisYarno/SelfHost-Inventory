@@ -14,9 +14,14 @@
 //   | fully deducted          | Complete disabled, "Already       | refuses, the same way                  |
 //   |                         |   deducted for this order."       |                                        |
 //   | unpaid                  | unchanged                         | acknowledgement UNPAID_ACK             |
+//   | a native status with no | unchanged                         | acknowledgement naming the status      |
+//   |   rule (FR4, QA-3)      |                                   |   (never UNPAID_ACK)                   |
 //   | units deducted          | the cart's band, and a note on    | acknowledgement                        |
 //   |   elsewhere             |   the product's store-order row   |                                        |
 //   | deduction unknown       | the cart's band                   | acknowledgement                        |
+//
+// A refused order (cancelled, fully deducted) shows no band and no row notes
+// either (FR4, QA-4): it is view-only, and its notice says why.
 //
 // The order's acknowledgements are their own block, with their own counter and
 // their own gate on Complete, rendered even with zero skipped lines; they reset
@@ -148,6 +153,9 @@ const ELSEWHERE_ACK =
 const ELSEWHERE_BAND =
   "Some of this order was already deducted outside its order lines (a substitute, a manual cart, or Adjust). Check the box before packing.";
 const UNKNOWN_ACK = "Couldn't check what was already deducted for this order.";
+// F3 S1 FR4 (QA-3), verbatim: a native status with no rule, by its word.
+const UNKNOWN_STATUS_ACK = (word: string) =>
+  `Woo shows this order as "${word}", which isn't a status the workbench knows. Check the order in Woo before packing.`;
 const COUNTER = (x: number, n: number) => `Confirm each before completing (${x} of ${n})`;
 
 // ---------------------------------------------------------------------------
@@ -398,6 +406,85 @@ describe("M3-4 — an unpaid order asks to be acknowledged; out-delivery is paid
     renderDialog();
     expect(screen.queryByRole("checkbox")).toBeNull();
     expect(dialogComplete()).toBeEnabled();
+  });
+});
+
+describe("FR4 (QA-3) — a native status with no rule asks for a check in Woo, never 'isn't paid yet'", () => {
+  it.each<[string, string]>([
+    ["shipped", "Shipped"],
+    ["draft", "Draft"],
+    ["partially-refunded", "Partially refunded"],
+  ])("native %s over internal pending: the page is unchanged; the dialog names %s, and Complete waits for the tap", async (native, word) => {
+    const user = userEvent.setup();
+    seed("pending", native, deduction());
+    const page = renderPage();
+    expect(pageComplete()).toBeEnabled();
+    expect(screen.queryByText(UNKNOWN_STATUS_ACK(word))).toBeNull();
+    page.unmount();
+
+    renderDialog();
+    expect(screen.queryByRole("checkbox", { name: UNPAID_ACK })).toBeNull();
+    expect(screen.queryByText(UNPAID_ACK)).toBeNull();
+    expect(screen.getByText(COUNTER(0, 1))).toBeInTheDocument();
+    const ack = screen.getByRole("checkbox", { name: UNKNOWN_STATUS_ACK(word) });
+    expect(ack).toHaveAttribute("aria-checked", "false");
+    expect(dialogComplete()).toBeDisabled();
+
+    await user.click(ack);
+    expect(ack).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByText(COUNTER(1, 1))).toBeInTheDocument();
+    expect(dialogComplete()).toBeEnabled();
+  });
+
+  it("native on-hold over internal pending is still the unpaid acknowledgement", () => {
+    seed("pending", "on-hold", deduction());
+    renderDialog();
+    expect(screen.getByRole("checkbox", { name: UNPAID_ACK })).toBeInTheDocument();
+    expect(screen.queryByText(/isn't a status the workbench knows/)).toBeNull();
+  });
+
+  it("with units deducted elsewhere too: its own tap beside the elsewhere one ('0 of 2')", async () => {
+    const user = userEvent.setup();
+    seed("pending", "shipped", ELSEWHERE);
+    renderDialog();
+    expect(screen.getByText(COUNTER(0, 2))).toBeInTheDocument();
+    await user.click(screen.getByRole("checkbox", { name: UNKNOWN_STATUS_ACK("Shipped") }));
+    expect(dialogComplete()).toBeDisabled();
+    await user.click(screen.getByRole("checkbox", { name: ELSEWHERE_ACK }));
+    expect(dialogComplete()).toBeEnabled();
+  });
+});
+
+describe("FR4 (QA-4) — a refused order shows no row notes: it is view-only, and its notice says why", () => {
+  // Two units of product 501 (Widget 10mg) noted as deducted elsewhere.
+  const NOTED = { elsewhereUnits: 2, elsewhereByProduct: { 501: 2 } };
+
+  it("a fully deducted order with an elsewhere note: the refusal, and no row note", () => {
+    seed("processing", "processing", deduction({ state: "full", takenUnits: 1, ...NOTED }));
+    renderPage();
+    expect(screen.getByText(ALREADY_DEDUCTED)).toBeInTheDocument();
+    expect(pageComplete()).toBeDisabled();
+    // The store-order rows are still there to view...
+    expect(useWorkbench.getState().orderItems.map((item) => item.product.id)).toEqual([501, 502]);
+    // ...with no note and no band.
+    expect(screen.queryByText(/already deducted for this order elsewhere/)).toBeNull();
+    expect(screen.queryByTestId("order-deduction-band")).toBeNull();
+  });
+
+  it("a cancelled order with an elsewhere note: the cancelled notice, and no row note", () => {
+    seed("processing", "cancelled", deduction({ state: "partly", reasons: ["owed"], takenUnits: 2, ...NOTED }));
+    renderPage();
+    expect(screen.getByText(CANCELLED_SENTENCE)).toBeInTheDocument();
+    expect(screen.queryByText(/already deducted for this order elsewhere/)).toBeNull();
+  });
+
+  it("control: the same note on a partly order still shows, on its row", () => {
+    seed("processing", "processing", deduction({ state: "partly", reasons: ["owed"], takenUnits: 2, ...NOTED }));
+    renderPage();
+    const note = screen.getByText("2 already deducted for this order elsewhere");
+    const row = note.closest("div.rounded-xl") as HTMLElement;
+    expect(within(row).getByRole("heading", { name: "Widget 10mg" })).toBeInTheDocument();
+    expect(screen.getByTestId("order-deduction-band")).toHaveTextContent(ELSEWHERE_BAND);
   });
 });
 
@@ -714,6 +801,8 @@ describe("M3-4 — the order's block: its own counter, its own gate, apart from 
 describe("M3-4 (G2s-13) — the pre-check refuses without the tap, past the disabled action", () => {
   it.each<[string, () => void]>([
     ["unpaid", () => seed("pending", "pending", deduction())],
+    // FR4 (QA-3): a native status with no rule.
+    ["unknown-status", () => seed("pending", "shipped", deduction())],
     ["elsewhere", () => seed("processing", "processing", ELSEWHERE)],
     ["unknown", () => seed("processing", "processing", UNKNOWN_DEDUCTION("read-failed"))],
   ])("%s, untapped: handleComplete sends nothing", async (_label, seedIt) => {

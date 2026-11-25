@@ -25,10 +25,10 @@ export const FIXTURE_GENERATED_AT = "2026-11-24T12:00:00.000Z";
 
 /** The plan's exact definition strings (M1-5). */
 export const FIXTURE_DEFINITIONS: QueueListReply["definitions"] = {
-  toPack: "Paid orders from the last 7 days with nothing deducted for them in this app.",
+  toPack: "Paid orders from the last 7 days with no deduction linked to them in this app.",
   partly:
-    "Orders from the last 90 days where some lines were deducted here and some were not, or a line can't be tracked here.",
-  older: "Paid orders from 8 to 90 days ago with nothing deducted for them in this app.",
+    "Orders from the last 90 days where some lines have a deduction linked here and some do not, or a line can't be tracked here.",
+  older: "Paid orders from 8 to 90 days ago with no deduction linked to them in this app.",
 };
 
 // ---------------------------------------------------------------------------

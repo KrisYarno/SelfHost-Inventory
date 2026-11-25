@@ -13,7 +13,9 @@
  * DESC, id DESC)`. F3 S1 FR1 adds a WPC bundle order (the parent mapped as a
  * bundle AND its children mapped to the parts, through a real bundle link and
  * its components) and a foreign company's order whose id is refused as a
- * cursor (SEC-4).
+ * cursor (SEC-4). F3 S1 FR4 adds QA-1's kit: an admin-made bundle link (no
+ * WPC child lines) fulfilled through its frozen snapshot, beside a separate
+ * line for its part.
  *
  * NOTHING HERE WRITES THROUGH THE APP. `readWorkbenchQueue` is read-only; the
  * fixture goes in by direct `createMany` on this file's own client (no route,
@@ -29,8 +31,9 @@
  * single row is written. It fails closed otherwise (the `concurrency-3.test.ts`
  * ritual).
  *
- * ISOLATION (plan REV 3, R2-14): users 9301-9303, products 9301-9314 (FR1 adds
- * 9313-9314, the WPC bundle's parts; no other gate file names either id), and
+ * ISOLATION (plan REV 3, R2-14): users 9301-9303, products 9301-9315 (FR1 adds
+ * 9313-9314, the WPC bundle's parts, and FR4 adds 9315, QA-1's kit part; no
+ * other gate file names any of them), and
  * every company, integration, link, bundle component's link, order and item id
  * prefixed `f3q-`. The ledger rows carry the gate's location and this file's
  * products only, and are deleted by product id. No table-wide count another gate file pins
@@ -38,7 +41,7 @@
  * the time this file ends; the last test proves the residue is zero.
  */
 
-import type { PrismaClient } from "@prisma/client";
+import { Prisma, type PrismaClient } from "@prisma/client";
 
 import { openClient } from "./clients";
 import { LOCATION_MAIN } from "./seed";
@@ -96,6 +99,7 @@ const P = {
   older: 9312,
   wpcA: 9313,
   wpcB: 9314,
+  qa1Part: 9315,
 } as const;
 const PRODUCT_IDS: number[] = Object.values(P);
 
@@ -274,6 +278,22 @@ const linkId = (productId: number) => `f3q-link-${productId}`;
 /** The WPC parent's bundle link (INT_A): 1 x wpcA, 2 x wpcB. */
 const WPC_BUNDLE_LINK = "f3q-link-wpc-bundle";
 
+/**
+ * F3 S1 FR4 (QA-1): a KIT. The mass-map screen can bundle-map any product, so
+ * a bundle link is not always a WPC parent: this one (3 x qa1Part) has no child
+ * lines in the order. Bought once and fulfilled through its frozen snapshot (a
+ * SALE of 3), beside a separate line of 1 x qa1Part that was never fulfilled.
+ * Truth: 4 ordered, 3 taken, so partly and owed. The max over the two sides
+ * read 3 of 3 and called it done.
+ *
+ * It sits in the second company (INT_X, its own links), so no list, count or
+ * Show all page the member's cases pin moves; the admin, who needs no
+ * membership, reads it in order mode, which runs the lists' own classifier.
+ */
+const QA1_ORDER = "f3q-qa1-kit";
+const QA1_KIT_LINK = "f3q-link-qa1-kit";
+const QA1_PART_LINK = "f3q-link-qa1-part";
+
 async function seedFixture(): Promise<void> {
   await client.user.createMany({
     data: USER_IDS.map((id) => ({
@@ -409,6 +429,94 @@ async function seedFixture(): Promise<void> {
         orderRecordId: order.id,
       })),
     ),
+  });
+
+  // F3 S1 FR4 (QA-1): the kit order, with its own links, rows and ledger.
+  await client.productLink.createMany({
+    data: [
+      {
+        id: QA1_KIT_LINK,
+        integrationId: INT_X,
+        internalProductId: null,
+        externalProductId: "f3q-ext-qa1-kit",
+        isBundle: true,
+      },
+      {
+        id: QA1_PART_LINK,
+        integrationId: INT_X,
+        internalProductId: P.qa1Part,
+        externalProductId: `f3q-ext-${P.qa1Part}`,
+        isBundle: false,
+      },
+    ],
+  });
+  await client.bundleComponent.createMany({
+    data: [{ productLinkId: QA1_KIT_LINK, internalProductId: P.qa1Part, quantity: 3, sortOrder: 0 }],
+  });
+  await client.externalOrder.createMany({
+    data: [
+      {
+        id: QA1_ORDER,
+        companyId: COMPANY_X,
+        integrationId: INT_X,
+        externalId: `ext-${QA1_ORDER}`,
+        orderNumber: "F3Q-2002",
+        internalStatus: "processing",
+        nativeStatus: "processing",
+        total: "12.34",
+        rawPayload: { marker: "f3q-payload-secret" },
+        customerName: "F3Q Customer",
+        customerEmail: PII_EMAIL,
+        externalCreatedAt: ago(30 * HOUR),
+        createdAt: ago(30 * HOUR),
+      },
+    ],
+  });
+  await client.externalOrderItem.createMany({
+    data: [
+      {
+        // The kit: fulfilled once, so the fulfil froze its composition.
+        id: `${QA1_ORDER}-item-0`,
+        orderId: QA1_ORDER,
+        externalProductId: "f3q-ext-qa1-kit",
+        name: "f3q item name secret",
+        quantity: 1,
+        fulfilledQty: 1,
+        price: "1.00",
+        isMapped: true,
+        productLinkId: QA1_KIT_LINK,
+        bundleComponentSnapshot: [
+          { internalProductId: P.qa1Part, internalProductName: `F3Q product ${P.qa1Part}`, quantity: 3, sortOrder: 0 },
+        ],
+      },
+      {
+        // The separate line for the kit's part, never fulfilled.
+        id: `${QA1_ORDER}-item-1`,
+        orderId: QA1_ORDER,
+        externalProductId: `f3q-ext-${P.qa1Part}`,
+        name: "f3q item name secret",
+        quantity: 1,
+        fulfilledQty: 0,
+        price: "1.00",
+        isMapped: true,
+        productLinkId: QA1_PART_LINK,
+        bundleComponentSnapshot: Prisma.DbNull,
+      },
+    ],
+  });
+  await client.inventory_logs.createMany({
+    data: [
+      {
+        userId: MEMBER.id,
+        productId: P.qa1Part,
+        delta: -3,
+        changeTime: ago(29 * HOUR),
+        locationId: LOCATION_MAIN,
+        logType: "SALE",
+        batchId: `f3q-batch-${QA1_ORDER}`,
+        orderRecordId: QA1_ORDER,
+      },
+    ],
   });
 }
 
@@ -764,6 +872,28 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
       const all = wire(await read(user, { mode: "all" }));
       expect(all).toMatchObject({ scope: "no-memberships", orders: [], hasMore: false, nextCursor: null });
     }
+  });
+
+  test("FR4 (QA-1) on real rows: a kit fulfilled through its snapshot beside a separate part line not fulfilled is partly, owed, 4 ordered, 3 taken", async () => {
+    const reply = wire(await read(ADMIN, { mode: "order", orderId: QA1_ORDER }));
+    expect(reply.order.bucket).toBe("partly");
+    expect(reply.order.deduction).toEqual({
+      state: "partly",
+      reasons: ["owed"],
+      // The part's direct side (1) is below the kit's expansion (3): not the
+      // WPC shape, so two purchases, summed.
+      orderedUnits: 4,
+      takenUnits: 3,
+      elsewhereUnits: 0,
+      untrackedLines: 0,
+    });
+    expect(reply.order.elsewhereByProduct).toEqual({});
+    // What the cart still has: the separate part line, which it can deduct.
+    expect(reply.order.lineCount).toBe(1);
+    expect(reply.order.unitCount).toBe(1);
+    expect(reply.order.undeductibleLineCount).toBe(0);
+    // And the member, outside that company, cannot read it.
+    await expect(read(MEMBER, { mode: "order", orderId: QA1_ORDER })).rejects.toMatchObject({ statusCode: 404 });
   });
 
   test("the fixture leaves nothing behind (no table-wide count another file pins can move)", async () => {

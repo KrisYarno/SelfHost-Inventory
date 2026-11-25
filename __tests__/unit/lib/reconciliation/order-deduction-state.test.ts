@@ -460,15 +460,84 @@ describe("orderDeductionState — the plan's cases", () => {
     expect(result.orderedUnits).toBe(4);
   });
 
-  it("[FR1 A1] the accepted residual: a non-WPC bundle plus a separate line for one of its parts reads the max, not the sum", () => {
+  it("[FR1 A1, FR4 QA-1] the accepted residual: a non-WPC bundle plus a separate line of AT LEAST its units of a part reads the max, not the sum", () => {
     // One bundle (X x1, Y x2) with NO child lines, and a separate line of X 1.
-    // Truth: X ordered 2. Max over the two sides reads 1, so with the bundle
-    // packed and the separate X not, the order reads full. Accepted (OC-1
-    // ruling): no bundle-linked line exists outside WPC orders on the copy.
+    // Truth: X ordered 2. X's direct side (1) is not below its bundled side
+    // (1), so it reads as the WPC shape and takes the max, 1: with the bundle
+    // packed and the separate X not, the order reads full. Accepted on the
+    // TRUE premise (FR4 QA-1; OC-1's "no bundle-linked line outside WPC" was
+    // false): order items carry no parent link, so this is indistinguishable
+    // from a WPC parent with its child line. Y has no direct side, so it sums
+    // to its bundled units either way.
     const items = itemsOf([line(11, 1, 1, true), line(12, 2, 2, true), line(11, 1, 0)], { bundleLines: 1 });
     const result = stateOf(items, [out(11, 1), out(12, 2)], { raw: 1 });
     expect(result.state).toBe("full");
     expect(result.orderedUnits).toBe(3);
+  });
+
+  describe("[FR4 QA-1] an admin-made bundle mapping (a kit, no child lines) plus a separate part line", () => {
+    // The mass-map screen can bundle-map any product, so a kit is not always a
+    // WPC parent. KIT: one kit of A x3, which items.ts expands to A 3 (its
+    // fulfilledQty multiplied the same way, through the frozen snapshot).
+    const A = 21;
+    const B = 22;
+    const kit = (fulfilled: boolean) => ({ ...line(A, 3, fulfilled ? 3 : 0, true), itemId: "item-kit" });
+
+    it("the Q/A case: the kit fulfilled, a separate A x1 not: direct 1 < bundled 3 sums, so partly and owed, 4 ordered, 3 taken", () => {
+      // Under the max this read 3 of 3 and called the order done, with the
+      // separate A never packed.
+      const items = itemsOf([kit(true), line(A, 1, 0)], { bundleLines: 1 });
+      // The stored lines: the kit (quantity 1, fulfilledQty 1) and the A line (0).
+      expect(stateOf(items, [out(A, 3)], { raw: 1 })).toEqual({
+        state: "partly",
+        reasons: ["owed"],
+        orderedUnits: 4,
+        takenUnits: 3,
+        elsewhereUnits: 0,
+        elsewhereByProduct: {},
+        untrackedLines: 0,
+      });
+    });
+
+    it("both packed: full, 4 of 4, and nothing reads as deducted elsewhere (the max counted the fourth A as elsewhere, FD3-2)", () => {
+      const items = itemsOf([kit(true), line(A, 1, 1)], { bundleLines: 1 });
+      expect(stateOf(items, [out(A, 4)], { raw: 2 })).toEqual({
+        state: "full",
+        reasons: [],
+        orderedUnits: 4,
+        takenUnits: 4,
+        elsewhereUnits: 0,
+        elsewhereByProduct: {},
+        untrackedLines: 0,
+      });
+      // The same with another line still owed: partly, and still no false
+      // elsewhere signal (under the max the fourth A read as 1 elsewhere).
+      const owed = itemsOf([kit(true), line(A, 1, 1), line(B, 1)], { bundleLines: 1 });
+      const result = stateOf(owed, [out(A, 4)], { raw: 2 });
+      expect(result.state).toBe("partly");
+      expect(result.reasons).toEqual(["owed"]);
+      expect(result.elsewhereUnits).toBe(0);
+      expect(result.elsewhereByProduct).toEqual({});
+    });
+
+    it("nothing packed: none, its units counted as two purchases (4)", () => {
+      const items = itemsOf([kit(false), line(A, 1, 0)], { bundleLines: 1 });
+      const result = stateOf(items, [], { raw: 0 });
+      expect(result.state).toBe("none");
+      expect(result.orderedUnits).toBe(4);
+    });
+
+    it("the mirror, pinned as the ACCEPTED residual: the kit NOT fulfilled, a separate A x3 fulfilled reads full", () => {
+      // Truth: 6 ordered, 3 taken. But direct 3 >= bundled 3 is exactly a WPC
+      // parent (A x3) with its child line (A 3): order items carry no parent
+      // link, so the two shapes cannot be told apart here, and the max reads
+      // 3 of 3. Accepted on that premise (FR4 QA-1).
+      const items = itemsOf([kit(false), line(A, 3, 3)], { bundleLines: 1 });
+      const result = stateOf(items, [out(A, 3)], { raw: 3 });
+      expect(result.state).toBe("full");
+      expect(result.orderedUnits).toBe(3);
+      expect(result.takenUnits).toBe(3);
+    });
   });
 
   it("[FR2 FD1-3, registered] the accepted reading: a WPC order plus a balanced substitute reads partly (fails closed)", () => {

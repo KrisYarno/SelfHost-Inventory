@@ -4,7 +4,14 @@ import { OrderItemComponent } from "./order-item";
 import { useWorkbench } from "@/hooks/use-workbench";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { toneClasses } from "@/components/ui/tone-classes";
-import { CANCELLED_SENTENCE, UNPAID_ACK, orderGate } from "@/lib/workbench/order-status";
+import {
+  CANCELLED_SENTENCE,
+  UNPAID_ACK,
+  orderGate,
+  statusWord,
+  unknownStatusAck,
+  type OrderGate,
+} from "@/lib/workbench/order-status";
 import { cn } from "@/lib/utils";
 import type { SelectedExternalOrder } from "@/types/workbench";
 import { ShoppingCart } from "lucide-react";
@@ -34,35 +41,47 @@ const ELSEWHERE_BAND = `${ELSEWHERE_ACK} Check the box before packing.`;
 /** VERBATIM (plan M3-4): the deduction read failed, or the matcher refused the order. */
 const UNKNOWN_DEDUCTION_ACK = "Couldn't check what was already deducted for this order.";
 
-type OrderAcknowledgement = { key: "unpaid" | "elsewhere" | "unknown"; sentence: string };
+type OrderAcknowledgement = {
+  key: "unpaid" | "unknown-status" | "elsewhere" | "unknown";
+  sentence: string;
+};
 
 type OrderGates = {
-  gate: "cancelled" | "unpaid" | "ok";
+  gate: OrderGate;
   /** Why Complete is refused (a cancelled or a fully deducted order), or null. */
   refusal: string | null;
   /** What the dialog asks the packer to confirm, each on its own. Empty when refused. */
   acknowledgements: OrderAcknowledgement[];
   /** The cart's band, or null. None on a refused order: there is nothing to pack. */
   band: string | null;
+  /**
+   * The store-order rows' notes (`elsewhereByProduct`), or null. None on a
+   * refused order either (F3 S1 FR4, QA-4): it is view-only, and its notice
+   * says why.
+   */
+  rowNotes: Record<number, number> | null;
 };
 
 export function orderGates(order: SelectedExternalOrder | null): OrderGates {
-  if (!order) return { gate: "ok", refusal: null, acknowledgements: [], band: null };
+  if (!order) return { gate: "ok", refusal: null, acknowledgements: [], band: null, rowNotes: null };
   // A build that read no status (an older store shape) gates nothing: an
   // absent status is no evidence of a cancelled or an unpaid order.
-  const gate =
-    order.status !== undefined
-      ? orderGate({ internalStatus: order.status, nativeStatus: order.nativeStatus ?? "" })
-      : "ok";
+  const statuses =
+    order.status !== undefined ? { internalStatus: order.status, nativeStatus: order.nativeStatus ?? "" } : null;
+  const gate = statuses !== null ? orderGate(statuses) : "ok";
   const deduction = order.deduction;
   const refusal =
     gate === "cancelled" ? CANCELLED_SENTENCE : deduction?.state === "full" ? ALREADY_DEDUCTED_SENTENCE : null;
-  if (refusal !== null) return { gate, refusal, acknowledgements: [], band: null };
+  if (refusal !== null) return { gate, refusal, acknowledgements: [], band: null, rowNotes: null };
 
   const elsewhere = (deduction?.elsewhereUnits ?? 0) > 0;
   const unknown = deduction?.state === "unknown";
   const acknowledgements: OrderAcknowledgement[] = [];
   if (gate === "unpaid") acknowledgements.push({ key: "unpaid", sentence: UNPAID_ACK });
+  // F3 S1 FR4 (QA-3): a native status with no rule is named, never called unpaid.
+  if (gate === "unknown-status" && statuses !== null) {
+    acknowledgements.push({ key: "unknown-status", sentence: unknownStatusAck(statusWord(statuses)) });
+  }
   if (elsewhere) acknowledgements.push({ key: "elsewhere", sentence: ELSEWHERE_ACK });
   if (unknown) acknowledgements.push({ key: "unknown", sentence: UNKNOWN_DEDUCTION_ACK });
   return {
@@ -70,6 +89,7 @@ export function orderGates(order: SelectedExternalOrder | null): OrderGates {
     refusal: null,
     acknowledgements,
     band: elsewhere ? ELSEWHERE_BAND : unknown ? UNKNOWN_DEDUCTION_ACK : null,
+    rowNotes: deduction?.elsewhereByProduct ?? null,
   };
 }
 
@@ -84,16 +104,15 @@ interface OrderListProps {
 
 export function OrderList({ readOnly = false }: OrderListProps = {}) {
   const { orderItems, updateItemQuantity, removeItem, getTotalQuantity, selectedExternalOrder } = useWorkbench();
-  // F3 S1 (plan M3-4): the store order's band, in the cart on both layouts.
-  const { band } = orderGates(selectedExternalOrder);
+  // F3 S1 (plan M3-4): the store order's band, in the cart on both layouts,
+  // and the units of each product already deducted for this order outside its
+  // lines, for the store-order rows' own note (none on a refused order, FR4).
+  const { band, rowNotes: elsewhereByProduct } = orderGates(selectedExternalOrder);
   const bandLine = band ? (
     <p data-testid="order-deduction-band" className={cn("mx-4 mt-3 rounded-lg px-3 py-2 text-xs", toneClasses.warning)}>
       {band}
     </p>
   ) : null;
-  // The units of each product already deducted for this order outside its
-  // lines, for the store-order rows' own note.
-  const elsewhereByProduct = selectedExternalOrder?.deduction?.elsewhereByProduct ?? null;
 
   if (orderItems.length === 0) {
     const empty = (

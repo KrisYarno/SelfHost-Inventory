@@ -17,6 +17,15 @@
  * `processing` over internal `cancelled` is paid, and native `on-hold` over
  * internal `processing` is unpaid.
  *
+ * A NATIVE STATUS WITH NO RULE IS NOT "UNPAID" (F3 S1 FR4, QA-3).
+ * `deriveInternalStatus` maps every Woo status it does not know to internal
+ * `pending`, so internal `pending` under an unruled native status (`shipped`,
+ * `draft`, `partially-refunded`) is no evidence the order is unpaid. The gate
+ * says `unknown-status` and names the word Woo shows instead; "This order isn't
+ * paid yet." stays for `UNPAID_NATIVE`. The eligibility rule is unchanged:
+ * such an order is still not eligible, so it is never in To pack, only in
+ * Show all.
+ *
  * `out-delivery` and `ready-pickup` are PAID (Kris 2026-11-24). Both come from
  * the Local Delivery and Store Pickup plugin, which places them after
  * `processing`. Its `ldsp-queued` sits before processing, so it is unpaid.
@@ -52,6 +61,14 @@ const UNPAID_NATIVE_SET: ReadonlySet<string> = new Set(UNPAID_NATIVE);
 export const CANCELLED_SENTENCE = 'This order was cancelled in Woo: nothing to deduct.';
 export const UNPAID_ACK = "This order isn't paid yet.";
 
+/** VERBATIM (F3 S1 FR4, QA-3): the acknowledgement for a native status with no rule, by its word. */
+export function unknownStatusAck(word: string): string {
+  return `Woo shows this order as "${word}", which isn't a status the workbench knows. Check the order in Woo before packing.`;
+}
+
+/** The completion gate's answers. */
+export type OrderGate = 'cancelled' | 'unpaid' | 'unknown-status' | 'ok';
+
 /**
  * Lowercased, and tolerant of a missing value at runtime: the type says
  * non-null, but a caller holding an older store shape can still hand over
@@ -79,16 +96,20 @@ export function isEligibleStatus(s: StatusPair): boolean {
  *   - a native status in `UNPAID_NATIVE` -> `unpaid`;
  *   - a native status in `PAID_NATIVE` -> `ok`;
  *   - otherwise the internal status: `cancelled` -> `cancelled`, `pending` ->
- *     `unpaid`, anything else -> `ok`.
+ *     `unknown-status` (FR4, QA-3: the sync's catch-all, not a payment fact),
+ *     anything else -> `ok`.
+ * An EMPTY native status is not a word Woo showed (the schema makes it
+ * non-null; only an older selection shape hands over none), so there is no
+ * status to name: internal `pending` keeps the unpaid gate there, as before.
  */
-export function orderGate(s: StatusPair): 'cancelled' | 'unpaid' | 'ok' {
+export function orderGate(s: StatusPair): OrderGate {
   const native = lower(s.nativeStatus);
   if (CANCELLED_NATIVE_SET.has(native)) return 'cancelled';
   if (UNPAID_NATIVE_SET.has(native)) return 'unpaid';
   if (PAID_NATIVE_SET.has(native)) return 'ok';
   const internal = lower(s.internalStatus);
   if (internal === 'cancelled') return 'cancelled';
-  if (internal === 'pending') return 'unpaid';
+  if (internal === 'pending') return native === '' ? 'unpaid' : 'unknown-status';
   return 'ok';
 }
 

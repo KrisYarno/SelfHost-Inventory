@@ -26,11 +26,20 @@
  * parent into the parts and the children name them again. Summed, a correctly
  * packed bundle order reads as half packed for 90 days. So per product the
  * ordered units are the LARGER of the direct lines' sum and the bundle
- * expansion's sum (`fromBundle`), and the fulfilled units the same way. The
- * known residual of max over sum, pinned as an accepted reading: an order with
- * a bundle AND a separate line for one of its parts, outside the
- * parent-plus-children shape, reads the part's ordered units as the max, not
- * the sum (no bundle-linked line exists outside those orders on the copy).
+ * expansion's sum (`fromBundle`), and the fulfilled units the same way.
+ *
+ * BUT ONLY IN THAT SHAPE (F3 S1 FR4, QA-1). A bundle link is not only a WPC
+ * parent: the mass-map screen can bundle-map any product, so a kit with no
+ * child lines can sit beside a separate line for one of its parts. Per product
+ * `p`, with direct(p) and bundled(p) the two sides' sums:
+ *   - direct(p) < bundled(p): the children are not stored as lines, so it is
+ *     not the WPC shape, and the two sides are two purchases: the SUM, for the
+ *     ordered and the fulfilled units alike;
+ *   - direct(p) >= bundled(p): the WPC shape (children present, maybe with a
+ *     standalone extra): the MAX, as above.
+ * The accepted residual, pinned: order items carry no parent link, so a kit
+ * beside a separate line of at least the kit's own units of a part reads as
+ * the WPC shape, by the max, and can read done while the kit is unpacked.
  *
  * WHAT COUNTS AS "SOMETHING WAS DEDUCTED" (F3 S1 FR1, SEC-1; reverses R2-4):
  *   - any fulfilled unit on ANY stored line, unmapped lines included
@@ -77,9 +86,10 @@
  * BALANCED tolerance group, whose other side is a product the matcher read
  * `over` or `extra`: its ledger exceeds what the matcher counts as ordered of
  * it, which is at least `ordered(p)` here (the matcher sums the lines; this
- * module takes the larger side), and a fulfil never serves more than a line's
- * quantity (`lib/fulfillment.ts`, `remainingQty`). So that substitute's
- * ledger exceeds its fulfilled units, and it counts in `elsewhereUnits`.
+ * module takes the larger side, or outside the WPC shape that same sum), and a
+ * fulfil never serves more than a line's quantity (`lib/fulfillment.ts`,
+ * `remainingQty`). So that substitute's ledger exceeds its fulfilled units,
+ * and it counts in `elsewhereUnits`.
  * The suite's property wrapper checks it on every case. The premise is that a
  * line's `fulfilledQty` never exceeds its `quantity`: the fulfil caps it, but
  * the store sync rewrites `quantity` and never `fulfilledQty`
@@ -110,7 +120,7 @@ export type OrderDeduction = {
   state: DeductionState;
   /** [] for none and full; for partly, `owed` then `untracked-lines`; for unknown, its one reason. */
   reasons: DeductionReason[];
-  /** Σ over products of ordered(p) (expanded, bundles counted once; always known). */
+  /** Σ over products of ordered(p) (expanded, a WPC bundle's parts counted once; always known). */
   orderedUnits: number;
   /** Σ over ordered products of min(ordered, max(ledger, fulfilled)); null when unknown. */
   takenUnits: number | null;
@@ -160,18 +170,30 @@ export type OrderDeductionFacts = {
   rawFulfilledUnits: number;
 };
 
-/** The larger of the sides that are present; a side with no line is not a 0 that wins. */
-function larger(direct: number | undefined, bundled: number | undefined): number {
-  if (direct === undefined) return bundled ?? 0;
-  if (bundled === undefined) return direct;
-  return Math.max(direct, bundled);
+/**
+ * F3 S1 FR4 (QA-1): one product's ordered and fulfilled units from its two
+ * sides. Fewer direct units than the bundles expand to means the bundle's
+ * children are not stored as lines (not the WPC shape): two purchases, summed.
+ * Otherwise the WPC shape, where the children name the parts again: the max.
+ * A side with no line is 0, so it never wins the max and adds nothing to the sum.
+ */
+function combine(
+  direct: number,
+  bundled: number,
+  directFulfilled: number,
+  bundledFulfilled: number,
+): { ordered: number; fulfilled: number } {
+  if (direct < bundled) return { ordered: direct + bundled, fulfilled: directFulfilled + bundledFulfilled };
+  return { ordered: Math.max(direct, bundled), fulfilled: Math.max(directFulfilled, bundledFulfilled) };
 }
 
 /**
- * Per product `p`, over the union of the ledger side and the ordered lines:
+ * Per product `p`, over the union of the ledger side and the ordered lines,
+ * with direct(p) = Σ direct lines.quantity and bundled(p) = Σ bundle-expanded
+ * lines.quantity (dF(p) and bF(p) their fulfilledQty sums):
  *
- *   ordered(p)      max(Σ direct lines.quantity, Σ bundle-expanded lines.quantity)
- *   fulfilled(p)    max(Σ direct lines.fulfilledQty, Σ bundle-expanded lines.fulfilledQty)
+ *   ordered(p)      direct(p) < bundled(p) ? direct(p) + bundled(p) : max(direct(p), bundled(p))
+ *   fulfilled(p)    direct(p) < bundled(p) ? dF(p) + bF(p) : max(dF(p), bF(p))
  *   ledger(p)       max(0, perProduct.deducted)
  *   kind(p)         perProduct.kind (after tolerance)
  *   owed(p)         ordered(p) > 0 AND kind(p) !== null AND max(ledger(p), fulfilled(p)) < ordered(p)
@@ -204,10 +226,15 @@ export function orderDeductionState(
   const ordered = new Map<number, number>();
   const fulfilled = new Map<number, number>();
   for (const productId of Array.from(new Set([...Array.from(direct.keys()), ...Array.from(bundled.keys())]))) {
-    const orderedP = larger(direct.get(productId), bundled.get(productId));
-    orderedUnits += orderedP;
-    ordered.set(productId, orderedP);
-    fulfilled.set(productId, larger(directFulfilled.get(productId), bundledFulfilled.get(productId)));
+    const sides = combine(
+      direct.get(productId) ?? 0,
+      bundled.get(productId) ?? 0,
+      directFulfilled.get(productId) ?? 0,
+      bundledFulfilled.get(productId) ?? 0,
+    );
+    orderedUnits += sides.ordered;
+    ordered.set(productId, sides.ordered);
+    fulfilled.set(productId, sides.fulfilled);
   }
   const untrackedLines = items.unmappedLines + items.unresolvableBundleLines;
 

@@ -8,7 +8,8 @@
  * (native wins; the internal fallback), `orderGate` for each internal status,
  * and that `refunded` and `failed` gate as cancelled (OC-12). F3 S1 FR1
  * (CR1-3): the native status wins in the gate too, and both drift shapes are
- * pinned.
+ * pinned. F3 S1 FR4 (QA-3): internal `pending` under a native status with no
+ * rule is `unknown-status`, named by its word, never "isn't paid yet".
  */
 
 import {
@@ -22,6 +23,7 @@ import {
   isEligibleStatus,
   orderGate,
   statusWord,
+  unknownStatusAck,
 } from "@/lib/workbench/order-status";
 
 const pair = (internalStatus: string, nativeStatus: string) => ({ internalStatus, nativeStatus });
@@ -35,6 +37,10 @@ describe("the constants", () => {
     expect(ORDER_LINKING_FROM).toBe("2026-08-14");
     expect(CANCELLED_SENTENCE).toBe("This order was cancelled in Woo: nothing to deduct.");
     expect(UNPAID_ACK).toBe("This order isn't paid yet.");
+    // FR4 (QA-3), verbatim.
+    expect(unknownStatusAck("Shipped")).toBe(
+      'Woo shows this order as "Shipped", which isn\'t a status the workbench knows. Check the order in Woo before packing.',
+    );
   });
 });
 
@@ -181,10 +187,12 @@ describe("orderGate — for each internal status", () => {
     expect(orderGate(pair("cancelled", "on-hold"))).toBe("unpaid");
   });
 
-  it("an unruled native status falls back to the internal one: pending is unpaid, anything else ok", () => {
-    expect(orderGate(pair("pending", "some-gateway-state"))).toBe("unpaid");
+  it("an unruled native status falls back to the internal one: pending is unknown-status (FR4, QA-3), anything else ok", () => {
+    expect(orderGate(pair("pending", "some-gateway-state"))).toBe("unknown-status");
     expect(orderGate(pair("fulfilled", "some-gateway-state"))).toBe("ok");
     expect(orderGate(pair("processing", ""))).toBe("ok");
+    // An EMPTY native status is no word Woo showed, so there is none to name:
+    // internal pending keeps the unpaid gate (the orderGate doc comment).
     expect(orderGate(pair("pending", ""))).toBe("unpaid");
   });
 
@@ -198,8 +206,39 @@ describe("orderGate — for each internal status", () => {
 
   it("is lowercased", () => {
     expect(orderGate(pair("CANCELLED", "some-gateway-state"))).toBe("cancelled");
-    expect(orderGate(pair("PENDING", "Some-State"))).toBe("unpaid");
+    expect(orderGate(pair("PENDING", "Some-State"))).toBe("unknown-status");
     expect(orderGate(pair("pending", "On-Hold"))).toBe("unpaid");
     expect(orderGate(pair("pending", "Refunded"))).toBe("cancelled");
+  });
+});
+
+describe("FR4 (QA-3) — a native status with no rule is not called unpaid", () => {
+  // `deriveInternalStatus` maps every Woo status it does not know to internal
+  // pending, so that pair is what the sync writes for these.
+  it.each<[string, string]>([
+    ["shipped", "Shipped"],
+    ["draft", "Draft"],
+    ["partially-refunded", "Partially refunded"],
+  ])("native %s over internal pending: unknown-status, named %s; still not eligible", (native, word) => {
+    expect(orderGate(pair("pending", native))).toBe("unknown-status");
+    expect(statusWord(pair("pending", native))).toBe(word);
+    expect(unknownStatusAck(statusWord(pair("pending", native)))).toBe(
+      `Woo shows this order as "${word}", which isn't a status the workbench knows. Check the order in Woo before packing.`,
+    );
+    // isEligibleStatus is unchanged: never in To pack, only in Show all.
+    expect(isEligibleStatus(pair("pending", native))).toBe(false);
+  });
+
+  it("on-hold (a ruled unpaid status) over internal pending is still unpaid, as is every UNPAID_NATIVE status", () => {
+    expect(orderGate(pair("pending", "on-hold"))).toBe("unpaid");
+    for (const native of UNPAID_NATIVE) expect(orderGate(pair("pending", native))).toBe("unpaid");
+  });
+
+  it("the same unruled statuses under a paid or cancelled internal status keep their fallback", () => {
+    for (const native of ["shipped", "draft", "partially-refunded"]) {
+      expect(orderGate(pair("processing", native))).toBe("ok");
+      expect(orderGate(pair("fulfilled", native))).toBe("ok");
+      expect(orderGate(pair("cancelled", native))).toBe("cancelled");
+    }
   });
 });
