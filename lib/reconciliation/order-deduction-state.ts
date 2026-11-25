@@ -59,8 +59,10 @@
  *
  * TWO FIGURES, TWO UNITS, NEVER COMPARED (F3 S1 FR3, FD2-1/FD2-2):
  *   - `elsewhereUnits` is a PHYSICAL count: the units that left against this
- *     order beyond what its own lines' `fulfilledQty` accounts for, of
- *     whatever product left. One 10 mg standing in for two 5 mg is 1. It
+ *     order beyond what its own lines account for: past min(`fulfilledQty`,
+ *     the line's quantity), of whatever product left (one accepted exception:
+ *     a pre-stamping fulfil plus a later ledgered Adjust on the same product
+ *     reads by max, not sum, so it can under-read; see the max-not-sum note). One 10 mg standing in for two 5 mg is 1. It
  *     feeds the band, the acknowledgement and the queue's figure.
  *   - `elsewhereByProduct` is per ORDERED product, in that line's ordered
  *     units: the same 10 mg notes "2" on the 5 mg row, because two of the 5 mg
@@ -114,7 +116,7 @@ export type OrderDeduction = {
   takenUnits: number | null;
   /**
    * A PHYSICAL unit count (F3 S1 FR3, FD2-1): Σ over ordered products of
-   * beyond(p), the ledger units past what the line records as fulfilled, plus
+   * beyond(p), the ledger units past min(fulfilled, ordered) for the line, plus
    * every unordered product's ledger units. Never compared with
    * `elsewhereByProduct`, which is in ordered units. Null when unknown.
    */
@@ -173,7 +175,7 @@ function larger(direct: number | undefined, bundled: number | undefined): number
  *   ledger(p)       max(0, perProduct.deducted)
  *   kind(p)         perProduct.kind (after tolerance)
  *   owed(p)         ordered(p) > 0 AND kind(p) !== null AND max(ledger(p), fulfilled(p)) < ordered(p)
- *   beyond(p)       max(0, ledger(p) - fulfilled(p))                   (physical units)
+ *   beyond(p)       max(0, ledger(p) - min(fulfilled(p), ordered(p)))  (physical units)
  *   elsewhere(p)    ordered(p) > 0 ? max(0, min(ordered(p) - fulfilled(p), beyond(p))) : 0   (ordered units)
  *   credit(p)       Σ the units of p in every balanced tolerance group's shortfall
  *   elsewhereFor(p) min(ordered(p) - fulfilled(p), elsewhere(p) + credit(p)), ordered p only

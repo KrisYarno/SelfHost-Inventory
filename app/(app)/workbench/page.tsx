@@ -1187,8 +1187,10 @@ export default function WorkbenchPage() {
    * for a store order, Complete waits until that answer is for the store's
    * generation NOW. So the very commit that carries a new generation already
    * holds Complete, before the effect below has issued its re-check. The
-   * read never throws and gives up at its 15 s clock, so an answer always
-   * comes, and closing the dialog ends the wait.
+   * read never throws and gives up at its 15 s clock (on a runtime with
+   * neither `AbortSignal.timeout` nor `AbortController` it waits on the
+   * browser's own clock), so an answer comes, and closing the dialog ends the
+   * wait.
    */
   const [answeredSeq, setAnsweredSeq] = useState<number | null>(null);
   const checkReadSeqRef = useRef(0);
