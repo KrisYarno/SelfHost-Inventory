@@ -1179,9 +1179,18 @@ export default function WorkbenchPage() {
    * "couldn't check" acknowledgement appears; it never clears the cart. The
    * check is scoped to the generation it was issued under (a selection change
    * ends it and its answer does nothing), and only the latest check counts.
+   *
+   * FR3 (FD2-3): "checking" is DERIVED FROM POSITIVE EVIDENCE, not set when a
+   * check goes out. `answeredSeq` is the generation the latest check's answer
+   * (a re-stamp, or the unknown deduction a failed, thrown or timed-out read
+   * stamps) was made for; issuing a check clears it. While the dialog is open
+   * for a store order, Complete waits until that answer is for the store's
+   * generation NOW. So the very commit that carries a new generation already
+   * holds Complete, before the effect below has issued its re-check. The
+   * read never throws and gives up at its 15 s clock, so an answer always
+   * comes, and closing the dialog ends the wait.
    */
-  const [checking, setChecking] = useState<{ seq: number } | null>(null);
-  const checkingOrder = checking !== null && checking.seq === selectionSeq;
+  const [answeredSeq, setAnsweredSeq] = useState<number | null>(null);
   const checkReadSeqRef = useRef(0);
   /** The generation the latest check was issued under (FR2, FD1-2). */
   const checkIssuedSeqRef = useRef<number | null>(null);
@@ -1190,11 +1199,11 @@ export default function WorkbenchPage() {
       const seq = useWorkbench.getState().selectionSeq;
       const mine = ++checkReadSeqRef.current;
       checkIssuedSeqRef.current = seq;
-      setChecking({ seq });
+      setAnsweredSeq(null);
       void readOrderDeduction(orderId).then((reply) => {
         if (!pageAliveRef.current || mine !== checkReadSeqRef.current) return;
         restampOrderFacts(seq, orderId, orderFactsFrom(reply, orderId));
-        setChecking(null);
+        setAnsweredSeq(seq);
       });
     },
     [restampOrderFacts]
@@ -1208,9 +1217,12 @@ export default function WorkbenchPage() {
    * nobody re-read. So while the dialog is open for a store order, every new
    * generation re-issues the check, and "Checking #N…" holds Complete again
    * until its own answer lands. `restampOrderFacts` keeps the generation, so
-   * an answer never re-issues it: one read per generation (pinned).
+   * an answer never re-issues it: one read per generation (pinned). FR3
+   * (FD2-3): the hold itself is derived, so it starts in the commit that
+   * carries the new generation; this effect only issues the read.
    */
   const checkOrderId = showCompleteDialog ? (selectedExternalOrder?.id ?? null) : null;
+  const checkingOrder = checkOrderId !== null && answeredSeq !== selectionSeq;
   useEffect(() => {
     if (checkOrderId === null) return;
     // The store's generation now, not this render's: the open's own check was

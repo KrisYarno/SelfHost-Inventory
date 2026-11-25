@@ -102,11 +102,20 @@ jest.mock("@/components/workbench/mobile-cart-sheet", () => ({
 let dialogStub = true;
 /** Whether the page last asked its (stubbed) dialog to be open. */
 let pageDialogOpen: boolean | undefined;
+/**
+ * F3 S1 FR3 (FD2-3): called at every commit of the page's dialog, from a
+ * layout effect: after the DOM is written, BEFORE the page's passive effects
+ * (the re-check is issued from one) run.
+ */
+let onDialogCommit: ((props: Record<string, unknown>) => void) | null = null;
 jest.mock("@/components/workbench/complete-order-dialog", () => {
   const actual = jest.requireActual("@/components/workbench/complete-order-dialog");
   return {
     ...actual,
     CompleteOrderDialog: (props: Record<string, unknown>) => {
+      React.useLayoutEffect(() => {
+        onDialogCommit?.(props);
+      });
       if (dialogStub) {
         pageDialogOpen = props.open as boolean;
         return null;
@@ -209,6 +218,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   dialogStub = true;
   pageDialogOpen = undefined;
+  onDialogCommit = null;
   sheetProps = null;
   Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 1024 });
   fetchMock = jest.fn(async () => ({ ok: true, status: 200, json: async () => ({ success: true }) }) as unknown as Response);
@@ -545,7 +555,9 @@ describe("FR2 (FD1-1) — the substitute is itself an ORDERED product: the band,
     expect(match.tolerance?.equivalentGroups).toHaveLength(1);
     const d = orderDeductionState(match, ITEMS, { rawFulfilledUnits: 1 });
     expect(d).toMatchObject({ state: "partly", reasons: ["owed"], elsewhereByProduct: { 502: 2 } });
-    expect(d.elsewhereUnits).toBeGreaterThan(0);
+    // FR3 (FD2-1): a physical count, the one extra Gadget 10mg; the row note
+    // stays in the 5 mg line's ordered units (2).
+    expect(d.elsewhereUnits).toBe(1);
     act(() => {
       useWorkbench.getState().selectExternalOrder(ORDER, ROWS as unknown as ProductWithQuantity[], 1, d);
     });
@@ -554,6 +566,55 @@ describe("FR2 (FD1-1) — the substitute is itself an ORDERED product: the band,
     const note = screen.getByText("2 already deducted for this order elsewhere");
     const row = note.closest("div.rounded-xl") as HTMLElement;
     expect(within(row).getByRole("heading", { name: "Gadget 5mg" })).toBeInTheDocument();
+    page.unmount();
+
+    renderDialog();
+    expect(screen.getByText(COUNTER(0, 1))).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: ELSEWHERE_ACK })).toBeInTheDocument();
+    expect(dialogComplete()).toBeDisabled();
+  });
+});
+
+describe("FR3 (FD2-1) — a hand-added extra of an ORDERED product past its ordered units, outside any family: the band and the acknowledgement (REAL classifier)", () => {
+  // 2 x Widget 10mg (501), both fulfilled (so the build skips the line), and
+  // 1 x Gadget 5mg (502), still owed: different families. One more Widget was
+  // deducted against the order. Capped at the Widget line's quantity, that
+  // unit read 0: no band and no acknowledgement for a unit that left.
+  const ORDER = {
+    ...orderWith("processing", "processing"),
+    items: [
+      { ...line("l-1", 501, 2, "Widget 10mg"), fulfilledQty: 2 } as unknown as ExternalItem,
+      line("l-2", 502, 1, "Gadget 5mg"),
+    ],
+  } as ExternalOrder;
+  const ITEMS: OrderItems = {
+    lines: [
+      { productId: 501, quantity: 2, fulfilledQty: 2, fromBundle: false, itemId: "l-1" },
+      { productId: 502, quantity: 1, fulfilledQty: 0, fromBundle: false, itemId: "l-2" },
+    ],
+    unmappedLines: 0,
+    unmappedUnits: 0,
+    bundleLines: 0,
+    unresolvableBundleLines: 0,
+  };
+  const FACTS: ProductFacts[] = [
+    { productId: 501, productName: "Widget 10mg", baseName: "Widget", unit: "mg", hundredths: 1000 },
+    { productId: 502, productName: "Gadget 5mg", baseName: "Gadget", unit: "mg", hundredths: 500 },
+  ];
+
+  it("partly, elsewhere 1: the band in the cart, no row note, and the dialog's acknowledgement", () => {
+    const match = matchOrder({ items: ITEMS, deducted: [{ productId: 501, out: 3, corrected: 0 }], products: FACTS });
+    expect(match.tolerance?.equivalentGroups ?? []).toEqual([]);
+    const d = orderDeductionState(match, ITEMS, { rawFulfilledUnits: 2 });
+    expect(d).toMatchObject({ state: "partly", reasons: ["owed"], elsewhereUnits: 1, elsewhereByProduct: {} });
+    act(() => {
+      useWorkbench.getState().selectExternalOrder(ORDER, ROWS as unknown as ProductWithQuantity[], 1, d);
+    });
+    const page = renderPage();
+    expect(screen.getByTestId("order-deduction-band")).toHaveTextContent(ELSEWHERE_BAND);
+    expect(screen.queryByText(/already deducted for this order elsewhere/)).toBeNull();
+    // An acknowledgement is not a refusal: the page lets the dialog open.
+    expect(pageComplete()).toBeEnabled();
     page.unmount();
 
     renderDialog();
@@ -966,6 +1027,67 @@ describe("FR1 (B1) — opening the dialog from the page re-reads the order's fac
     expect(dialogAction()).toBeDisabled();
   });
 
+  it("FR3 (FD2-3): the very commit that carries a new generation already holds Complete, before the re-check is issued", async () => {
+    seed("processing", "processing", deduction());
+    openFromPage();
+    await answer(replyWith({ deduction: makeQueueDeduction({ state: "none", orderedUnits: 3 }), elsewhereByProduct: {} }));
+    expect(dialogAction()).toBeEnabled();
+    expect(queueCalls()).toHaveLength(1);
+
+    // Each commit of the dialog, as it is written and before any passive
+    // effect of that commit has run.
+    const commits: Array<{ seq: number; reads: number; checking: unknown; disabled: boolean }> = [];
+    onDialogCommit = (props) =>
+      commits.push({
+        seq: useWorkbench.getState().selectionSeq,
+        reads: queueCalls().length,
+        checking: props.checkingOrder,
+        disabled: (dialogAction() as HTMLButtonElement).disabled,
+      });
+    holdQueue();
+    const issued = useWorkbench.getState().selectionSeq;
+    act(() => {
+      useWorkbench.getState().invalidateInFlightReads();
+    });
+    onDialogCommit = null;
+
+    // The first commit under the new generation: the re-check is not out yet
+    // (one read so far), and Complete is already held.
+    const first = commits.find((c) => c.seq === issued + 1);
+    expect(first).toEqual({ seq: issued + 1, reads: 1, checking: true, disabled: true });
+    // No commit under the new generation ever had Complete live.
+    expect(commits.filter((c) => c.seq === issued + 1 && !c.disabled)).toEqual([]);
+    // Then the effect issued it, once.
+    expect(queueCalls()).toHaveLength(2);
+    await answer(replyWith({ deduction: makeQueueDeduction({ state: "none", orderedUnits: 3 }), elsewhereByProduct: {} }));
+    expect(inDialog().queryByText("Checking #9001…")).toBeNull();
+    expect(dialogAction()).toBeEnabled();
+    expect(queueCalls()).toHaveLength(2);
+  });
+
+  it("FR3 (FD2-3): reopening the dialog under the same generation holds Complete again until its own answer", async () => {
+    seed("processing", "processing", deduction());
+    dialogStub = false;
+    renderPage();
+    fireEvent.click(pageComplete());
+    await answer(replyWith({ deduction: makeQueueDeduction({ state: "none", orderedUnits: 3 }), elsewhereByProduct: {} }));
+    expect(dialogAction()).toBeEnabled();
+    const seq = useWorkbench.getState().selectionSeq;
+
+    fireEvent.click(inDialog().getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    holdQueue();
+    fireEvent.click(pageComplete());
+    // The same generation: an answer for it landed before, and does not count
+    // for this opening's check.
+    expect(useWorkbench.getState().selectionSeq).toBe(seq);
+    expect(queueCalls()).toHaveLength(2);
+    expect(inDialog().getByText("Checking #9001…")).toBeInTheDocument();
+    expect(dialogAction()).toBeDisabled();
+    await answer(replyWith({ deduction: makeQueueDeduction({ state: "none", orderedUnits: 3 }), elsewhereByProduct: {} }));
+    expect(dialogAction()).toBeEnabled();
+  });
+
   it("FR2 (FD1-2): no re-check loop — exactly one read per bump, and none for a re-stamp", async () => {
     seed("processing", "processing", deduction());
     openFromPage();
@@ -1013,6 +1135,12 @@ describe("FR1 (B1) — opening the dialog from the page re-reads the order's fac
   it.each<[string, () => Promise<void>]>([
     ["a rejected read", async () => {
       await act(async () => queueAnswer.reject(new TypeError("Failed to fetch")));
+      await act(async () => {});
+    }],
+    // FR3 (FD2-3): the read's 15 s clock gives up with a TimeoutError; that
+    // is an answer too, so Complete is never held for want of one.
+    ["a timed-out read (its 15 s clock)", async () => {
+      await act(async () => queueAnswer.reject(new DOMException("The operation timed out.", "TimeoutError")));
       await act(async () => {});
     }],
     ["a 503", async () => {

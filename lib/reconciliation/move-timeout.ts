@@ -27,8 +27,13 @@ export type MoveUnanswered = { error: typeof MOVE_UNANSWERED_SENTENCE; code: "TI
 /**
  * `AbortSignal.timeout` rejects the fetch with a `DOMException` NAMED
  * `TimeoutError`. A browser without it aborts at this module's clock all the
- * same, through `timeoutSignal`'s `AbortController` fallback below, and that
- * fallback is this module's own abort: it names its reason `TimeoutError` too.
+ * same, through `timeoutSignal`'s `AbortController` fallback below, which
+ * names its abort reason `TimeoutError` too. Whether the fetch rejects WITH
+ * that reason is the engine's (F3 S1 FR3, FD2-5): one that rejects an aborted
+ * fetch with a plain `AbortError` instead reads the fallback's abort as
+ * UNANSWERED here (and the workbench's order reads as "Couldn't open #N", not
+ * "it took too long"). The clock and the outcome-unknown handling are the
+ * same either way; only the label differs.
  * The NAME is what is checked, not the class: an abort can arrive from another
  * realm. Any other abort (a hand abort, name `AbortError`) is deliberately NOT
  * this — nobody aborts a move by hand.
@@ -55,9 +60,13 @@ export function moveAbortSignal(): AbortSignal | undefined {
  * THE FALLBACK KEEPS THE CLOCK (F3 S1 FR1, OC-6). Where `AbortSignal.timeout`
  * is missing, a plain `AbortController` aborts after `ms` with a
  * `DOMException` named `TimeoutError` — the name `isTimeoutAbort` reads — so a
- * read that hangs on an older WebView still gives up, and is still told apart
- * from every other rejection. Only a runtime with no `AbortController` at all
- * gets `undefined` (the fetch then runs on the browser's own clock).
+ * read that hangs on an older WebView still gives up at `ms`. It is told apart
+ * from other rejections only where the engine's fetch rejects with the
+ * signal's reason (FR3, FD2-5): an engine that rejects with a plain
+ * `AbortError` reads it as UNANSWERED, or "Couldn't open #N", rather than
+ * TIMEOUT, or "it took too long". The clock and the outcome-unknown handling
+ * are the same. Only a runtime with no `AbortController` at all gets
+ * `undefined` (the fetch then runs on the browser's own clock).
  */
 export function timeoutSignal(ms: number): AbortSignal | undefined {
   if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {

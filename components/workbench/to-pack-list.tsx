@@ -279,7 +279,7 @@ export function ToPackList({
                     {`${deduction.takenUnits} of ${deduction.orderedUnits} units deducted here (bundle parts counted)`}
                     {/* F3 S1 FR2 (FD1-4): "N of M" counts the order's own lines only, so
                         a substitute, a manual cart or an Adjust says itself. */}
-                    {/* Orchestrator, FR2 copy: no count here. `elsewhereUnits` is floored at the noted ordered units (FD1-1), so a number would overstate what physically left when one 10 mg stood in for two 5 mg. */}
+                    {/* Orchestrator, FR2 copy: no count here. Since FR3 `elsewhereUnits` is a physical count, but it is not comparable with the line's "N of M" (ordered units), so the suffix stays a plain statement. */}
                     {(deduction.elsewhereUnits ?? 0) > 0 && " · some deducted outside its lines"}
                   </p>
                 )

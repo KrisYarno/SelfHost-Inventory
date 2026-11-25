@@ -46,21 +46,44 @@
  * Owed and untracked lines still decide partly against full.
  *
  * "DEDUCTED ELSEWHERE" RAISES ON SUBSTITUTES AND EXTRAS TOO (F3 S1 FR1, CR1-1):
- *   - an ordered product's own ledger units beyond what was fulfilled
- *     (`elsewhere(p)`, below);
+ *   - an ordered product's own ledger units beyond what its line records as
+ *     fulfilled, ALL of them (F3 S1 FR3, FD2-1): a hand-added extra of an
+ *     ordered product past its ordered units left against this order too;
  *   - every unit of a product the order did not name (`ordered(p) === 0`):
  *     those feed `elsewhereUnits` only, because there is no cart row to note;
  *   - and a tolerance-balanced substitution credits the ordered products it
  *     stood in for (`tolerance.equivalentGroups[].shortfall[]`), capped at what
  *     each still lacks, so the ordered product's cart row says so. The credit
- *     is per product only: an unordered substitute's own units are already in
+ *     is per product only: the substitute's own units are already in
  *     `elsewhereUnits`, and one deduction is not counted twice.
- *   - A ROW NOTE NEVER SHOWS WITHOUT THE BAND (F3 S1 FR2, FD1-1): when the
- *     substitute is itself an ORDERED product (2 x 5 mg and 1 x 10 mg ordered,
- *     the 10 mg fulfilled and one more 10 mg deducted), its extra unit is in
- *     no term above, yet the 5 mg is credited. The band and the
- *     acknowledgement read `elsewhereUnits` alone, so it is never less than
- *     the noted units: `elsewhereByProduct` non-empty means `elsewhereUnits > 0`.
+ *
+ * TWO FIGURES, TWO UNITS, NEVER COMPARED (F3 S1 FR3, FD2-1/FD2-2):
+ *   - `elsewhereUnits` is a PHYSICAL count: the units that left against this
+ *     order beyond what its own lines' `fulfilledQty` accounts for, of
+ *     whatever product left. One 10 mg standing in for two 5 mg is 1. It
+ *     feeds the band, the acknowledgement and the queue's figure.
+ *   - `elsewhereByProduct` is per ORDERED product, in that line's ordered
+ *     units: the same 10 mg notes "2" on the 5 mg row, because two of the 5 mg
+ *     line's units are what it stood in for. It feeds the row note only.
+ *   FR2 floored the first at the sum of the second; that mixed the two units
+ *   and overstated what physically left (FD2-2), and is gone.
+ *
+ * A ROW NOTE NEVER SHOWS WITHOUT THE BAND (F3 S1 FR2, FD1-1), BY CONSTRUCTION
+ * (FR3): `elsewhereByProduct` non-empty means `elsewhereUnits > 0`. A product
+ * is noted either for its own ledger units beyond its fulfilled ones (which
+ * `elsewhereUnits` counts), or for a credit. A credit lands only from a
+ * BALANCED tolerance group, whose other side is a product the matcher read
+ * `over` or `extra`: its ledger exceeds what the matcher counts as ordered of
+ * it, which is at least `ordered(p)` here (the matcher sums the lines; this
+ * module takes the larger side), and a fulfil never serves more than a line's
+ * quantity (`lib/fulfillment.ts`, `remainingQty`). So that substitute's
+ * ledger exceeds its fulfilled units, and it counts in `elsewhereUnits`.
+ * The suite's property wrapper checks it on every case. The premise is that a
+ * line's `fulfilledQty` never exceeds its `quantity`: the fulfil caps it, but
+ * the store sync rewrites `quantity` and never `fulfilledQty`
+ * (`lib/external-orders/shared.ts`), so a store-side cut after a fulfil can
+ * break it. `beyond` is therefore measured against min(fulfilled, ordered)
+ * (orchestrator, FR3), which restores the premise for every shape.
  *
  * THE MATCHER'S TOLERANCE IS HONOURED, NOT RE-SPELLED: a product is owed only
  * while its kind AFTER tolerance is non-null, so a balanced substitution (two
@@ -90,11 +113,17 @@ export type OrderDeduction = {
   /** Σ over ordered products of min(ordered, max(ledger, fulfilled)); null when unknown. */
   takenUnits: number | null;
   /**
-   * Σ over ordered products of elsewhere(p), plus every unordered product's
-   * ledger units, and never less than Σ elsewhereByProduct (FD1-1); null when unknown.
+   * A PHYSICAL unit count (F3 S1 FR3, FD2-1): Σ over ordered products of
+   * beyond(p), the ledger units past what the line records as fulfilled, plus
+   * every unordered product's ledger units. Never compared with
+   * `elsewhereByProduct`, which is in ordered units. Null when unknown.
    */
   elsewhereUnits: number | null;
-  /** Ordered products only, each with elsewhereFor(p) > 0; null when unknown. */
+  /**
+   * Ordered products only, each with elsewhereFor(p) > 0, in that line's
+   * ORDERED units (the row notes; a credit counts the units stood in for).
+   * Null when unknown.
+   */
   elsewhereByProduct: Record<number, number> | null;
   /** items.unmappedLines + items.unresolvableBundleLines. */
   untrackedLines: number;
@@ -144,12 +173,12 @@ function larger(direct: number | undefined, bundled: number | undefined): number
  *   ledger(p)       max(0, perProduct.deducted)
  *   kind(p)         perProduct.kind (after tolerance)
  *   owed(p)         ordered(p) > 0 AND kind(p) !== null AND max(ledger(p), fulfilled(p)) < ordered(p)
- *   elsewhere(p)    ordered(p) > 0 ? max(0, min(ordered(p) - fulfilled(p), ledger(p) - fulfilled(p))) : 0
+ *   beyond(p)       max(0, ledger(p) - fulfilled(p))                   (physical units)
+ *   elsewhere(p)    ordered(p) > 0 ? max(0, min(ordered(p) - fulfilled(p), beyond(p))) : 0   (ordered units)
  *   credit(p)       Σ the units of p in every balanced tolerance group's shortfall
  *   elsewhereFor(p) min(ordered(p) - fulfilled(p), elsewhere(p) + credit(p)), ordered p only
  *
- *   elsewhereUnits  max(Σ elsewhere(p) over ordered p + Σ ledger(p) over p with ordered(p) === 0,
- *                       Σ elsewhereFor(p))
+ *   elsewhereUnits  Σ beyond(p) over ordered p + Σ ledger(p) over p with ordered(p) === 0
  *
  * State: `undefined` match -> unknown (`match-error`). Otherwise
  *   any = rawFulfilledUnits > 0 OR some p has ledger(p) > 0;
@@ -225,8 +254,18 @@ export function orderDeductionState(
 
     if (orderedP > 0) {
       takenUnits += Math.min(orderedP, takenP);
-      const elsewhereP = Math.max(0, Math.min(orderedP - fulfilledP, ledgerP - fulfilledP));
-      elsewhereUnits += elsewhereP;
+      // FD2-1: every physical unit past the line's own fulfilled record, an
+      // extra past the ordered units included; the row note stays capped at
+      // what the line still lacks.
+      // Orchestrator (FR3 residual): measured against the SMALLER of the line's
+      // fulfilled record and what it now asks for. The store sync rewrites
+      // `quantity` and never `fulfilledQty`, so a store-side cut after a fulfil
+      // leaves fulfilled > ordered; units past what the line now asks for left
+      // against this order all the same. This keeps the count physical and the
+      // invariant (a row note implies the band) true by construction.
+      const beyondP = Math.max(0, ledgerP - Math.min(fulfilledP, orderedP));
+      elsewhereUnits += beyondP;
+      const elsewhereP = Math.max(0, Math.min(orderedP - fulfilledP, beyondP));
       const noted = Math.min(orderedP - fulfilledP, elsewhereP + (credit.get(productId) ?? 0));
       if (noted > 0) elsewhereByProduct[productId] = noted;
     } else {
@@ -235,12 +274,6 @@ export function orderDeductionState(
       elsewhereUnits += ledgerP;
     }
   }
-
-  // FD1-1: the floor that keeps a row note from showing without the band and
-  // the acknowledgement (an ORDERED substitute's credit is in no term above).
-  let notedUnits = 0;
-  for (const units of Object.values(elsewhereByProduct)) notedUnits += units;
-  elsewhereUnits = Math.max(elsewhereUnits, notedUnits);
 
   const reasons: DeductionReason[] = [];
   let state: DeductionState;

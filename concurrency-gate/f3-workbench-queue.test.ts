@@ -670,7 +670,7 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
       orderedUnits: 3,
       takenUnits: 1,
       // FR1 A3: the 10 mg substitute, and the 5 mg line it stood in for.
-      elsewhereUnits: 2, // FR2 FD1-1: floored at the noted units (the 5 mg row note credits 2)
+      elsewhereUnits: 1, // FR3 FD2-1: a physical count, the one 10 mg (the 5 mg row note still credits 2)
       untrackedLines: 0,
     });
     expect(tolerance.order.elsewhereByProduct).toEqual({ [String(P.mg5)]: 2 });
@@ -687,7 +687,7 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
       reasons: [],
       orderedUnits: 2,
       takenUnits: 0,
-      elsewhereUnits: 2, // FR2 FD1-1: floored at the noted units (the 5 mg row note credits 2)
+      elsewhereUnits: 1, // FR3 FD2-1: a physical count, the one 10 mg (the 5 mg row note still credits 2)
       untrackedLines: 0,
     });
     const override = wire(await read(MEMBER, { mode: "order", orderId: "f3q-override" }));
