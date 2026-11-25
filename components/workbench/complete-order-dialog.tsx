@@ -17,7 +17,9 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Badge } from "@/components/ui/badge";
+import { toneClasses } from "@/components/ui/tone-classes";
+import { StoreBadge } from "@/components/orders/store-badge";
+import { orderGates } from "@/components/workbench/order-list";
 import { toast } from "sonner";
 import { AlertCircle, AlertTriangle, Check, CheckCircle2, Package } from "lucide-react";
 import { useLocation } from "@/contexts/location-context";
@@ -296,6 +298,23 @@ export function CompleteOrderDialog({
   ).length;
   const allAcknowledged = acknowledgedCount === tapRequiredKeys.length;
 
+  // Facelift F3 S1 (plan M3-4; G1-8, G2s-13; Kris round 3): THE ORDER'S OWN
+  // GATES, read from what the build stamped (the statuses and the deduction),
+  // by the one owner the page and the cart read too (`orderGates`). A
+  // cancelled or fully deducted order is refused outright; an unpaid one, one
+  // with units deducted outside its lines, and one whose deduction could not
+  // be checked each need their own acknowledgement — their own block, their
+  // own counter, their own gate on Complete, apart from the skipped lines.
+  // Local state only, exactly as the skipped lines': no request carries it.
+  const gates = orderGates(selectedExternalOrder);
+  const { gate } = gates;
+  const deduction = selectedExternalOrder?.deduction;
+  const [acknowledgedOrderKeys, setAcknowledgedOrderKeys] = useState<string[]>([]);
+  const orderAcknowledgedCount = gates.acknowledgements.filter(({ key }) =>
+    acknowledgedOrderKeys.includes(key)
+  ).length;
+  const allOrderAcknowledged = orderAcknowledgedCount === gates.acknowledgements.length;
+
   // Reopening the dialog RESETS the taps. Intended friction: an operator who
   // backs out and comes back re-reads what is about to ship undeducted. The
   // intent chip resets with them — a stale intent carried across a reopen would
@@ -304,6 +323,8 @@ export function CompleteOrderDialog({
   // it does not clear the chip to "unstated".
   useEffect(() => {
     setAcknowledgedLines([]);
+    // F3 S1 (plan M3-4): the order's acknowledgements reset with them.
+    setAcknowledgedOrderKeys([]);
     setIntent(null);
   }, [open]);
 
@@ -313,11 +334,23 @@ export function CompleteOrderDialog({
     );
   };
 
+  const toggleOrderAcknowledged = (key: string) => {
+    setAcknowledgedOrderKeys((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+    );
+  };
+
   const handleComplete = async () => {
     // A belt under the disabled action: nothing more is sent for this order.
     if (stopped) return;
     // FR2-2: and nothing is sent for a cart that was not built here.
     if (notBuiltHere) return;
+    // F3 S1 (plan M3-4; Kris round 3): a cancelled or fully deducted order is
+    // view-only, however this handler was reached.
+    if (gate === "cancelled" || deduction?.state === "full") return;
+    // G2s-13: and nothing goes out before every acknowledgement is made — the
+    // skipped lines' and the order's — past the disabled action too.
+    if (!allAcknowledged || !allOrderAcknowledged) return;
 
     if (!csrfToken) {
       toast.error("Secure session is still initializing. Please wait a moment and try again.");
@@ -972,9 +1005,8 @@ export function CompleteOrderDialog({
                         <span className="font-mono font-medium text-sm">
                           #{selectedExternalOrder.orderNumber}
                         </span>
-                        <Badge variant="info" className="text-[10px] px-1.5 py-0">
-                          WOO
-                        </Badge>
+                        {/* F3 S1 (plan M3-1): the store, by name, not the platform. */}
+                        <StoreBadge name={selectedExternalOrder.storeName} />
                       </div>
                       {selectedExternalOrder.customerName && (
                         <p className="text-sm text-muted-foreground">
@@ -987,6 +1019,13 @@ export function CompleteOrderDialog({
                         </p>
                       )}
                     </div>
+                  )}
+
+                  {/* F3 S1 (plan M3-4): why this order cannot be completed here. */}
+                  {gates.refusal !== null && (
+                    <p role="alert" className="text-sm font-medium text-destructive">
+                      {gates.refusal}
+                    </p>
                   )}
 
                   {/* Order Summary */}
@@ -1115,6 +1154,46 @@ export function CompleteOrderDialog({
                             <span className="font-medium">{item.quantity}</span>
                           </li>
                         ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {/* F3 S1 (plan M3-4; G1-8): the ORDER's acknowledgements, their
+                      own block above the skipped lines and rendered whenever any
+                      applies — with zero skipped lines too. Each is tapped on its
+                      own before Complete unlocks. */}
+                  {isWCOrder && gates.acknowledgements.length > 0 && (
+                    <div className={`rounded-lg p-3 space-y-2 ${toneClasses.warning}`}>
+                      <p className="text-xs font-medium">
+                        Confirm each before completing ({orderAcknowledgedCount} of{" "}
+                        {gates.acknowledgements.length})
+                      </p>
+                      <ul className="space-y-1">
+                        {gates.acknowledgements.map(({ key, sentence }) => {
+                          const isAcknowledged = acknowledgedOrderKeys.includes(key);
+                          return (
+                            <li key={key}>
+                              <button
+                                type="button"
+                                role="checkbox"
+                                aria-checked={isAcknowledged}
+                                onClick={() => toggleOrderAcknowledged(key)}
+                                disabled={isProcessing}
+                                className={`flex min-h-[44px] w-full items-start gap-2 rounded-md border border-warning-border px-2 py-2 text-left text-xs transition-colors disabled:opacity-60 ${
+                                  isAcknowledged ? "bg-background/60" : "hover:bg-background/40"
+                                }`}
+                              >
+                                <span
+                                  aria-hidden="true"
+                                  className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border border-warning-border"
+                                >
+                                  {isAcknowledged && <Check className="h-3 w-3" />}
+                                </span>
+                                <span>{sentence}</span>
+                              </button>
+                            </li>
+                          );
+                        })}
                       </ul>
                     </div>
                   )}
@@ -1266,7 +1345,11 @@ export function CompleteOrderDialog({
               wcOver ||
               manualOver ||
               stopped ||
-              notBuiltHere
+              notBuiltHere ||
+              // F3 S1 (plan M3-4): refused orders, and the order's own taps.
+              gate === "cancelled" ||
+              deduction?.state === "full" ||
+              !allOrderAcknowledged
             }
           >
             {processing

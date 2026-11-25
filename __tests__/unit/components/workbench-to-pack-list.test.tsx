@@ -1,0 +1,771 @@
+/** @jest-environment jsdom */
+//
+// Facelift F3 S1, plan REV 4 M3-3 (G1-9, G1-10, G1-19, OC-3, OC-9) — TO PACK,
+// the store-order list the workbench lands on. It replaces the old
+// search-first selector (`wc-order-selector.tsx`, deleted), and that
+// selector's suite moves here ONE FOR ONE (the first five describes below,
+// named after the old ones). Its sixth case, the `noLocationSentence` ladder,
+// moved with the function in M1-2 (`__tests__/unit/lib/locations/
+// no-location-sentence.test.ts`).
+//
+//   F0-1  "here" means the location the stock will leave from: the rows wait
+//         for this location's stock;
+//   FR1-1 (e), FR2-6, FR2-5, F1-9  the rows' gates and their label ladder,
+//         moved verbatim, and the stock-failed line with its Retry (now named
+//         "Retry loading stock", OC-9).
+//
+// Then the list itself: the banner that replaces it, the bounded region, the
+// rows, the folds, every state, the search fall-through, Show all and the
+// open error under its row.
+//
+// The queue hooks are mocked at the module edge with typed states (the hooks
+// have their own suite, `__tests__/unit/hooks/use-workbench-queue.test.tsx`);
+// every reply comes from the shared fixture builder.
+
+import * as React from "react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { QueueAllReply, QueueListReply } from "@/types/workbench-queue";
+import type { SelectedExternalOrder } from "@/types/workbench";
+import {
+  FIXTURE_DEFINITIONS,
+  makeNoMembershipsListReply,
+  makeQueueAllReply,
+  makeQueueAllRow,
+  makeQueueDeduction,
+  makeQueueListReply,
+  makeQueueRow,
+} from "../../fixtures/workbench-queue";
+
+// ---------------------------------------------------------------------------
+// The queue hooks, as typed states per view
+// ---------------------------------------------------------------------------
+
+type ListState = {
+  data: QueueListReply | undefined;
+  isLoading: boolean;
+  isError: boolean;
+  isFetching: boolean;
+  refetch: jest.Mock;
+};
+type AllState = {
+  data: { pages: QueueAllReply[]; pageParams: unknown[] } | undefined;
+  isLoading: boolean;
+  isError: boolean;
+  isFetching: boolean;
+  refetch: jest.Mock;
+  fetchNextPage: jest.Mock;
+  hasNextPage: boolean;
+};
+
+const listState = (over: Partial<ListState> = {}): ListState => ({
+  data: undefined,
+  isLoading: false,
+  isError: false,
+  isFetching: false,
+  refetch: jest.fn(),
+  ...over,
+});
+const allStateOf = (over: Partial<AllState> = {}): AllState => ({
+  data: undefined,
+  isLoading: false,
+  isError: false,
+  isFetching: false,
+  refetch: jest.fn(),
+  fetchNextPage: jest.fn(),
+  hasNextPage: false,
+  ...over,
+});
+const pagesOf = (...pages: QueueAllReply[]) => ({ pages, pageParams: pages.map((_, i) => (i === 0 ? null : `c${i}`)) });
+
+let queues: { "to-pack": ListState; older: ListState };
+let allQueue: AllState;
+let queueCalls: Array<{ view: string; enabled: boolean }>;
+let allCalls: Array<{ search: string; enabled: boolean }>;
+
+jest.mock("@/hooks/use-workbench-queue", () => ({
+  // A disabled query with nothing cached reads as idle, as react-query's does.
+  useWorkbenchQueue: ({ view, enabled }: { view: "to-pack" | "older"; enabled: boolean }) => {
+    queueCalls.push({ view, enabled });
+    return enabled ? queues[view] : listState();
+  },
+  useWorkbenchQueueAll: ({ search, enabled }: { search: string; enabled: boolean }) => {
+    allCalls.push({ search, enabled });
+    return enabled ? allQueue : allStateOf();
+  },
+}));
+
+import { ToPackList, formatAge } from "@/components/workbench/to-pack-list";
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+/** One To pack order, as the old selector's fixture: #9001 for Ada L. */
+const ROW_9001 = makeQueueRow({ id: "ord-1", orderNumber: "9001", customerName: "Ada L" });
+
+type Props = React.ComponentProps<typeof ToPackList>;
+const LOADED_LIST = { isLoading: false, loadFailed: false, count: 2 };
+
+function renderList(over: Partial<Props> = {}) {
+  const props: Props = {
+    selectedOrder: null,
+    onClear: jest.fn(),
+    onOrderSelected: jest.fn(),
+    opening: null,
+    openError: null,
+    onRetryOpen: jest.fn(),
+    noLocation: false,
+    locationList: LOADED_LIST,
+    stockLoading: false,
+    stockFailed: false,
+    onRetryStock: jest.fn(),
+    ...over,
+  };
+  const view = render(<ToPackList {...props} />);
+  return { ...props, rerender: (next: Partial<Props>) => view.rerender(<ToPackList {...props} {...next} />) };
+}
+
+const orderRow = (n = "9001") => screen.getByRole("button", { name: new RegExp(`^#${n}`) });
+const region = () => screen.getByTestId("to-pack-region");
+
+beforeEach(() => {
+  queues = {
+    "to-pack": listState({ data: makeQueueListReply({ orders: [ROW_9001] }) }),
+    older: listState(),
+  };
+  allQueue = allStateOf();
+  queueCalls = [];
+  allCalls = [];
+});
+
+afterEach(() => {
+  jest.useRealTimers();
+});
+
+// ===========================================================================
+// MIGRATED one for one from workbench-wc-order-selector.test.tsx (OC-9)
+// ===========================================================================
+
+// Facelift F0-1 (plan 2026-11-17-facelift-f0, fold (e), OC1-1) — "here" must
+// mean the location the stock will leave from. While the page's products are
+// loading, or are the PREVIOUS location's rows shown as placeholder data, a
+// selection would build "in stock here" from somewhere else.
+describe("F0-1 — order rows wait for this location's stock", () => {
+  it("while stock is loading, the rows are disabled and read 'Loading stock…'", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    const { onOrderSelected } = renderList({ stockLoading: true });
+
+    expect(orderRow()).toBeDisabled();
+    expect(orderRow()).toHaveTextContent("Loading stock…");
+    expect(orderRow()).not.toHaveTextContent("Select");
+
+    await user.click(orderRow());
+    expect(onOrderSelected).not.toHaveBeenCalled();
+  });
+
+  it("once the stock is here, the rows are live, read 'Select', and a tap names the order by id and number", async () => {
+    const user = userEvent.setup();
+    const { onOrderSelected } = renderList();
+
+    expect(orderRow()).toBeEnabled();
+    expect(orderRow()).toHaveTextContent("Select");
+    expect(orderRow()).not.toHaveTextContent("Loading stock…");
+
+    await user.click(orderRow());
+    expect(onOrderSelected).toHaveBeenCalledTimes(1);
+    expect(onOrderSelected).toHaveBeenCalledWith("ord-1", "9001");
+  });
+});
+
+// Facelift F0 FR1-1 (e): the products read FAILED, so there is no stock to
+// build from, and "Loading stock…" would be untrue.
+describe("FR1-1 (e) — order rows when the stock read failed", () => {
+  it("the rows are disabled and read `Stock couldn't be loaded — try again shortly.`", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    const { onOrderSelected } = renderList({ stockFailed: true });
+
+    expect(orderRow()).toBeDisabled();
+    expect(orderRow()).toHaveTextContent("Stock couldn't be loaded — try again shortly.");
+    expect(orderRow()).not.toHaveTextContent("Select");
+    expect(orderRow()).not.toHaveTextContent("Loading stock…");
+
+    await user.click(orderRow());
+    expect(onOrderSelected).not.toHaveBeenCalled();
+  });
+});
+
+// Facelift F0 FR2-6 (REV 7, QA-3): with no location there is no "here" and no
+// stock read in flight. F1-9's loaded-list sentence: `Choose a location first.`
+describe("FR2-6 — order rows with no location selected", () => {
+  it("the rows are disabled and read `Choose a location first.`", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    // What the page's products query reports with no location: not arrived.
+    // The no-location sentence wins over both stock sentences.
+    const { onOrderSelected } = renderList({ noLocation: true, stockLoading: true, stockFailed: false });
+
+    expect(orderRow()).toBeDisabled();
+    expect(orderRow()).toHaveTextContent("Choose a location first.");
+    expect(orderRow()).not.toHaveTextContent("Loading stock…");
+    expect(orderRow()).not.toHaveTextContent("Select");
+
+    await user.click(orderRow());
+    expect(onOrderSelected).not.toHaveBeenCalled();
+  });
+
+  it("`noLocation` alone disables the rows (whatever the stock flags say)", () => {
+    renderList({ noLocation: true });
+
+    expect(orderRow()).toBeDisabled();
+    expect(orderRow()).toHaveTextContent("Choose a location first.");
+  });
+
+  it("over a failed stock read too, the location comes first", () => {
+    renderList({ noLocation: true, stockFailed: true });
+
+    expect(orderRow()).toBeDisabled();
+    expect(orderRow()).toHaveTextContent("Choose a location first.");
+    expect(orderRow()).not.toHaveTextContent("Stock couldn't be loaded");
+  });
+});
+
+// Facelift F0 FR2-5 (REV 7, QA-2; ruling (a)): the stock-failed sentence gets a
+// Retry. The sentence lives inside each (disabled) row, where a button cannot
+// go, so the stock-failed state gets ONE line above the rows. F3 S1 (OC-9): the
+// Retry is named for what it retries, beside the queue's and the open's.
+describe("FR2-5 — the stock-failed line and its Retry", () => {
+  const SENTENCE = "Stock couldn't be loaded — try again shortly.";
+  /** The line: the sentence NOT inside a row's button. */
+  const lineSentences = () => screen.queryAllByText(SENTENCE).filter((el) => el.closest("button") === null);
+
+  it("stock failed: ONE line above the rows — the sentence, then Retry — and the rows keep their label", async () => {
+    const user = userEvent.setup();
+    const { onRetryStock } = renderList({ stockFailed: true });
+
+    expect(lineSentences()).toHaveLength(1);
+    const retry = screen.getByRole("button", { name: "Retry loading stock" });
+    expect(screen.getAllByRole("button", { name: "Retry loading stock" })).toHaveLength(1);
+    expect(retry).toHaveClass("min-h-[44px]");
+    // The line sits above the rows, sentence first.
+    const line = lineSentences()[0];
+    expect(line.compareDocumentPosition(retry) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(retry.compareDocumentPosition(orderRow()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // The row is as built: disabled, with the sentence as its label.
+    expect(orderRow()).toBeDisabled();
+    expect(orderRow()).toHaveTextContent(SENTENCE);
+
+    await user.click(retry);
+    expect(onRetryStock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<[string, Partial<Props>]>([
+    ["stock loading", { stockLoading: true }],
+    ["stock here", {}],
+    ["no location", { noLocation: true, stockFailed: true }],
+  ])("no line and no Retry when %s", (_label, over) => {
+    renderList(over);
+    expect(lineSentences()).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: "Retry loading stock" })).toBeNull();
+  });
+});
+
+// Facelift F1-9 (plan 2026-11-18-facelift-f1, F0 FD2-3; G1-18): with no
+// location, the rows say WHY — the location chip's own states, first match wins.
+describe("F1-9 — the order rows' location states", () => {
+  type List = { isLoading: boolean; loadFailed: boolean; count: number };
+
+  it.each<[string, List, string]>([
+    ["loading", { isLoading: true, loadFailed: false, count: 0 }, "Loading locations…"],
+    // A retry of a failed read is loading: the first match wins.
+    ["loading over a failed read", { isLoading: true, loadFailed: true, count: 0 }, "Loading locations…"],
+    ["failed, nothing loaded", { isLoading: false, loadFailed: true, count: 0 }, "Couldn't load locations."],
+    ["zero locations", { isLoading: false, loadFailed: false, count: 0 }, "No locations configured."],
+    ["loaded, none selected", { isLoading: false, loadFailed: false, count: 2 }, "Choose a location first."],
+    // A failed refresh over a LOADED list keeps the list, as the chip does.
+    ["a failed refresh over a loaded list", { isLoading: false, loadFailed: true, count: 2 }, "Choose a location first."],
+  ])("%s: the rows are disabled and read the state's sentence", (_label, list, sentence) => {
+    renderList({ noLocation: true, locationList: list });
+    expect(orderRow()).toBeDisabled();
+    expect(orderRow()).toHaveTextContent(sentence);
+    for (const other of [
+      "Loading locations…",
+      "Couldn't load locations.",
+      "No locations configured.",
+      "Choose a location first.",
+      "Choose a location at the top of the page.",
+      "Loading stock…",
+      "Select",
+    ].filter((s) => s !== sentence)) {
+      expect(orderRow()).not.toHaveTextContent(other);
+    }
+  });
+
+  it("with a location, the list's state is not read: the rows read the stock state", () => {
+    renderList({ locationList: { isLoading: true, loadFailed: false, count: 0 } });
+    expect(orderRow()).toBeEnabled();
+    expect(orderRow()).toHaveTextContent("Select");
+    expect(orderRow()).not.toHaveTextContent("Loading locations…");
+  });
+});
+
+// ===========================================================================
+// NEW (plan M3-3)
+// ===========================================================================
+
+describe("M3-3 (G1-10) — the selected order's banner REPLACES the list", () => {
+  const SELECTED: SelectedExternalOrder = {
+    id: "ord-1",
+    orderNumber: "9001",
+    customerName: "Ada L",
+    total: 12.5,
+    builtAtLocationId: 1,
+    builtCartCount: 1,
+    storeName: "Advanced Research Pep",
+  };
+
+  it("the number, the store's name, the customer and an X that clears — and no rows, no search, no reads", async () => {
+    const user = userEvent.setup();
+    const { onClear, onOrderSelected } = renderList({ selectedOrder: SELECTED });
+
+    expect(screen.getByText("#9001")).toBeInTheDocument();
+    expect(screen.getByTitle("Advanced Research Pep")).toBeInTheDocument();
+    expect(screen.getByText("Ada L")).toBeInTheDocument();
+    // The total is not the packer's business here.
+    expect(screen.queryByText("$12.50")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Select/ })).toBeNull();
+    expect(screen.queryByPlaceholderText("Search order number")).toBeNull();
+    expect(screen.queryByTestId("to-pack-region")).toBeNull();
+    // Behind the banner the queue is not read.
+    expect(queueCalls.every((call) => !call.enabled)).toBe(true);
+
+    await user.click(screen.getByRole("button", { name: "Clear selected order" }));
+    expect(onClear).toHaveBeenCalledTimes(1);
+    expect(onOrderSelected).not.toHaveBeenCalled();
+  });
+
+  it("no WOO chip anywhere", () => {
+    renderList({ selectedOrder: SELECTED });
+    expect(screen.queryByText("WOO")).toBeNull();
+  });
+});
+
+describe("M3-3 (G1-9, OC-3) — the list scrolls inside a bounded region", () => {
+  it("phone 55dvh, the desktop panel 40vh; the header, search and Show all sit above it", () => {
+    renderList();
+    expect(region()).toHaveClass("max-h-[55dvh]", "md:max-h-[40vh]", "overflow-y-auto");
+    expect(region()).toContainElement(orderRow());
+    for (const above of [
+      screen.getByPlaceholderText("Search order number"),
+      screen.getByRole("button", { name: "Show all orders" }),
+      screen.getByText("1 to pack"),
+    ]) {
+      expect(region()).not.toContainElement(above);
+      expect(above.compareDocumentPosition(region()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
+  });
+});
+
+describe("M3-3 — the header: the count and the server's definition", () => {
+  it("'N to pack', with the definition passed through as its help", () => {
+    queues["to-pack"] = listState({
+      data: makeQueueListReply({
+        orders: [ROW_9001, makeQueueRow({ id: "ord-2", orderNumber: "9002" })],
+        counts: { toPack: 7, partly: 0, older: 3 },
+      }),
+    });
+    renderList();
+    expect(screen.getByText("7 to pack")).toBeInTheDocument();
+    expect(screen.getByText(FIXTURE_DEFINITIONS.toPack)).toBeInTheDocument();
+  });
+});
+
+describe("M3-3 — a row", () => {
+  it("number, store, lines and units, age, the untracked-line note and the customer, muted; no status word for Processing", () => {
+    jest.useFakeTimers({ now: new Date("2026-11-24T12:00:00.000Z") });
+    queues["to-pack"] = listState({
+      data: makeQueueListReply({
+        orders: [
+          makeQueueRow({
+            id: "ord-1",
+            orderNumber: "9001",
+            store: { integrationId: "int-1", name: "Awake" },
+            createdAt: "2026-11-24T09:00:00.000Z",
+            lineCount: 3,
+            unitCount: 7,
+            undeductibleLineCount: 1,
+            customerName: "Ada L",
+          }),
+        ],
+      }),
+    });
+    renderList();
+    const row = orderRow();
+    expect(within(row).getByTitle("Awake")).toBeInTheDocument();
+    expect(row).toHaveTextContent("3 lines · 7 units");
+    expect(row).toHaveTextContent("3 h");
+    expect(row).toHaveTextContent("1 line not deducted here");
+    expect(within(row).getByText("Ada L")).toHaveClass("text-muted-foreground");
+    expect(row).not.toHaveTextContent("Processing");
+    expect(row).toHaveClass("min-h-[44px]");
+  });
+
+  it("the status word when it is not Processing (statusWord), and a plural untracked note", () => {
+    queues["to-pack"] = listState({
+      data: makeQueueListReply({
+        orders: [
+          makeQueueRow({ id: "a", orderNumber: "A1", nativeStatus: "out-delivery", undeductibleLineCount: 2 }),
+          makeQueueRow({ id: "b", orderNumber: "B1", nativeStatus: "completed", lineCount: 1, unitCount: 1 }),
+        ],
+      }),
+    });
+    renderList();
+    expect(orderRow("A1")).toHaveTextContent("Out for delivery");
+    expect(orderRow("A1")).toHaveTextContent("2 lines not deducted here");
+    expect(orderRow("B1")).toHaveTextContent("Completed in Woo");
+    expect(orderRow("B1")).toHaveTextContent("1 line · 1 unit");
+    expect(orderRow("B1")).not.toHaveTextContent("not deducted here");
+  });
+
+  it("the open in flight: its row reads 'Opening…', the others 'Select'", () => {
+    queues["to-pack"] = listState({
+      data: makeQueueListReply({ orders: [ROW_9001, makeQueueRow({ id: "ord-2", orderNumber: "9002" })] }),
+    });
+    renderList({ opening: { orderId: "ord-2", orderNumber: "9002" } });
+    expect(orderRow("9002")).toHaveTextContent("Opening…");
+    expect(orderRow("9002")).toHaveAttribute("aria-busy", "true");
+    expect(orderRow("9001")).toHaveTextContent("Select");
+  });
+});
+
+describe("M3-3 — formatAge (pure)", () => {
+  const NOW = new Date("2026-11-24T12:00:00.000Z");
+  it.each<[string, string]>([
+    ["2026-11-24T12:00:00.000Z", "just now"],
+    ["2026-11-24T11:59:01.000Z", "just now"],
+    ["2026-11-24T12:05:00.000Z", "just now"], // in the future: a clock skew
+    ["2026-11-24T11:59:00.000Z", "1 m"],
+    ["2026-11-24T11:01:00.000Z", "59 m"],
+    ["2026-11-24T11:00:00.000Z", "1 h"],
+    ["2026-11-23T12:00:01.000Z", "23 h"],
+    ["2026-11-23T12:00:00.000Z", "1 d"],
+    ["2026-11-17T12:00:00.000Z", "7 d"],
+    ["not a date", ""],
+  ])("%s -> %j", (createdAt, expected) => {
+    expect(formatAge(createdAt, NOW)).toBe(expected);
+  });
+});
+
+describe("M3-3 — the folds", () => {
+  const PARTLY_ROW = makeQueueRow({
+    id: "p-1",
+    orderNumber: "8001",
+    bucket: "partly",
+    deduction: makeQueueDeduction({ state: "partly", reasons: ["owed", "untracked-lines"], orderedUnits: 5, takenUnits: 2, untrackedLines: 1 }),
+  });
+  const UNKNOWN_ROW = makeQueueRow({
+    id: "u-1",
+    orderNumber: "8002",
+    bucket: "unknown",
+    deduction: makeQueueDeduction({ state: "unknown", reasons: ["match-error"], orderedUnits: 3, takenUnits: null, elsewhereUnits: null }),
+  });
+
+  beforeEach(() => {
+    queues["to-pack"] = listState({
+      data: makeQueueListReply({
+        orders: [ROW_9001, PARTLY_ROW, UNKNOWN_ROW],
+        counts: { toPack: 1, partly: 2, older: 4 },
+      }),
+    });
+  });
+
+  it("Partly deducted (N): collapsed, `aria-expanded` and `hidden`; open, its rows say what was taken and what can't be tracked", async () => {
+    const user = userEvent.setup();
+    renderList();
+    const toggle = screen.getByRole("button", { name: "Partly deducted (2)" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    const panel = document.getElementById(toggle.getAttribute("aria-controls")!)!;
+    expect(panel).not.toBeVisible();
+    expect(screen.queryByRole("button", { name: /#8001/ })).toBeNull();
+    // The main list holds only the To pack rows.
+    expect(within(region()).getAllByRole("button", { name: /Select/ })).toHaveLength(1);
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(panel).toBeVisible();
+    expect(within(panel).getByText(FIXTURE_DEFINITIONS.partly)).toBeInTheDocument();
+    expect(orderRow("8001")).toHaveTextContent("2 of 5 units deducted here (bundle parts counted)");
+    expect(orderRow("8001")).toHaveTextContent("1 line can't be tracked here");
+    expect(orderRow("8002")).toHaveTextContent("Couldn't check what was deducted for this order");
+    expect(orderRow("8002")).not.toHaveTextContent("units deducted here");
+  });
+
+  it("Older than 7 days (N): its read is enabled on the FIRST expand only, and stays enabled", async () => {
+    const user = userEvent.setup();
+    renderList();
+    const toggle = screen.getByRole("button", { name: "Older than 7 days (4)" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(queueCalls.filter((c) => c.view === "older").every((c) => !c.enabled)).toBe(true);
+
+    queues.older = listState({
+      data: makeQueueListReply({ orders: [makeQueueRow({ id: "o-1", orderNumber: "7001", bucket: "to-pack" })] }),
+    });
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(queueCalls.filter((c) => c.view === "older").at(-1)!.enabled).toBe(true);
+    expect(orderRow("7001")).toBeInTheDocument();
+    expect(screen.getByText(FIXTURE_DEFINITIONS.older)).toBeInTheDocument();
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(queueCalls.filter((c) => c.view === "older").at(-1)!.enabled).toBe(true);
+  });
+
+  it("older, empty: 'Nothing older to pack'", async () => {
+    const user = userEvent.setup();
+    queues.older = listState({ data: makeQueueListReply({ orders: [] }) });
+    renderList();
+    await user.click(screen.getByRole("button", { name: "Older than 7 days (4)" }));
+    expect(screen.getByText("Nothing older to pack")).toBeVisible();
+  });
+});
+
+describe("M3-3 — the states", () => {
+  it("loading: skeleton rows, no 'Nothing to pack'", () => {
+    queues["to-pack"] = listState({ isLoading: true, isFetching: true });
+    renderList();
+    expect(region().querySelectorAll(".animate-pulse").length).toBeGreaterThan(0);
+    expect(screen.queryByText(/Nothing to pack/)).toBeNull();
+  });
+
+  it("empty: 'Nothing to pack in the last 7 days', with Show all above", () => {
+    queues["to-pack"] = listState({ data: makeQueueListReply({ orders: [], counts: { toPack: 0, partly: 0, older: 0 } }) });
+    renderList();
+    expect(screen.getByText("Nothing to pack in the last 7 days")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show all orders" })).toBeInTheDocument();
+    expect(screen.getByText("0 to pack")).toBeInTheDocument();
+  });
+
+  it("error with no data (I5): 'Couldn't load the queue' and 'Retry loading the queue', never an empty list", async () => {
+    const user = userEvent.setup();
+    queues["to-pack"] = listState({ isError: true });
+    renderList();
+    expect(screen.getByText("Couldn't load the queue")).toBeInTheDocument();
+    expect(screen.queryByText(/Nothing to pack/)).toBeNull();
+    expect(screen.queryByText(/to pack$/)).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Retry loading the queue" }));
+    expect(queues["to-pack"].refetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("error with data: the rows stay, with 'Queue as of HH:MM · couldn't refresh' from generatedAt", () => {
+    const reply = makeQueueListReply({ orders: [ROW_9001] });
+    queues["to-pack"] = listState({ data: reply, isError: true });
+    renderList();
+    const time = new Date(reply.generatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    expect(screen.getByText(`Queue as of ${time} · couldn't refresh`)).toBeInTheDocument();
+    expect(orderRow()).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Retry loading the queue" })).toBeNull();
+  });
+
+  it("no memberships: the house note, no counts", () => {
+    queues["to-pack"] = listState({ data: makeNoMembershipsListReply() });
+    renderList();
+    expect(screen.getByText("You aren't a member of any store yet. Ask an admin to add you.")).toBeInTheDocument();
+    expect(screen.queryByText(/to pack$/)).toBeNull();
+    expect(screen.queryByText(/Nothing to pack/)).toBeNull();
+  });
+
+  it("truncated: the lower-bound line", () => {
+    queues["to-pack"] = listState({
+      data: makeQueueListReply({ orders: [ROW_9001], truncated: true, countsAreLowerBounds: true }),
+    });
+    renderList();
+    expect(screen.getByText("Showing the newest 1,000 orders; counts are at least these numbers")).toBeInTheDocument();
+  });
+
+  it("not truncated: no such line", () => {
+    renderList();
+    expect(screen.queryByText(/Showing the newest 1,000 orders/)).toBeNull();
+  });
+
+  it("OC-9: the three Retry buttons have distinct names", () => {
+    queues["to-pack"] = listState({ isError: true });
+    renderList({
+      stockFailed: true,
+      openError: { orderId: "gone", orderNumber: "9100", message: "Couldn't open #9100" },
+    });
+    const names = screen
+      .getAllByRole("button")
+      .map((b) => b.textContent ?? "")
+      .filter((t) => t.startsWith("Retry"));
+    expect(names.sort()).toEqual(["Retry loading stock", "Retry loading the queue", "Retry opening #9100"].sort());
+  });
+});
+
+describe("M3-3 (G2s-9) — the search", () => {
+  const PARTLY_ROW = makeQueueRow({
+    id: "p-1",
+    orderNumber: "8001",
+    bucket: "partly",
+    deduction: makeQueueDeduction({ state: "partly", reasons: ["owed"], orderedUnits: 2, takenUnits: 1 }),
+  });
+
+  /** Type, then let the 300 ms debounce pass. */
+  const typeSearch = (text: string) => {
+    fireEvent.change(screen.getByPlaceholderText("Search order number"), { target: { value: text } });
+    act(() => {
+      jest.advanceTimersByTime(300);
+    });
+  };
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    queues["to-pack"] = listState({
+      data: makeQueueListReply({
+        orders: [ROW_9001, makeQueueRow({ id: "ord-2", orderNumber: "9002" }), PARTLY_ROW],
+        counts: { toPack: 2, partly: 1, older: 0 },
+      }),
+    });
+  });
+
+  it("filters the loaded rows by order number after 300 ms, with no new read", () => {
+    renderList();
+    fireEvent.change(screen.getByPlaceholderText("Search order number"), { target: { value: "9002" } });
+    // Not yet: the debounce holds the list for 300 ms.
+    expect(screen.getByRole("button", { name: /#9001/ })).toBeInTheDocument();
+    act(() => {
+      jest.advanceTimersByTime(300);
+    });
+    expect(screen.queryByRole("button", { name: /#9001/ })).toBeNull();
+    expect(orderRow("9002")).toBeInTheDocument();
+    // The To pack read never carries the search (no key churn), and nothing fell through.
+    expect(allCalls.every((c) => !c.enabled)).toBe(true);
+  });
+
+  it("a hit inside Partly auto-expands it", () => {
+    renderList();
+    const toggle = screen.getByRole("button", { name: "Partly deducted (1)" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    typeSearch("8001");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(orderRow("8001")).toBeVisible();
+  });
+
+  it("no hit in To pack: falls through to view=all with the search, under 'Found in all orders'", () => {
+    allQueue = allStateOf({
+      data: pagesOf(
+        makeQueueAllReply({
+          orders: [makeQueueAllRow({ id: "x-1", orderNumber: "5555", nativeStatus: "completed", deductionWord: "deducted" })],
+        })
+      ),
+    });
+    renderList();
+    typeSearch("5555");
+    expect(allCalls.at(-1)).toEqual({ search: "5555", enabled: true });
+    expect(screen.getByText("Found in all orders")).toBeInTheDocument();
+    expect(orderRow("5555")).toHaveTextContent("Deducted");
+    expect(orderRow("5555")).toHaveTextContent("Completed in Woo");
+  });
+
+  it("no hit anywhere: 'No order matches \"<text>\"'", () => {
+    allQueue = allStateOf({ data: pagesOf(makeQueueAllReply({ orders: [] })) });
+    renderList();
+    typeSearch("nope");
+    expect(screen.getByText('No order matches "nope"')).toBeInTheDocument();
+  });
+
+  it("clearing the search puts the To pack rows back", () => {
+    allQueue = allStateOf({ data: pagesOf(makeQueueAllReply({ orders: [] })) });
+    renderList();
+    typeSearch("nope");
+    typeSearch("");
+    expect(orderRow("9001")).toBeInTheDocument();
+    expect(screen.queryByText("Found in all orders")).toBeNull();
+  });
+});
+
+describe("M3-3 — Show all", () => {
+  it("toggles 'Show all orders' <-> 'Back to To pack', and shows each row's status word and deduction word", async () => {
+    const user = userEvent.setup();
+    allQueue = allStateOf({
+      data: pagesOf(
+        makeQueueAllReply({
+          orders: [
+            makeQueueAllRow({ id: "a", orderNumber: "A1", deductionWord: "deducted" }),
+            makeQueueAllRow({ id: "b", orderNumber: "B1", deductionWord: "partly" }),
+            makeQueueAllRow({ id: "c", orderNumber: "C1", deductionWord: "not-deducted", beforeLinking: true }),
+            makeQueueAllRow({ id: "d", orderNumber: "D1", deductionWord: "not-deducted" }),
+            makeQueueAllRow({ id: "e", orderNumber: "E1", deductionWord: "unknown" }),
+            makeQueueAllRow({ id: "f", orderNumber: "F1", deductionWord: "not-eligible", nativeStatus: "refunded" }),
+          ],
+        })
+      ),
+    });
+    renderList();
+    await user.click(screen.getByRole("button", { name: "Show all orders" }));
+    expect(allCalls.at(-1)).toEqual({ search: "", enabled: true });
+    expect(screen.getByRole("button", { name: "Back to To pack" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /#9001/ })).toBeNull();
+
+    expect(orderRow("A1")).toHaveTextContent("Deducted");
+    expect(orderRow("A1")).toHaveTextContent("Processing");
+    expect(orderRow("B1")).toHaveTextContent("Partly deducted");
+    expect(orderRow("C1")).toHaveTextContent("Not deducted (before order linking)");
+    expect(orderRow("D1")).toHaveTextContent("Not deducted");
+    expect(orderRow("D1")).not.toHaveTextContent("before order linking");
+    expect(orderRow("E1")).toHaveTextContent("Couldn't check");
+    // not-eligible: the status word only.
+    expect(orderRow("F1")).toHaveTextContent("Refunded");
+    expect(orderRow("F1")).not.toHaveTextContent(/Deducted|Not deducted|Partly deducted|Couldn't check/);
+    // Every row opens; the gates apply at the cart.
+    expect(orderRow("F1")).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "Back to To pack" }));
+    expect(orderRow("9001")).toBeInTheDocument();
+  });
+
+  it("'Load more' pages", async () => {
+    const user = userEvent.setup();
+    allQueue = allStateOf({
+      data: pagesOf(makeQueueAllReply({ orders: [makeQueueAllRow({ id: "a", orderNumber: "A1" })], hasMore: true, nextCursor: "a" })),
+      hasNextPage: true,
+    });
+    renderList();
+    await user.click(screen.getByRole("button", { name: "Show all orders" }));
+    await user.click(screen.getByRole("button", { name: "Load more" }));
+    expect(allQueue.fetchNextPage).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("M3-3 (R2-8) — the open error sits under its row, outside the row's button", () => {
+  it("the message and 'Retry opening #N', which calls onRetryOpen", async () => {
+    const user = userEvent.setup();
+    queues["to-pack"] = listState({
+      data: makeQueueListReply({ orders: [ROW_9001, makeQueueRow({ id: "ord-2", orderNumber: "9002" })] }),
+    });
+    const { onRetryOpen } = renderList({
+      openError: { orderId: "ord-2", orderNumber: "9002", message: "Couldn't open #9002" },
+    });
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("Couldn't open #9002");
+    expect(alert.closest("button")).toBeNull();
+    expect(orderRow("9002")).not.toContainElement(alert);
+    // Under THAT row: after it, and before the next one.
+    expect(orderRow("9002").compareDocumentPosition(alert) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+
+    await user.click(within(alert).getByRole("button", { name: "Retry opening #9002" }));
+    expect(onRetryOpen).toHaveBeenCalledTimes(1);
+  });
+
+  it("a row no longer on screen still gets its error, once, at the top of the list", () => {
+    renderList({ openError: { orderId: "gone", orderNumber: "9100", message: "This order isn't available to you" } });
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByRole("alert")).toHaveTextContent("This order isn't available to you");
+    expect(region()).toContainElement(screen.getByRole("alert"));
+  });
+
+  it("no error, no alert", () => {
+    renderList();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});

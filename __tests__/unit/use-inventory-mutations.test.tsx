@@ -22,7 +22,7 @@ beforeEach(() => {
   global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ success: true }) })) as unknown as typeof fetch;
 });
 
-test("adjust POSTs to /api/inventory/adjust with CSRF header and invalidates the full 8-key set", async () => {
+test("adjust POSTs to /api/inventory/adjust with CSRF header and invalidates the full 9-key set", async () => {
   const spy = jest.spyOn(qc, "invalidateQueries");
   const { result } = renderHook(() => useAdjustInventory(), { wrapper });
   await result.current.mutateAsync({ productId: 42, locationId: 2, delta: 3, reason: "test" });
@@ -34,14 +34,14 @@ test("adjust POSTs to /api/inventory/adjust with CSRF header and invalidates the
   for (const expected of [
     ["inventory-variants"], ["product-location-quantity", 42], ["inventory-products"],
     ["inventory-logs"], ["inventory-transfers"], ["products"],
-    ["dashboard-metrics"], ["dashboard-location-stock"],
+    ["dashboard-metrics"], ["dashboard-location-stock"], ["workbench-queue"],
   ]) {
     expect(keys).toContain(JSON.stringify(expected));
   }
   spy.mockRestore();
 });
 
-test("invalidateInventoryCaches without productId hits all 8 roots, including the bare product-location-quantity root", async () => {
+test("invalidateInventoryCaches without productId hits all 9 roots, including the bare product-location-quantity root and the workbench queue (F3 S1 M3-2)", async () => {
   const qc2 = new QueryClient();
   const spy = jest.spyOn(qc2, "invalidateQueries");
   await invalidateInventoryCaches(qc2);
@@ -49,11 +49,11 @@ test("invalidateInventoryCaches without productId hits all 8 roots, including th
   for (const expected of [
     ["inventory-variants"], ["product-location-quantity"], ["inventory-products"],
     ["inventory-logs"], ["inventory-transfers"], ["products"],
-    ["dashboard-metrics"], ["dashboard-location-stock"],
+    ["dashboard-metrics"], ["dashboard-location-stock"], ["workbench-queue"],
   ]) {
     expect(keys).toContain(JSON.stringify(expected));
   }
-  expect(spy).toHaveBeenCalledTimes(8);
+  expect(spy).toHaveBeenCalledTimes(9);
 });
 
 test("invalidateInventoryCaches with productId scopes the product-location-quantity key to that product", async () => {
@@ -63,7 +63,7 @@ test("invalidateInventoryCaches with productId scopes the product-location-quant
   const keys = spy.mock.calls.map((c) => JSON.stringify((c[0] as { queryKey: unknown }).queryKey));
   expect(keys).toContain(JSON.stringify(["product-location-quantity", 42]));
   expect(keys).not.toContain(JSON.stringify(["product-location-quantity"]));
-  expect(spy).toHaveBeenCalledTimes(8);
+  expect(spy).toHaveBeenCalledTimes(9);
 });
 
 test("thrown error carries code and data from the response body", async () => {

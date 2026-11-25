@@ -75,10 +75,13 @@ type SelectorProps = {
   onOrderSelected: (orderId: string, orderNumber: string) => void;
   onClear: () => void;
   stockLoading?: boolean;
+  // F3 S1 M3-3: the open error is the list's to show, under the tapped row.
+  openError?: { orderId: string; orderNumber: string; message: string } | null;
+  onRetryOpen?: () => void;
 };
 let selectorProps: SelectorProps | null;
-jest.mock("@/components/workbench/wc-order-selector", () => ({
-  WCOrderSelector: (props: SelectorProps) => {
+jest.mock("@/components/workbench/to-pack-list", () => ({
+  ToPackList: (props: SelectorProps) => {
     selectorProps = props;
     return null;
   },
@@ -91,12 +94,6 @@ jest.mock("@/components/workbench/mobile-cart-sheet", () => ({
     sheetProps = props;
     return null;
   },
-}));
-
-// The REAL selector's row (one case): its list read is the only thing mocked.
-let externalOrdersRows: unknown[];
-jest.mock("@/hooks/use-external-orders", () => ({
-  useExternalOrders: () => ({ data: { orders: externalOrdersRows }, isFetching: false, error: null }),
 }));
 
 import { toast } from "sonner";
@@ -279,7 +276,6 @@ beforeEach(() => {
   selectorProps = null;
   sheetProps = null;
   dialogProps = null;
-  externalOrdersRows = [];
   setWidth(1024);
   locationContext = { selectedLocationId: 1, selectedLocation: MAIN };
   stockReply = {
@@ -433,7 +429,7 @@ describe("F3 S1 M2-2 (G1-1) — the open is scoped to the selection it began", (
     expect(after.orderSource).toBe("manual");
 
     // Back on the store-order tab, a tap opens at once.
-    fireEvent.mouseDown(screen.getByRole("tab", { name: "From Order" }));
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "To pack" }));
     await waitFor(() => expect(selectorProps).not.toBeNull());
     tap(ORDER_Y);
     await waitFor(() => expect(useWorkbench.getState().selectedExternalOrder?.id).toBe("ord-y"));
@@ -472,9 +468,13 @@ describe("F3 S1 M2-2 (G1-1) — the open is scoped to the selection it began", (
 
     await act(async () => fail(held));
     await act(async () => {});
-    // The desktop notice slot renders in either mode: nothing is in it.
+    // F3 S1 M3-3: the open error is the list's; back on To pack it has none,
+    // and nothing else on the page raised one.
     expect(screen.queryByRole("alert")).toBeNull();
     expect(useWorkbench.getState().selectedExternalOrder).toBeNull();
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "To pack" }));
+    await waitFor(() => expect(selectorProps).not.toBeNull());
+    expect(selectorProps!.openError).toBeNull();
   });
 
   it("an older open's late answer does not end a newer open (`finally` clears only its own)", async () => {
@@ -484,7 +484,7 @@ describe("F3 S1 M2-2 (G1-1) — the open is scoped to the selection it began", (
     tap(ORDER_X);
     // The operator leaves and comes back, then opens Y, also held.
     fireEvent.mouseDown(screen.getByRole("tab", { name: "Manual" }));
-    fireEvent.mouseDown(screen.getByRole("tab", { name: "From Order" }));
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "To pack" }));
     await waitFor(() => expect(selectorProps).not.toBeNull());
     const heldY = deferred<Response>();
     orderReply["ord-y"] = () => heldY.promise;
@@ -543,29 +543,38 @@ describe("F3 S1 M2-2 (G1-1) — the open is scoped to the selection it began", (
 });
 
 // ---------------------------------------------------------------------------
-// The detail read fails: the open error, in the notice slot, with Retry
+// The detail read fails: the open error, handed to the list (under the tapped
+// row, plan M3-3), with its Retry. M2 rendered it in the notice slot; M3 moves
+// it, so the page itself renders no alert at all.
 // ---------------------------------------------------------------------------
 
-describe("F3 S1 M2-2 (R2-8, R2-5) — a failed open says why, in the notice slot", () => {
-  it("a thrown detail fetch: 'Couldn't open #N' and 'Retry opening #N' beside Complete; Retry opens it", async () => {
+describe("F3 S1 M2-2 (R2-8, R2-5) — a failed open says why, under its row (M3-3)", () => {
+  /** The open error the page handed the list, once it has one. */
+  const listOpenError = async () => {
+    await waitFor(() => expect(selectorProps?.openError).toBeTruthy());
+    return selectorProps!.openError!;
+  };
+
+  it("a thrown detail fetch: 'Couldn't open #N' goes to the list, not the notice slot; its Retry opens it", async () => {
     selectXAtMain();
     await renderReady();
     orderReply["ord-y"] = rejected;
     tap(ORDER_Y);
 
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Couldn't open #9002");
-    expect(alert).not.toHaveTextContent("took too long");
-    // The notice slot: the actions block that holds Complete.
-    expect(alert.parentElement).toContainElement(completeButton());
+    expect(await listOpenError()).toEqual({ orderId: "ord-y", orderNumber: "9002", message: "Couldn't open #9002" });
+    // No duplicate: the notice slot beside Complete carries no error now.
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry opening #9002" })).toBeNull();
     expect(openingNotice()).toBeNull();
     // Nothing was built; the cart the operator had is still there.
     expect(useWorkbench.getState().selectedExternalOrder?.id).toBe("ord-x");
 
     orderReply["ord-y"] = async () => ok(ORDER_Y);
-    fireEvent.click(screen.getByRole("button", { name: "Retry opening #9002" }));
+    act(() => {
+      selectorProps!.onRetryOpen!();
+    });
     await waitFor(() => expect(useWorkbench.getState().selectedExternalOrder?.id).toBe("ord-y"));
-    expect(screen.queryByRole("alert")).toBeNull();
+    expect(selectorProps!.openError).toBeNull();
   });
 
   it("a detail timeout: 'Couldn't open #N: it took too long'", async () => {
@@ -575,8 +584,7 @@ describe("F3 S1 M2-2 (R2-8, R2-5) — a failed open says why, in the notice slot
     };
     tap(ORDER_X);
 
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Couldn't open #9001: it took too long");
+    expect((await listOpenError()).message).toBe("Couldn't open #9001: it took too long");
     expect(useWorkbench.getState().selectedExternalOrder).toBeNull();
     expect(openingNotice()).toBeNull();
   });
@@ -586,10 +594,11 @@ describe("F3 S1 M2-2 (R2-8, R2-5) — a failed open says why, in the notice slot
     orderReply["ord-x"] = async () => status(404, { error: "Order not found" });
     tap(ORDER_X);
 
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("This order isn't available to you");
-    expect(alert).not.toHaveTextContent("Couldn't open");
-    expect(screen.getByRole("button", { name: "Retry opening #9001" })).toBeInTheDocument();
+    expect(await listOpenError()).toEqual({
+      orderId: "ord-x",
+      orderNumber: "9001",
+      message: "This order isn't available to you",
+    });
     expect(useWorkbench.getState().selectedExternalOrder).toBeNull();
   });
 
@@ -598,30 +607,30 @@ describe("F3 S1 M2-2 (R2-8, R2-5) — a failed open says why, in the notice slot
     orderReply["ord-x"] = async () => status(500);
     tap(ORDER_X);
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't open #9001");
+    expect((await listOpenError()).message).toBe("Couldn't open #9001");
     expect(useWorkbench.getState().selectedExternalOrder).toBeNull();
   });
 
-  it("on the phone the error and its Retry sit under the store-order rows", async () => {
+  it("on the phone the list is handed the error too, and the page renders none of its own", async () => {
     setWidth(375);
     await renderReady();
     orderReply["ord-x"] = rejected;
     tap(ORDER_X);
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't open #9001");
-    expect(screen.getByRole("button", { name: "Retry opening #9001" })).toBeInTheDocument();
+    expect((await listOpenError()).message).toBe("Couldn't open #9001");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(typeof selectorProps!.onRetryOpen).toBe("function");
   });
 
   it("the error clears on a tab change", async () => {
     await renderReady();
     orderReply["ord-x"] = rejected;
     tap(ORDER_X);
-    await screen.findByRole("alert");
+    await listOpenError();
 
     fireEvent.mouseDown(screen.getByRole("tab", { name: "Manual" }));
-    expect(screen.queryByRole("alert")).toBeNull();
-    fireEvent.mouseDown(screen.getByRole("tab", { name: "From Order" }));
-    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "To pack" }));
+    await waitFor(() => expect(selectorProps!.openError).toBeNull());
   });
 });
 
@@ -740,6 +749,59 @@ describe("F3 S1 M2-2 (G1-2) — a tap during a pending rebuild", () => {
 });
 
 // ---------------------------------------------------------------------------
+// The picker's refusal while an order is opening (F3 S1 M3; F1-11's sentence)
+// ---------------------------------------------------------------------------
+
+describe("F3 S1 M3 — a picker confirm while an order is opening says it is opening", () => {
+  const OPENING_INFO = "This order is opening — add items once it's done.";
+  const UPDATING_INFO = "This order is updating — add items once it's done.";
+  /** The product tiles (each shows `Stock: n`). */
+  const tileButtons = () =>
+    screen
+      .queryAllByText(/^Stock: /)
+      .map((el) => el.closest("button"))
+      .filter((b): b is HTMLButtonElement => b !== null);
+
+  it("opening: the add is refused with the opening sentence, not the updating one", async () => {
+    await renderReady();
+    await waitFor(() => expect(tileButtons().length).toBe(2));
+    fireEvent.click(tileButtons()[0]);
+    expect(await screen.findByText("Select Quantity")).toBeInTheDocument();
+
+    const held = deferred<Response>();
+    orderReply["ord-x"] = () => held.promise;
+    tap(ORDER_X);
+    expect(screen.getByText("Opening #9001…")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "1" }));
+    expect(toast.info).toHaveBeenCalledWith(OPENING_INFO);
+    expect(toast.info).not.toHaveBeenCalledWith(UPDATING_INFO);
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(useWorkbench.getState().orderItems).toHaveLength(0);
+
+    await act(async () => held.resolve(ok(ORDER_X)));
+    await waitFor(() => expect(useWorkbench.getState().selectedExternalOrder?.id).toBe("ord-x"));
+  });
+
+  it("a rebuild (not an open): the updating sentence, as before", async () => {
+    selectXAtMain();
+    const { rerender } = await renderReady();
+    await waitFor(() => expect(tileButtons().length).toBe(2));
+    fireEvent.click(tileButtons()[0]);
+    expect(await screen.findByText("Select Quantity")).toBeInTheDocument();
+
+    const held = deferred<Response>();
+    orderReply["ord-x"] = () => held.promise;
+    moveTo(OVERFLOW, rerender);
+    await waitFor(() => expect(screen.getByText("Updating this order for Overflow…")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: "1" }));
+    expect(toast.info).toHaveBeenCalledWith(UPDATING_INFO);
+    expect(toast.info).not.toHaveBeenCalledWith(OPENING_INFO);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // The refusals: no read goes out, and nothing is opening
 // ---------------------------------------------------------------------------
 
@@ -755,29 +817,6 @@ describe("F3 S1 M2-2 — a tap while stock is not here is refused outright", () 
     expect(queueFetches("ord-x")).toHaveLength(0);
     expect(openingNotice()).toBeNull();
     expect(useWorkbench.getState().selectionSeq).toBe(seqBefore);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// The old selector passes ids (plan M2-2, "The old selector")
-// ---------------------------------------------------------------------------
-
-describe("F3 S1 M2-2 — WCOrderSelector's row names the order by id and number", () => {
-  it("a row tap calls onOrderSelected(order.id, order.orderNumber)", () => {
-    const { WCOrderSelector: RealSelector } = jest.requireActual<
-      typeof import("@/components/workbench/wc-order-selector")
-    >("@/components/workbench/wc-order-selector");
-    externalOrdersRows = [ORDER_X];
-    const onOrderSelected = jest.fn();
-    const client = new QueryClient();
-    render(
-      <QueryClientProvider client={client}>
-        <RealSelector onOrderSelected={onOrderSelected} selectedOrder={null} onClear={jest.fn()} />
-      </QueryClientProvider>
-    );
-    fireEvent.click(screen.getByText("#9001").closest("button")!);
-    expect(onOrderSelected).toHaveBeenCalledTimes(1);
-    expect(onOrderSelected).toHaveBeenCalledWith("ord-x", "9001");
   });
 });
 

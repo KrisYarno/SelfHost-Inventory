@@ -11,6 +11,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
+import { StoreBadge } from "@/components/orders/store-badge";
 import { OrderList } from "./order-list";
 import { UnmappedItemsAlert } from "./unmapped-items-alert";
 import { useWorkbench } from "@/hooks/use-workbench";
@@ -110,9 +111,8 @@ export function MobileCartSheet({
                     <span className="font-mono font-medium text-sm">
                       #{selectedExternalOrder.orderNumber}
                     </span>
-                    <Badge variant="info" className="text-[10px] px-1.5 py-0">
-                      WOO
-                    </Badge>
+                    {/* F3 S1 (plan M3-1): the store, by name, not the platform. */}
+                    <StoreBadge name={selectedExternalOrder.storeName} />
                   </div>
                   {selectedExternalOrder.customerName && (
                     <p className="text-xs text-muted-foreground truncate">

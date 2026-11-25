@@ -86,8 +86,8 @@ type SelectorProps = {
   stockLoading?: boolean;
 };
 let selectorProps: SelectorProps | null;
-jest.mock("@/components/workbench/wc-order-selector", () => ({
-  WCOrderSelector: (props: SelectorProps) => {
+jest.mock("@/components/workbench/to-pack-list", () => ({
+  ToPackList: (props: SelectorProps) => {
     selectorProps = props;
     return null;
   },

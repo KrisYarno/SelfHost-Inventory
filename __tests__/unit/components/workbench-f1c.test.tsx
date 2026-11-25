@@ -69,9 +69,8 @@ type SelectorProps = {
   locationList?: { isLoading: boolean; loadFailed: boolean; count: number };
 };
 let selectorProps: SelectorProps | null;
-jest.mock("@/components/workbench/wc-order-selector", () => ({
-  noLocationSentence: jest.requireActual("@/components/workbench/wc-order-selector").noLocationSentence,
-  WCOrderSelector: (props: SelectorProps) => {
+jest.mock("@/components/workbench/to-pack-list", () => ({
+  ToPackList: (props: SelectorProps) => {
     selectorProps = props;
     return null;
   },

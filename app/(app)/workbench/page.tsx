@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo, useCallback, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useWorkbench } from "@/hooks/use-workbench";
 import { useInventoryProducts } from "@/hooks/use-inventory-products";
@@ -9,7 +9,7 @@ import { useIsMobile } from "@/hooks/use-is-mobile";
 import { groupProductsByBaseName } from "@/lib/product-utils";
 import { ProductTile } from "@/components/workbench/product-tile";
 import { QuantityPicker } from "@/components/workbench/quantity-picker";
-import { OrderList } from "@/components/workbench/order-list";
+import { OrderList, orderGates } from "@/components/workbench/order-list";
 import { OrderQueue } from "@/components/workbench/order-queue";
 import {
   CompleteOrderDialog,
@@ -23,7 +23,7 @@ import {
   type MoveResponse,
   type MoveTarget,
 } from "@/components/workbench/move-batch-dialog";
-import { WCOrderSelector } from "@/components/workbench/wc-order-selector";
+import { ToPackList } from "@/components/workbench/to-pack-list";
 import { noLocationSentence } from "@/lib/locations/no-location-sentence";
 import { UnmappedItemsAlert } from "@/components/workbench/unmapped-items-alert";
 import { FloatingCartButton } from "@/components/workbench/floating-cart-button";
@@ -45,6 +45,7 @@ import { useLocation } from "@/contexts/location-context";
 import { apiErrorMessage } from "@/lib/api-error";
 import { useCSRF, withCSRFHeaders } from "@/hooks/use-csrf";
 import { cn } from "@/lib/utils";
+import { getJSON, setJSON } from "@/lib/safe-storage";
 import { PageHeader } from "@/components/layout/page-header";
 import { effectiveLowStockThreshold, isLowStock } from "@/lib/stock-threshold";
 import { useLowStockDefault } from "@/hooks/use-low-stock-default";
@@ -77,6 +78,13 @@ function orderReadSignal(): AbortSignal | undefined {
 
 /** Plan M2-2 / R2-5: both order reads give up after 15 s (orchestrator ruling D1). */
 const ORDER_READ_TIMEOUT_MS = 15_000;
+
+/**
+ * Facelift F3 S1 (plan M3-4; R2-15; spec §4.1): the mode this device last
+ * chose, `to-pack` or `manual`, under the house `getJSON`/`setJSON`. Anything
+ * else stored there is ignored, and the default is To pack.
+ */
+const MODE_KEY = "workbench.mode";
 
 /** VERBATIM (plan M2-2): a detail read answered 404 — the order has left the caller's scope. */
 const ORDER_NOT_AVAILABLE_SENTENCE = "This order isn't available to you";
@@ -240,6 +248,33 @@ export default function WorkbenchPage() {
   } = useWorkbench();
 
   const isWCOrder = !!selectedExternalOrder;
+
+  /**
+   * Facelift F3 S1 (plan M3-4; R2-15; spec §4.1): THE MODE ON MOUNT. Work the
+   * store already holds wins — a selected order, a cart, a typed reference or a
+   * queue of them stays in the mode it was made in, because the store outlives
+   * this page. Only an empty workbench takes the mode this device saved, To
+   * pack by default; `setOrderSource` has nothing to clear in that state.
+   *
+   * A layout effect, and the tabs render only once it has run (`modeReady`):
+   * neither the server's HTML nor the first paint can show a Manual selection
+   * the saved mode is about to replace.
+   */
+  const [modeReady, setModeReady] = useState(false);
+  useLayoutEffect(() => {
+    const state = useWorkbench.getState();
+    const holdsWork =
+      state.selectedExternalOrder !== null ||
+      state.orderItems.length > 0 ||
+      state.orderReference.trim() !== "" ||
+      state.orderQueue.length > 0;
+    if (!holdsWork) {
+      const saved = getJSON<unknown>(MODE_KEY, null);
+      const mode = saved === "manual" ? "manual" : "wc-order";
+      if (state.orderSource !== mode) state.setOrderSource(mode);
+    }
+    setModeReady(true);
+  }, []);
 
   /**
    * Facelift F0 FR2-1 (Q/A B1): an order read issued by THIS page instance is
@@ -856,7 +891,8 @@ export default function WorkbenchPage() {
    * also ask the ref, so that render can never read "not opening" and
    * re-issue the rebuild the open replaced (G1-2). Render reads the state only.
    *
-   * `openError` is why the last open failed, for the notice slot and its Retry.
+   * `openError` is why the last open failed, for the line under its row (in the
+   * list, plan M3-3) and its Retry.
    */
   const [opening, setOpening] = useState<{ orderId: string; orderNumber: string; seq: number } | null>(
     null
@@ -1055,26 +1091,31 @@ export default function WorkbenchPage() {
   };
 
   // F3 S1: the open error belongs to the store-order tab it was raised on.
+  // Plan M3-4: and every tab the operator picks is the mode this device keeps.
   const handleOrderSourceChange = (source: string) => {
+    const next = source === "manual" ? "manual" : "wc-order";
     setOpenError(null);
-    setOrderSource(source as 'manual' | 'wc-order');
+    setOrderSource(next);
+    setJSON(MODE_KEY, next === "manual" ? "manual" : "to-pack");
   };
 
-  /** F3 S1 (plan M2-2; R2-8): the open error and its Retry, in the page's notice slot. */
-  const openErrorNotice =
-    openError !== null ? (
-      <div role="alert" className="flex items-center justify-between gap-2">
-        <p className="text-xs text-destructive">{openError.message}</p>
-        <Button
-          variant="outline"
-          size="sm"
-          className="min-h-[44px] shrink-0"
-          onClick={() => void openExternalOrder(openError.orderId, openError.orderNumber)}
-        >
-          Retry opening #{openError.orderNumber}
-        </Button>
-      </div>
-    ) : null;
+  /**
+   * F3 S1 (plan M3-3; R2-8): Retry the open that failed. The error and its
+   * Retry sit under that order's row, in the list (M2 had them in the notice
+   * slot).
+   */
+  const retryOpen = () => {
+    if (openError !== null) void openExternalOrder(openError.orderId, openError.orderNumber);
+  };
+
+  /**
+   * F3 S1 (plan M3-4; Kris round 3): the selected store order's own gates. A
+   * cancelled or fully deducted order is view-only: Complete is disabled and
+   * the notice slot says why (the dialog refuses too, and asks for the
+   * acknowledgements the other gates need).
+   */
+  const { refusal: orderRefusal } = orderGates(selectedExternalOrder);
+  const completeNotice = orderUpdating ? noticeSentence : orderRefusal;
 
   // FR2-1: while the order is being updated the cart is read-only — it is about
   // to be replaced, and a line added now would be lost without a word. Adding
@@ -1089,8 +1130,14 @@ export default function WorkbenchPage() {
   const handleQuantityConfirm = (quantity: number) => {
     // F1-11 (F0 FD2-5): the picker closes either way, so a refused add says why.
     // FR1-3: with no location, why is the location, not an update.
+    // F3 S1: and while an order is opening, that it is opening (the notice
+    // slot's own order: the open first).
     if (orderUpdating) {
-      toast.info(noLocationNotice ?? "This order is updating — add items once it's done.");
+      toast.info(
+        openingLive
+          ? "This order is opening — add items once it's done."
+          : (noLocationNotice ?? "This order is updating — add items once it's done.")
+      );
       return;
     }
     if (selectedProduct) {
@@ -1103,7 +1150,8 @@ export default function WorkbenchPage() {
   const handleCompleteOrder = () => {
     // FR1-1 (d): a cart that does not yet describe this location's stock is
     // never completed. The button is disabled and says why; this is the belt.
-    if (orderUpdating) return;
+    // F3 S1 (plan M3-4): nor is a view-only store order.
+    if (orderUpdating || orderRefusal !== null) return;
     if (orderItems.length === 0) {
       toast.error("No items in order");
       return;
@@ -1190,32 +1238,35 @@ export default function WorkbenchPage() {
         <div className="flex-1 p-4 sm:p-6 overflow-y-auto">
           <div className="max-w-6xl mx-auto">
             {/* Mobile: Order source toggle above search */}
-            {isMobile && (
+            {isMobile && modeReady && (
               <div className="mb-3">
+                {/* F3 S1 (plan M3-4): To pack first, Manual second; the values
+                    are unchanged. Rendered only once the mode is resolved. */}
                 <Tabs
                   value={orderSource}
                   onValueChange={handleOrderSourceChange}
                 >
                   <TabsList className="w-full">
+                    <TabsTrigger value="wc-order" className="flex-1">To pack</TabsTrigger>
                     <TabsTrigger value="manual" className="flex-1">Manual</TabsTrigger>
-                    <TabsTrigger value="wc-order" className="flex-1">From Order</TabsTrigger>
                   </TabsList>
                   {orderSource === 'wc-order' && (
                     <TabsContent value="wc-order" className="mt-2">
-                      <WCOrderSelector
+                      {/* F3 S1 (R2-8): the open error and its Retry sit under
+                          the row that was tapped, inside the list. */}
+                      <ToPackList
                         onOrderSelected={openExternalOrder}
                         selectedOrder={selectedExternalOrder}
                         onClear={clearExternalOrder}
+                        opening={openingLive ? opening : null}
+                        openError={openError}
+                        onRetryOpen={retryOpen}
                         noLocation={selectedLocationId === null}
                         locationList={locationList}
                         stockLoading={!stockArrived && !stockFailed}
                         stockFailed={stockFailed}
                         onRetryStock={refetchProducts}
                       />
-                      {/* F3 S1 (R2-8): the phone's notice slot is the sheet's,
-                          which carries text only, so the open error and its
-                          Retry sit here, under the rows that were tapped. */}
-                      {openErrorNotice && <div className="mt-2">{openErrorNotice}</div>}
                       {unmappedExternalItems.length > 0 && (
                         <div className="mt-2">
                           <UnmappedItemsAlert
@@ -1423,53 +1474,59 @@ export default function WorkbenchPage() {
             <div className="p-4 border-b bg-background">
               <h2 className="text-lg font-semibold mb-3">Current Order</h2>
 
-              {/* Order Source Tabs */}
-              <Tabs
-                value={orderSource}
-                onValueChange={handleOrderSourceChange}
-              >
-                <TabsList className="w-full mb-3">
-                  <TabsTrigger value="manual" className="flex-1">Manual</TabsTrigger>
-                  <TabsTrigger value="wc-order" className="flex-1">From Order</TabsTrigger>
-                </TabsList>
+              {/* Order Source Tabs — F3 S1 (plan M3-4): To pack first, Manual
+                  second (values unchanged), rendered once the mode is resolved. */}
+              {modeReady && (
+                <Tabs
+                  value={orderSource}
+                  onValueChange={handleOrderSourceChange}
+                >
+                  <TabsList className="w-full mb-3">
+                    <TabsTrigger value="wc-order" className="flex-1">To pack</TabsTrigger>
+                    <TabsTrigger value="manual" className="flex-1">Manual</TabsTrigger>
+                  </TabsList>
 
-                {/* Manual tab: preserve existing text input */}
-                <TabsContent value="manual">
-                  <div className="space-y-2">
-                    <Label htmlFor="order-reference">Order Reference</Label>
-                    <Input
-                      id="order-reference"
-                      placeholder="Enter order number..."
-                      value={orderReference}
-                      onChange={(e) => setOrderReference(e.target.value)}
-                      className="font-mono"
-                    />
-                  </div>
-                </TabsContent>
-
-                {/* From Order tab: WC order selector */}
-                <TabsContent value="wc-order">
-                  <WCOrderSelector
-                    onOrderSelected={openExternalOrder}
-                    selectedOrder={selectedExternalOrder}
-                    onClear={clearExternalOrder}
-                    noLocation={selectedLocationId === null}
-                    locationList={locationList}
-                    stockLoading={!stockArrived && !stockFailed}
-                    stockFailed={stockFailed}
-                    onRetryStock={refetchProducts}
-                  />
-                  {unmappedExternalItems.length > 0 && (
-                    <div className="mt-2">
-                      <UnmappedItemsAlert
-                        items={unmappedExternalItems}
-                        integrationId={selectedExternalOrder?.integrationId}
-                        onItemMapped={refetchExternalOrder}
+                  {/* Manual tab: preserve existing text input */}
+                  <TabsContent value="manual">
+                    <div className="space-y-2">
+                      <Label htmlFor="order-reference">Order Reference</Label>
+                      <Input
+                        id="order-reference"
+                        placeholder="Enter order number..."
+                        value={orderReference}
+                        onChange={(e) => setOrderReference(e.target.value)}
+                        className="font-mono"
                       />
                     </div>
-                  )}
-                </TabsContent>
-              </Tabs>
+                  </TabsContent>
+
+                  {/* To pack tab: the queue (F3 S1, plan M3-3) */}
+                  <TabsContent value="wc-order">
+                    <ToPackList
+                      onOrderSelected={openExternalOrder}
+                      selectedOrder={selectedExternalOrder}
+                      onClear={clearExternalOrder}
+                      opening={openingLive ? opening : null}
+                      openError={openError}
+                      onRetryOpen={retryOpen}
+                      noLocation={selectedLocationId === null}
+                      locationList={locationList}
+                      stockLoading={!stockArrived && !stockFailed}
+                      stockFailed={stockFailed}
+                      onRetryStock={refetchProducts}
+                    />
+                    {unmappedExternalItems.length > 0 && (
+                      <div className="mt-2">
+                        <UnmappedItemsAlert
+                          items={unmappedExternalItems}
+                          integrationId={selectedExternalOrder?.integrationId}
+                          onItemMapped={refetchExternalOrder}
+                        />
+                      </div>
+                    )}
+                  </TabsContent>
+                </Tabs>
+              )}
             </div>
 
             {/* Order Items — read-only while the order is being updated (FR2-1). */}
@@ -1489,12 +1546,11 @@ export default function WorkbenchPage() {
               </div>
 
               {/* FR1-1 (d): why Complete is waiting (FR1-3: or that there is no
-                  location; F3 S1: or which order is opening). */}
-              {orderUpdating && (
-                <p className="text-xs text-muted-foreground">{noticeSentence}</p>
+                  location; F3 S1: or which order is opening, or why a store
+                  order is view-only). */}
+              {completeNotice && (
+                <p className="text-xs text-muted-foreground">{completeNotice}</p>
               )}
-              {/* F3 S1 (R2-8): why the last open failed, and its Retry. */}
-              {openErrorNotice}
 
               <div className="flex gap-2 pt-2">
                 <Button
@@ -1508,7 +1564,9 @@ export default function WorkbenchPage() {
                 </Button>
                 <Button
                   onClick={handleCompleteOrder}
-                  disabled={orderItems.length === 0 || !orderReference.trim() || orderUpdating}
+                  disabled={
+                    orderItems.length === 0 || !orderReference.trim() || orderUpdating || orderRefusal !== null
+                  }
                   className="flex-1 disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100"
                 >
                   {completeButtonText}
@@ -1548,8 +1606,10 @@ export default function WorkbenchPage() {
           totalQuantity={getTotalQuantity()}
           onClearOrder={handleClearOrder}
           onCompleteOrder={handleCompleteOrder}
-          canComplete={orderItems.length > 0 && !!orderReference.trim() && !orderUpdating}
-          updatingNotice={orderUpdating ? noticeSentence : null}
+          canComplete={
+            orderItems.length > 0 && !!orderReference.trim() && !orderUpdating && orderRefusal === null
+          }
+          updatingNotice={completeNotice}
           cartReadOnly={orderUpdating}
           queuePosition={getQueuePosition()}
           onItemMapped={refetchExternalOrder}

@@ -12,7 +12,10 @@ export interface ApiMutationError extends Error {
 /** Cross-page coherence contract: every inventory mutation invalidates these.
  *  Deliberately EXCLUDED: admin ['paginated-logs'] (forensic view; own refresh).
  *  productId optional: omit -> invalidate ALL product-location-quantity entries
- *  (for batch/multi-product mutations like journal submit and workbench deduct). */
+ *  (for batch/multi-product mutations like journal submit and workbench deduct).
+ *  Facelift F3 S1 (plan M3-2): and the workbench's To pack queue, since every
+ *  completion and every Undo moves an order between its buckets. App-wide on
+ *  purpose and cheap: only a mounted queue refetches. */
 export function invalidateInventoryCaches(queryClient: QueryClient, productId?: number) {
   return Promise.all([
     queryClient.invalidateQueries({ queryKey: ["inventory-variants"] }),
@@ -28,6 +31,7 @@ export function invalidateInventoryCaches(queryClient: QueryClient, productId?: 
     queryClient.invalidateQueries({ queryKey: ["products"] }),
     queryClient.invalidateQueries({ queryKey: ["dashboard-metrics"] }),
     queryClient.invalidateQueries({ queryKey: ["dashboard-location-stock"] }),
+    queryClient.invalidateQueries({ queryKey: ["workbench-queue"] }),
   ]);
 }
 

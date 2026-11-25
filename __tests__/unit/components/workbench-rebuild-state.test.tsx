@@ -79,10 +79,9 @@ type SelectorProps = {
   onRetryStock?: () => unknown;
 };
 let selectorProps: SelectorProps | null;
-jest.mock("@/components/workbench/wc-order-selector", () => ({
+jest.mock("@/components/workbench/to-pack-list", () => ({
   // Facelift F1-15: the page's grid reads the REAL location ladder.
-  noLocationSentence: jest.requireActual("@/components/workbench/wc-order-selector").noLocationSentence,
-  WCOrderSelector: (props: SelectorProps) => {
+  ToPackList: (props: SelectorProps) => {
     selectorProps = props;
     return null;
   },
