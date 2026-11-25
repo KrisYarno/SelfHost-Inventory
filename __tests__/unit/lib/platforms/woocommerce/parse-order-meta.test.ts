@@ -86,8 +86,29 @@ describe("WooCommerce order parsing: line-item meta display values of any type",
     expect(item.variantName).toBe("10 mg");
   });
 
+  it("a readable (non-underscore) key with an OBJECT display value never becomes a variant name either", () => {
+    // Exercises the display_key branch of the variant filter, not only the pa_ branch.
+    const payload = order([
+      line(
+        1,
+        [
+          { id: 1, key: "pa_size", value: "10mg", display_key: "Size", display_value: "10 mg" },
+          { id: 2, key: "Extra", value: { x: 1 }, display_key: "Extra", display_value: { x: 1 } },
+        ],
+        { variation_id: 55, name: "Tirz" },
+      ),
+    ]);
+    const [item] = adapter.parseOrderWebhook(JSON.stringify(payload)).lineItems;
+    expect(item.variantName).toBe("10 mg");
+  });
+
   it("a genuinely invalid order is still rejected (the schema is not switched off)", () => {
     const bad = { ...order([line(1, [])]), id: "not-a-number" };
+    expect(() => adapter.parseOrderWebhook(JSON.stringify(bad))).toThrow(/Invalid WooCommerce order payload/);
+  });
+
+  it("the meta entry schema itself is still enforced: a meta row without a key is rejected", () => {
+    const bad = order([line(1, [{ id: 1, value: "x", display_value: "x" }])]);
     expect(() => adapter.parseOrderWebhook(JSON.stringify(bad))).toThrow(/Invalid WooCommerce order payload/);
   });
 });
