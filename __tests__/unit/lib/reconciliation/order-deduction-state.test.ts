@@ -166,7 +166,11 @@ describe("orderDeductionState — the plan's cases", () => {
     expect(result.reasons).toEqual([]);
     // takenUnits counts ordered products only: the 5 mg line's own units were never taken.
     expect(result.takenUnits).toBe(1);
-    expect(result.elsewhereUnits).toBe(0);
+    // [FR1 A3] The substitute is a deduction outside the order's lines: its unit
+    // counts, and the 5 mg it stood in for is credited (full is view-only, so
+    // no band shows; the queue still says it).
+    expect(result.elsewhereUnits).toBe(1);
+    expect(result.elsewhereByProduct).toEqual({ [MG5]: 2 });
   });
 
   it("[R4] tolerance in its single-line form: 2 x 5 mg ordered, ONLY 1 x 10 mg deducted: full", () => {
@@ -181,20 +185,26 @@ describe("orderDeductionState — the plan's cases", () => {
       orderedUnits: 2,
       // Ordered products only: the 5 mg's own units were never taken.
       takenUnits: 0,
-      elsewhereUnits: 0,
-      elsewhereByProduct: {},
+      // [FR1 A3] the substitute's unit, and the 5 mg line it stood in for.
+      elsewhereUnits: 1,
+      elsewhereByProduct: { [MG5]: 2 },
       untrackedLines: 0,
     });
   });
 
-  it("a substitute the tolerance cannot absorb (outside the family) stays an extra: none", () => {
+  it("[FR1 A2] a substitute the tolerance cannot absorb (outside the family) still counts: partly, owed", () => {
     // Same shape, but the deducted product is outside the family, so tolerance
-    // cannot absorb it: its kind stays `extra`, and with no untracked line it
-    // does not count (R2-4).
+    // cannot absorb it: its kind stays `extra`, and the 5 mg line stays owed.
+    // It is still a deduction stamped to this order, so the order is not `none`
+    // (SEC-1 reverses R2-4): it is elsewhere, with no row to note.
     const items = itemsOf([line(MG5, 2)]);
     const match = matched(items, [out(OTHER, 1)], FAMILY);
     expect(match.perProduct.find((p) => p.productId === OTHER)?.kind).toBe("extra");
-    expect(orderDeductionState(match, items, factsOf(0)).state).toBe("none");
+    const result = orderDeductionState(match, items, factsOf(0));
+    expect(result.state).toBe("partly");
+    expect(result.reasons).toEqual(["owed"]);
+    expect(result.elsewhereUnits).toBe(1);
+    expect(result.elsewhereByProduct).toEqual({});
   });
 
   it("elsewhere via an Adjust of 2 on a 3-unit line", () => {
@@ -207,23 +217,30 @@ describe("orderDeductionState — the plan's cases", () => {
     expect(result.takenUnits).toBe(2);
   });
 
-  it("a hand-added product that was not ordered: elsewhere 0 (G1-6)", () => {
+  it("[FR1 A3] a hand-added product that was not ordered, on a full order: elsewhere, with no row to note", () => {
+    // CR1-1 reverses G1-6: the extra unit was deducted outside the order's
+    // lines, so it counts toward elsewhereUnits; it has no cart row, so it never
+    // gets an elsewhereByProduct key. Full stays full (view-only: no band).
     const items = itemsOf([line(1, 2, 2)]);
     const result = stateOf(items, [out(1, 2), out(9, 1)]);
     expect(result.state).toBe("full");
-    expect(result.elsewhereUnits).toBe(0);
+    expect(result.elsewhereUnits).toBe(1);
     expect(result.elsewhereByProduct).toEqual({});
     expect(result.takenUnits).toBe(2);
   });
 
-  it("[R3, R4] an unrelated extra only, no untracked lines: none (R2-4)", () => {
-    // The order's ONLY stamped deduction is a product it never asked for.
+  it("[FR1 A2] an unrelated extra only, no untracked lines: partly, owed (SEC-1 reverses R2-4)", () => {
+    // The order's ONLY stamped deduction is a product it never asked for: the
+    // workbench's own hand-added-substitute shape. Reading it `none` would put
+    // the order back in To pack untouched and invite a second deduction.
     const items = itemsOf([line(1, 2)]);
     const result = stateOf(items, [out(9, 1)]);
-    expect(result.state).toBe("none");
-    expect(result.reasons).toEqual([]);
+    expect(result.state).toBe("partly");
+    expect(result.reasons).toEqual(["owed"]);
     expect(result.takenUnits).toBe(0);
-    expect(result.elsewhereUnits).toBe(0);
+    // Elsewhere (the band and the acknowledgement), with no row note.
+    expect(result.elsewhereUnits).toBe(1);
+    expect(result.elsewhereByProduct).toEqual({});
   });
 
   it("[R4] the same extra on an order WITH an untracked line counts: partly, untracked", () => {
@@ -232,7 +249,9 @@ describe("orderDeductionState — the plan's cases", () => {
     const result = stateOf(items, [out(9, 1)]);
     expect(result.state).toBe("partly");
     expect(result.reasons).toEqual(["owed", "untracked-lines"]);
-    expect(result.elsewhereUnits).toBe(0);
+    // [FR1 A3] and it was deducted outside the order's lines.
+    expect(result.elsewhereUnits).toBe(1);
+    expect(result.elsewhereByProduct).toEqual({});
   });
 
   it("an overrun on an ordered product next to a fully deducted one: partly (G1-7)", () => {
@@ -308,7 +327,8 @@ describe("orderDeductionState — the plan's cases", () => {
       reasons: ["untracked-lines"],
       orderedUnits: 0,
       takenUnits: 0,
-      elsewhereUnits: 0,
+      // [FR1 A3] the stamped product was not ordered: its units are elsewhere.
+      elsewhereUnits: 2,
       elsewhereByProduct: {},
       untrackedLines: 2,
     });
@@ -339,7 +359,7 @@ describe("orderDeductionState — the plan's cases", () => {
     expect(orderDeductionState(matched(items, [out(9, 1)]), items, factsOf(0)).state).toBe("full");
   });
 
-  it("a bundle line, fully fulfilled: its expanded components are what count", () => {
+  it("[FR1 A1] a bundle-only order (no child lines), fulfilled through the snapshot: as before, its expanded components are what count", () => {
     // One bundle line of 2, components X x1 and Y x2: items.ts expands it to
     // X 2 and Y 4, with fulfilledQty multiplied the same way.
     const items = itemsOf([line(11, 2, 2, true), line(12, 4, 4, true)], { bundleLines: 1 });
@@ -357,6 +377,95 @@ describe("orderDeductionState — the plan's cases", () => {
     expect(result.reasons).toEqual(["owed"]);
     expect(result.takenUnits).toBe(3);
     expect(result.orderedUnits).toBe(6);
+  });
+
+  it("[FR1 A1] a WPC order: the parent mapped as a bundle AND its children mapped to the parts, children fulfilled: full", () => {
+    // The parent (1 bundle of X x1 and Y x2) expands to X 1 and Y 2; the
+    // children name X 1 and Y 2 again. The fulfil ran on the children.
+    const items = itemsOf(
+      [line(11, 1, 0, true), line(12, 2, 0, true), line(11, 1, 1), line(12, 2, 2)],
+      { bundleLines: 1 },
+    );
+    const match = matched(items, [out(11, 1), out(12, 2)]);
+    // The matcher sums the two sides, so it reads each part as half short...
+    expect(match.perProduct.find((p) => p.productId === 11)?.kind).toBe("short");
+    // ...and the max over the two sides reads the order as packed.
+    expect(orderDeductionState(match, items, factsOf(3))).toEqual({
+      state: "full",
+      reasons: [],
+      orderedUnits: 3,
+      takenUnits: 3,
+      elsewhereUnits: 0,
+      elsewhereByProduct: {},
+      untrackedLines: 0,
+    });
+  });
+
+  it("[FR1 A1] a WPC order, nothing packed yet: none, and its units counted once", () => {
+    const items = itemsOf(
+      [line(11, 1, 0, true), line(12, 2, 0, true), line(11, 1), line(12, 2)],
+      { bundleLines: 1 },
+    );
+    const result = stateOf(items, [], { raw: 0 });
+    expect(result.state).toBe("none");
+    expect(result.orderedUnits).toBe(3);
+  });
+
+  it("[FR1 A1] a WPC order plus a standalone unit of a part: the max picks the direct total", () => {
+    // Children X 1, Y 2 and a standalone X 1 (direct X = 2), beside the
+    // parent's expansion X 1, Y 2: X is ordered 2, not 1 and not 3.
+    const lines = (standaloneFulfilled: number) => [
+      line(11, 1, 0, true),
+      line(12, 2, 0, true),
+      line(11, 1, 1),
+      line(12, 2, 2),
+      { ...line(11, 1, standaloneFulfilled), itemId: "item-standalone" },
+    ];
+    const packed = itemsOf(lines(1), { bundleLines: 1 });
+    const all = stateOf(packed, [out(11, 2), out(12, 2)], { raw: 4 });
+    expect(all.state).toBe("full");
+    expect(all.orderedUnits).toBe(4);
+    expect(all.takenUnits).toBe(4);
+    // The standalone X not packed yet: still owed.
+    const short = itemsOf(lines(0), { bundleLines: 1 });
+    const result = stateOf(short, [out(11, 1), out(12, 2)], { raw: 3 });
+    expect(result.state).toBe("partly");
+    expect(result.reasons).toEqual(["owed"]);
+    expect(result.takenUnits).toBe(3);
+    expect(result.orderedUnits).toBe(4);
+  });
+
+  it("[FR1 A1] the accepted residual: a non-WPC bundle plus a separate line for one of its parts reads the max, not the sum", () => {
+    // One bundle (X x1, Y x2) with NO child lines, and a separate line of X 1.
+    // Truth: X ordered 2. Max over the two sides reads 1, so with the bundle
+    // packed and the separate X not, the order reads full. Accepted (OC-1
+    // ruling): no bundle-linked line exists outside WPC orders on the copy.
+    const items = itemsOf([line(11, 1, 1, true), line(12, 2, 2, true), line(11, 1, 0)], { bundleLines: 1 });
+    const result = stateOf(items, [out(11, 1), out(12, 2)], { raw: 1 });
+    expect(result.state).toBe("full");
+    expect(result.orderedUnits).toBe(3);
+  });
+
+  it("[FR1 A3] partly with a tolerance substitute: elsewhere, and the ordered product it stood in for is credited", () => {
+    // 2 x 5 mg packed as 1 x 10 mg (an Adjust), the other line still owed.
+    const items = itemsOf([line(MG5, 2), line(OTHER, 1)]);
+    const match = matched(items, [out(MG10, 1)], FAMILY);
+    expect(match.tolerance?.equivalentGroups[0].shortfall).toEqual([{ productId: MG5, units: 2, hundredths: 500 }]);
+    const result = orderDeductionState(match, items, factsOf(0));
+    expect(result.state).toBe("partly");
+    expect(result.reasons).toEqual(["owed"]);
+    // The band and the acknowledgement: the substitute's own unit.
+    expect(result.elsewhereUnits).toBe(1);
+    // The row note goes on the ORDERED product; the substitute has no row.
+    expect(result.elsewhereByProduct).toEqual({ [MG5]: 2 });
+  });
+
+  it("[FR1 A3] the shortfall credit is capped at what the ordered product still lacks", () => {
+    // One of the two 5 mg was fulfilled before stamping; the 10 mg stood in for both.
+    const items = itemsOf([line(MG5, 2, 1), line(OTHER, 1)]);
+    const match = matched(items, [out(MG10, 1)], FAMILY);
+    const result = orderDeductionState(match, items, factsOf(1));
+    expect(result.elsewhereByProduct).toEqual({ [MG5]: 1 });
   });
 
   it("an undefined match (the matcher refused the order): unknown, every ledger figure null", () => {

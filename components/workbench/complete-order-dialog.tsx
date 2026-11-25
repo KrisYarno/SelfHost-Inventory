@@ -137,6 +137,12 @@ type FulfilledEntry = {
 interface CompleteOrderDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /**
+   * F3 S1 FR1 (B1; SEC-2 = OC-4): the page is re-reading this store order's
+   * facts (its statuses and its deduction) as the dialog opens. Until that
+   * answer is stamped the gates below read a snapshot, so Complete waits.
+   */
+  checkingOrder?: boolean;
   onSuccess?: (details: {
     orderReference: string;
     items: DeductionDetail[];
@@ -150,6 +156,7 @@ interface CompleteOrderDialogProps {
 export function CompleteOrderDialog({
   open,
   onOpenChange,
+  checkingOrder = false,
   onSuccess,
 }: CompleteOrderDialogProps) {
   const router = useRouter();
@@ -162,6 +169,7 @@ export function CompleteOrderDialog({
     setIsProcessing,
     selectedExternalOrder,
     unmappedExternalItems,
+    selectionSeq,
   } = useWorkbench();
   const {
     selectedLocationId,
@@ -191,6 +199,24 @@ export function CompleteOrderDialog({
   // order is selected again (or cleared) — and keeps it across a close and
   // reopen of this dialog in between.
   const [stoppedSelection, setStoppedSelection] = useState<typeof selectedExternalOrder>(null);
+  // F3 S1 FR1 (B1): a RE-STAMP (`restampOrderFacts`, the page re-reading the
+  // facts as this dialog opens) is also a new object, but under the SAME
+  // selection generation: it is the same selection, not a new one. The
+  // terminal state follows the object across it, so the reopen that re-reads
+  // the facts never re-arms a stopped order. Adjusted during render (the
+  // stored-previous-value idiom), so no render ever reads it lost.
+  const [seenSelection, setSeenSelection] = useState({ order: selectedExternalOrder, seq: selectionSeq });
+  if (seenSelection.order !== selectedExternalOrder || seenSelection.seq !== selectionSeq) {
+    if (
+      selectedExternalOrder !== null &&
+      seenSelection.seq === selectionSeq &&
+      stoppedSelection !== null &&
+      stoppedSelection === seenSelection.order
+    ) {
+      setStoppedSelection(selectedExternalOrder);
+    }
+    setSeenSelection({ order: selectedExternalOrder, seq: selectionSeq });
+  }
   const stopped = selectedExternalOrder !== null && stoppedSelection === selectedExternalOrder;
 
   const isWCOrder = !!selectedExternalOrder;
@@ -309,7 +335,29 @@ export function CompleteOrderDialog({
   const gates = orderGates(selectedExternalOrder);
   const { gate } = gates;
   const deduction = selectedExternalOrder?.deduction;
-  const [acknowledgedOrderKeys, setAcknowledgedOrderKeys] = useState<string[]>([]);
+  // F3 S1 FR1 (B1): the taps belong to the facts they were given under. The
+  // page re-stamps the facts as this dialog opens; when the answer CHANGES
+  // them (a deduction appeared, the status moved), every earlier tap is void
+  // at once — derived, so not even one render counts a stale tap. The key
+  // names each fact in a fixed order, so the same facts built another way
+  // (another property order) are the same key.
+  const orderFactsKey = JSON.stringify([
+    selectedExternalOrder?.status ?? null,
+    selectedExternalOrder?.nativeStatus ?? null,
+    deduction === undefined
+      ? null
+      : [
+          deduction.state,
+          deduction.reasons,
+          deduction.orderedUnits,
+          deduction.takenUnits,
+          deduction.elsewhereUnits,
+          deduction.elsewhereByProduct,
+          deduction.untrackedLines,
+        ],
+  ]);
+  const [orderTaps, setOrderTaps] = useState<{ factsKey: string; keys: string[] }>({ factsKey: "", keys: [] });
+  const acknowledgedOrderKeys = orderTaps.factsKey === orderFactsKey ? orderTaps.keys : [];
   const orderAcknowledgedCount = gates.acknowledgements.filter(({ key }) =>
     acknowledgedOrderKeys.includes(key)
   ).length;
@@ -324,7 +372,7 @@ export function CompleteOrderDialog({
   useEffect(() => {
     setAcknowledgedLines([]);
     // F3 S1 (plan M3-4): the order's acknowledgements reset with them.
-    setAcknowledgedOrderKeys([]);
+    setOrderTaps({ factsKey: "", keys: [] });
     setIntent(null);
   }, [open]);
 
@@ -335,9 +383,13 @@ export function CompleteOrderDialog({
   };
 
   const toggleOrderAcknowledged = (key: string) => {
-    setAcknowledgedOrderKeys((prev) =>
-      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
-    );
+    setOrderTaps((prev) => {
+      const keys = prev.factsKey === orderFactsKey ? prev.keys : [];
+      return {
+        factsKey: orderFactsKey,
+        keys: keys.includes(key) ? keys.filter((k) => k !== key) : [...keys, key],
+      };
+    });
   };
 
   const handleComplete = async () => {
@@ -345,6 +397,8 @@ export function CompleteOrderDialog({
     if (stopped) return;
     // FR2-2: and nothing is sent for a cart that was not built here.
     if (notBuiltHere) return;
+    // F3 S1 FR1 (B1): nor while the order's facts are being re-read.
+    if (checkingOrder) return;
     // F3 S1 (plan M3-4; Kris round 3): a cancelled or fully deducted order is
     // view-only, however this handler was reached.
     if (gate === "cancelled" || deduction?.state === "full") return;
@@ -1315,6 +1369,10 @@ export function CompleteOrderDialog({
                   {notBuiltHere && (
                     <p className="text-sm text-muted-foreground">{notBuiltHereLine}</p>
                   )}
+                  {/* F3 S1 FR1 (B1): or that the order's facts are being re-read. */}
+                  {checkingOrder && isWCOrder && (
+                    <p className="text-sm text-muted-foreground">{`Checking #${selectedExternalOrder.orderNumber}…`}</p>
+                  )}
                 </div>
               </fieldset>
             </div>
@@ -1346,6 +1404,8 @@ export function CompleteOrderDialog({
               manualOver ||
               stopped ||
               notBuiltHere ||
+              // F3 S1 FR1 (B1): the facts are being re-read.
+              checkingOrder ||
               // F3 S1 (plan M3-4): refused orders, and the order's own taps.
               gate === "cancelled" ||
               deduction?.state === "full" ||

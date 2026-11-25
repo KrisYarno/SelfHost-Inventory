@@ -9,7 +9,11 @@
  * MySQL evaluates it, the producer's raw deducted-side aggregate over real
  * ledger rows, the matcher's tolerance on real product facts, a REPEATABLE READ
  * interactive transaction per chunk, the 404 for an order outside the caller's
- * memberships, and Show all's cursor over `(externalCreatedAt DESC, id DESC)`.
+ * memberships, and Show all's cursor over `(externalCreatedAt DESC, createdAt
+ * DESC, id DESC)`. F3 S1 FR1 adds a WPC bundle order (the parent mapped as a
+ * bundle AND its children mapped to the parts, through a real bundle link and
+ * its components) and a foreign company's order whose id is refused as a
+ * cursor (SEC-4).
  *
  * NOTHING HERE WRITES THROUGH THE APP. `readWorkbenchQueue` is read-only; the
  * fixture goes in by direct `createMany` on this file's own client (no route,
@@ -25,10 +29,11 @@
  * single row is written. It fails closed otherwise (the `concurrency-3.test.ts`
  * ritual).
  *
- * ISOLATION (plan REV 3, R2-14): users 9301-9303, products 9301-9312, and every
- * company, integration, link, order and item id prefixed `f3q-`. The ledger
- * rows carry the gate's location and this file's products only, and are
- * deleted by product id. No table-wide count another gate file pins
+ * ISOLATION (plan REV 3, R2-14): users 9301-9303, products 9301-9314 (FR1 adds
+ * 9313-9314, the WPC bundle's parts; no other gate file names either id), and
+ * every company, integration, link, bundle component's link, order and item id
+ * prefixed `f3q-`. The ledger rows carry the gate's location and this file's
+ * products only, and are deleted by product id. No table-wide count another gate file pins
  * (`concurrency.test.ts:124-125`, `concurrency-4.test.ts:396-413`) is moved by
  * the time this file ends; the last test proves the residue is zero.
  */
@@ -65,6 +70,11 @@ const ago = (ms: number) => new Date(NOW.getTime() - ms);
 const COMPANY = "f3q-company";
 const INT_A = "f3q-int-a";
 const INT_B = "f3q-int-b";
+/** FR1 (SEC-4): a company nobody here belongs to, with one order whose id is offered as a cursor. */
+const COMPANY_X = "f3q-company-x";
+const INT_X = "f3q-int-x";
+const COMPANY_IDS = [COMPANY, COMPANY_X];
+const INTEGRATION_IDS = [INT_A, INT_B, INT_X];
 
 const MEMBER = { id: 9301, isAdmin: false };
 const NON_MEMBER = { id: 9302, isAdmin: false };
@@ -84,17 +94,21 @@ const P = {
   outDelivery: 9310,
   cancelled: 9311,
   older: 9312,
+  wpcA: 9313,
+  wpcB: 9314,
 } as const;
 const PRODUCT_IDS: number[] = Object.values(P);
 
 /** The customer's email is seeded so the projection has something to leave out. */
 const PII_EMAIL = "f3q-customer-secret@concurrency.invalid";
 
-type LineSpec = { productId: number | null; quantity: number; fulfilledQty?: number };
+/** `bundle`: the line is the WPC parent, mapped to the bundle link (its product is null). */
+type LineSpec = { productId: number | null; quantity: number; fulfilledQty?: number; bundle?: true };
 type LedgerSpec = { productId: number; delta: number; logType: "SALE" | "ADJUSTMENT" };
 type OrderSpec = {
   id: string;
   orderNumber: string;
+  companyId?: string;
   integrationId?: string;
   internalStatus?: string;
   nativeStatus?: string;
@@ -216,6 +230,34 @@ const ORDERS: OrderSpec[] = [
     lines: [{ productId: null, quantity: 1, fulfilledQty: 1 }],
     ledger: [{ productId: P.untracked, delta: -1, logType: "SALE" }],
   },
+  // F3 S1 FR1 (A1, OC-1): a WooCommerce Product Bundles order. The parent line
+  // is mapped to a bundle link (1 x wpcA, 2 x wpcB), AND the children are
+  // mapped to the parts and were the lines fulfilled. Summing the parent's
+  // expansion with the children read it as half packed; it is done.
+  {
+    id: "f3q-wpc",
+    orderNumber: "F3Q-1016",
+    age: 40 * HOUR,
+    lines: [
+      { productId: null, quantity: 1, bundle: true },
+      { productId: P.wpcA, quantity: 1, fulfilledQty: 1 },
+      { productId: P.wpcB, quantity: 2, fulfilledQty: 2 },
+    ],
+    ledger: [
+      { productId: P.wpcA, delta: -1, logType: "SALE" },
+      { productId: P.wpcB, delta: -2, logType: "SALE" },
+    ],
+  },
+  // FR1 (SEC-4): another company's order. The member never sees it; its id
+  // offered as a Show all cursor is a 400, the same as a missing one.
+  {
+    id: "f3q-foreign",
+    orderNumber: "F3Q-2001",
+    companyId: COMPANY_X,
+    integrationId: INT_X,
+    age: 20 * HOUR,
+    lines: [{ productId: null, quantity: 1 }],
+  },
   // Twelve unpaid fillers, older than everything above: they are in no list, and
   // they push Show all past one page so the real cursor is exercised.
   ...Array.from({ length: 12 }, (_, i): OrderSpec => ({
@@ -229,6 +271,8 @@ const ORDERS: OrderSpec[] = [
 ];
 
 const linkId = (productId: number) => `f3q-link-${productId}`;
+/** The WPC parent's bundle link (INT_A): 1 x wpcA, 2 x wpcB. */
+const WPC_BUNDLE_LINK = "f3q-link-wpc-bundle";
 
 async function seedFixture(): Promise<void> {
   await client.user.createMany({
@@ -241,13 +285,19 @@ async function seedFixture(): Promise<void> {
       defaultLocationId: LOCATION_MAIN,
     })),
   });
-  await client.company.createMany({ data: [{ id: COMPANY, name: "F3Q Company", slug: "f3q-company" }] });
+  await client.company.createMany({
+    data: [
+      { id: COMPANY, name: "F3Q Company", slug: "f3q-company" },
+      { id: COMPANY_X, name: "F3Q Company X", slug: "f3q-company-x" },
+    ],
+  });
   // Only the member belongs; the non-member and the admin have no memberships at all.
   await client.userCompany.createMany({ data: [{ userId: MEMBER.id, companyId: COMPANY }] });
   await client.integration.createMany({
     data: [
       { id: INT_A, companyId: COMPANY, platform: "WOOCOMMERCE", name: "F3Q Store A", storeUrl: "https://f3q-a.invalid" },
       { id: INT_B, companyId: COMPANY, platform: "WOOCOMMERCE", name: "F3Q Store B", storeUrl: "https://f3q-b.invalid" },
+      { id: INT_X, companyId: COMPANY_X, platform: "WOOCOMMERCE", name: "F3Q Store X", storeUrl: "https://f3q-x.invalid" },
     ],
   });
   // `lowStockThreshold` has NO default since lane 3 (its DROP DEFAULT), so a
@@ -278,10 +328,30 @@ async function seedFixture(): Promise<void> {
       })),
     ),
   });
+  // The WPC parent's link: a bundle (no product of its own) and its live
+  // components. The parent line has no frozen snapshot, so the reader takes
+  // the live fallback, as it does for every order the fulfil path never froze.
+  await client.productLink.createMany({
+    data: [
+      {
+        id: WPC_BUNDLE_LINK,
+        integrationId: INT_A,
+        internalProductId: null,
+        externalProductId: "f3q-ext-wpc-bundle",
+        isBundle: true,
+      },
+    ],
+  });
+  await client.bundleComponent.createMany({
+    data: [
+      { productLinkId: WPC_BUNDLE_LINK, internalProductId: P.wpcA, quantity: 1, sortOrder: 0 },
+      { productLinkId: WPC_BUNDLE_LINK, internalProductId: P.wpcB, quantity: 2, sortOrder: 1 },
+    ],
+  });
   await client.externalOrder.createMany({
     data: ORDERS.map((order) => ({
       id: order.id,
-      companyId: COMPANY,
+      companyId: order.companyId ?? COMPANY,
       integrationId: order.integrationId ?? INT_A,
       externalId: `ext-${order.id}`,
       orderNumber: order.orderNumber,
@@ -299,6 +369,19 @@ async function seedFixture(): Promise<void> {
     data: ORDERS.flatMap((order) =>
       order.lines.map((line, index) => {
         const integrationId = order.integrationId ?? INT_A;
+        if (line.bundle) {
+          return {
+            id: `${order.id}-item-${index}`,
+            orderId: order.id,
+            externalProductId: "f3q-ext-wpc-bundle",
+            name: "f3q item name secret",
+            quantity: line.quantity,
+            fulfilledQty: line.fulfilledQty ?? 0,
+            price: "1.00",
+            isMapped: true,
+            productLinkId: WPC_BUNDLE_LINK,
+          };
+        }
         return {
           id: `${order.id}-item-${index}`,
           orderId: order.id,
@@ -334,12 +417,13 @@ async function removeFixture(): Promise<void> {
   await client.inventory_logs.deleteMany({ where: { productId: { in: PRODUCT_IDS } } });
   await client.externalOrderItem.deleteMany({ where: { orderId: { startsWith: "f3q-" } } });
   await client.externalOrder.deleteMany({ where: { id: { startsWith: "f3q-" } } });
+  await client.bundleComponent.deleteMany({ where: { productLinkId: { startsWith: "f3q-" } } });
   await client.productLink.deleteMany({ where: { id: { startsWith: "f3q-" } } });
-  await client.integration.deleteMany({ where: { id: { in: [INT_A, INT_B] } } });
+  await client.integration.deleteMany({ where: { id: { in: INTEGRATION_IDS } } });
   await client.userCompany.deleteMany({ where: { userId: { in: USER_IDS } } });
   await client.user.deleteMany({ where: { id: { in: USER_IDS } } });
   await client.product.deleteMany({ where: { id: { in: PRODUCT_IDS } } });
-  await client.company.deleteMany({ where: { id: COMPANY } });
+  await client.company.deleteMany({ where: { id: { in: COMPANY_IDS } } });
 }
 
 // --------------------------------------------------------------------------
@@ -406,8 +490,9 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
     // to-pack: none, out-delivery. partly: partly (short fulfil), elsewhere
     // (Adjust), untracked (unmapped line), override (an override-fulfilled
     // unmapped line). older: the 8-day order. done (full, pre-stamping, both
-    // tolerance forms), the two cancelled ones, the 91-day one and the unpaid
-    // fillers are in no count. To pack also holds internal pending / native
+    // tolerance forms, and the WPC bundle order: FR1 A1), the two cancelled
+    // ones, the 91-day one, the unpaid fillers and the other company's order
+    // are in no count. To pack also holds internal pending / native
     // processing (ruling B).
     expect(reply.counts).toEqual({ toPack: 3, partly: 4, older: 1 });
     // Oldest first.
@@ -455,10 +540,13 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
       reasons: ["untracked-lines"],
       orderedUnits: 0,
       takenUnits: 0,
-      elsewhereUnits: 0,
+      // FR1 A3: the override product was not an ordered product of this order.
+      elsewhereUnits: 1,
       untrackedLines: 1,
     });
-    expect(byId["f3q-override"].undeductibleLineCount).toBe(1);
+    // FR1 D3 (CR1-2): its one unmapped line is already fulfilled, so the cart
+    // has nothing it cannot deduct; the tracking fact above still counts it.
+    expect(byId["f3q-override"].undeductibleLineCount).toBe(0);
     expect(byId["f3q-override"].lineCount).toBe(0);
 
     expect(byId["f3q-pend-proc"].bucket).toBe("to-pack");
@@ -507,7 +595,7 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
     for (const row of page1.orders) expect(sorted(Object.keys(row))).toEqual(sorted(QUEUE_ALL_ROW_KEYS));
 
     const words = Object.fromEntries(page1.orders.map((o: any) => [o.id, o.deductionWord]));
-    expect(ids(page1.orders).slice(0, 15)).toEqual([
+    expect(ids(page1.orders).slice(0, 16)).toEqual([
       "f3q-pend-proc",
       "f3q-out-delivery",
       "f3q-none",
@@ -516,6 +604,7 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
       "f3q-tolerance",
       "f3q-tolerance1",
       "f3q-full",
+      "f3q-wpc",
       "f3q-partly",
       "f3q-elsewhere",
       "f3q-prestamp",
@@ -536,6 +625,8 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
       "f3q-tolerance1": "deducted",
       "f3q-override": "partly",
       "f3q-full": "deducted",
+      // FR1 A1: the bundle's parts counted once.
+      "f3q-wpc": "deducted",
       "f3q-partly": "partly",
       "f3q-elsewhere": "partly",
       // Pre-stamping: fulfilledQty only, no ledger row.
@@ -550,11 +641,13 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
     expect(page1.nextCursor).toBe(page1.orders[19].id);
     expect(page2.hasMore).toBe(false);
     expect(page2.nextCursor).toBeNull();
-    // 15 + 12 fillers = 27: seven left, the oldest fillers, no repeats.
+    // 16 + 12 fillers = 28 (the other company's order is never here): eight
+    // left, the oldest fillers, no repeats.
     expect(ids(page2.orders)).toEqual(
-      Array.from({ length: 7 }, (_, i) => `f3q-fill-${String(i + 5).padStart(2, "0")}`),
+      Array.from({ length: 8 }, (_, i) => `f3q-fill-${String(i + 4).padStart(2, "0")}`),
     );
-    expect(new Set([...ids(page1.orders), ...ids(page2.orders)]).size).toBe(27);
+    expect(new Set([...ids(page1.orders), ...ids(page2.orders)]).size).toBe(28);
+    expect([...ids(page1.orders), ...ids(page2.orders)]).not.toContain("f3q-foreign");
 
     const searched = wire(await read(MEMBER, { mode: "all", search: "F3Q-900" }));
     expect(ids(searched.orders)).toEqual(
@@ -576,9 +669,11 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
       reasons: [],
       orderedUnits: 3,
       takenUnits: 1,
-      elsewhereUnits: 0,
+      // FR1 A3: the 10 mg substitute, and the 5 mg line it stood in for.
+      elsewhereUnits: 1,
       untrackedLines: 0,
     });
+    expect(tolerance.order.elsewhereByProduct).toEqual({ [String(P.mg5)]: 2 });
 
     const prestamp = wire(await read(MEMBER, { mode: "order", orderId: "f3q-prestamp" }));
     expect(prestamp.order.deduction.state).toBe("full");
@@ -592,7 +687,7 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
       reasons: [],
       orderedUnits: 2,
       takenUnits: 0,
-      elsewhereUnits: 0,
+      elsewhereUnits: 1,
       untrackedLines: 0,
     });
     const override = wire(await read(MEMBER, { mode: "order", orderId: "f3q-override" }));
@@ -605,6 +700,40 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
 
     const old = wire(await read(MEMBER, { mode: "order", orderId: "f3q-old91" }));
     expect(old.order.bucket).toBe("to-pack");
+
+    // FR1 A1 on real rows: the WPC parent (a real bundle link and its
+    // components, the live fallback) plus its fulfilled children is done, its
+    // parts counted once. The parent line itself still needs the cart (it is
+    // a bundle, and its own fulfilledQty is 0).
+    const wpc = wire(await read(MEMBER, { mode: "order", orderId: "f3q-wpc" }));
+    expect(wpc.order.bucket).toBe("done");
+    expect(wpc.order.deduction).toEqual({
+      state: "full",
+      reasons: [],
+      orderedUnits: 3,
+      takenUnits: 3,
+      elsewhereUnits: 0,
+      untrackedLines: 0,
+    });
+    expect(wpc.order.elsewhereByProduct).toEqual({});
+    expect(wpc.order.lineCount).toBe(1);
+    expect(wpc.order.undeductibleLineCount).toBe(1);
+  });
+
+  test("FR1 (SEC-4): Show all refuses a cursor outside the caller's companies, and a missing one, with the same 400", async () => {
+    for (const cursor of ["f3q-foreign", "f3q-no-such-order"]) {
+      await expect(read(MEMBER, { mode: "all", cursor })).rejects.toMatchObject({
+        statusCode: 400,
+        code: "VALIDATION_ERROR",
+        message: "Invalid cursor",
+      });
+    }
+    // The other company's order exists (the admin reads it in order mode), so
+    // the refusal is the scope, not the id.
+    const foreign = wire(await read(ADMIN, { mode: "order", orderId: "f3q-foreign" }));
+    expect(foreign.order.id).toBe("f3q-foreign");
+    // And the member cannot read it at all.
+    await expect(read(MEMBER, { mode: "order", orderId: "f3q-foreign" })).rejects.toMatchObject({ statusCode: 404 });
   });
 
   test("order mode: an admin with no memberships gets the order; the non-member and a missing id get the same 404", async () => {
@@ -644,13 +773,14 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
       client.externalOrderItem.count({ where: { orderId: { startsWith: "f3q-" } } }),
       client.externalOrder.count({ where: { id: { startsWith: "f3q-" } } }),
       client.productLink.count({ where: { id: { startsWith: "f3q-" } } }),
-      client.integration.count({ where: { id: { in: [INT_A, INT_B] } } }),
+      client.bundleComponent.count({ where: { productLinkId: { startsWith: "f3q-" } } }),
+      client.integration.count({ where: { id: { in: INTEGRATION_IDS } } }),
       client.userCompany.count({ where: { userId: { in: USER_IDS } } }),
       client.user.count({ where: { id: { in: USER_IDS } } }),
       client.product.count({ where: { id: { in: PRODUCT_IDS } } }),
-      client.company.count({ where: { id: COMPANY } }),
+      client.company.count({ where: { id: { in: COMPANY_IDS } } }),
       client.auditLog.count({ where: { batchId: { startsWith: "f3q-" } } }),
     ]);
-    expect(residue).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    expect(residue).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
   });
 });

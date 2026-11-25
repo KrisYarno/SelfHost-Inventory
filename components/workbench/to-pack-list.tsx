@@ -8,7 +8,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { toneClasses } from "@/components/ui/tone-classes";
 import { StoreBadge } from "@/components/orders/store-badge";
 import { useDebounce } from "@/hooks/use-debounce";
-import { useWorkbenchQueue, useWorkbenchQueueAll } from "@/hooks/use-workbench-queue";
+import { SESSION_ENDED_SENTENCE, useWorkbenchQueue, useWorkbenchQueueAll } from "@/hooks/use-workbench-queue";
 import { noLocationSentence, type LocationListState } from "@/lib/locations/no-location-sentence";
 import { statusWord } from "@/lib/workbench/order-status";
 import { cn } from "@/lib/utils";
@@ -35,8 +35,12 @@ interface ToPackListProps {
   onOrderSelected: (orderId: string, orderNumber: string) => void;
   /** The open in flight, only while it is live (the page passes null otherwise; R2-5). */
   opening: { orderId: string; orderNumber: string } | null;
-  /** Why the last open failed; shown under that order's row with its Retry (R2-8). */
-  openError: { orderId: string; orderNumber: string; message: string } | null;
+  /**
+   * Why the last open failed; shown under that order's row with its Retry
+   * (R2-8). `canRetry: false` (an ended session, FR1 OC-5) shows no Retry: a
+   * retry cannot succeed until the operator signs in again.
+   */
+  openError: { orderId: string; orderNumber: string; message: string; canRetry?: boolean } | null;
   onRetryOpen: () => void;
   /** F0 FR2-6: no location is selected, so there is no "here" (F1-9: the ladder says why). */
   noLocation: boolean;
@@ -60,6 +64,8 @@ const QUEUE_FAILED_SENTENCE = "Couldn't load the queue";
 const NO_MEMBERSHIPS_SENTENCE = "You aren't a member of any store yet. Ask an admin to add you.";
 const TRUNCATED_SENTENCE = "Showing the newest 1,000 orders; counts are at least these numbers";
 const UNKNOWN_DEDUCTION_SENTENCE = "Couldn't check what was deducted for this order";
+/** VERBATIM (F3 S1 FR1, CR1-6): a read with nothing to show is paused (offline). */
+const WAITING_SENTENCE = "Waiting for a connection…";
 
 const DEDUCTION_WORD_TEXT: Readonly<Record<Exclude<DeductionWord, "not-eligible">, string>> = {
   deducted: "Deducted",
@@ -308,23 +314,49 @@ export function ToPackList({
 
   const note = (text: string) => <p className="py-4 text-center text-sm text-muted-foreground">{text}</p>;
   const noMatch = () => note(`No order matches "${q}"`);
+  const sessionEndedLine = (
+    <p role="status" className="text-sm text-destructive">
+      {SESSION_ENDED_SENTENCE}
+    </p>
+  );
+
+  /**
+   * F3 S1 FR1 (CR1-6, OC-5): what a read with NOTHING to show renders, so the
+   * region is never blank: paused (offline) says it is waiting; a failure says
+   * so, with its Retry, or that the session ended, without one; a read still
+   * pending is the skeleton. `undefined` when there is data to render.
+   */
+  const emptyRead = (
+    read: { data: unknown; isPending: boolean; isError: boolean; fetchStatus: string; sessionEnded: boolean },
+    onRetry: () => void
+  ): ReactNode | undefined => {
+    if (read.data !== undefined) return undefined;
+    if (read.fetchStatus === "paused") return note(WAITING_SENTENCE);
+    if (read.isError) return read.sessionEnded ? sessionEndedLine : queueFailed(onRetry);
+    if (read.isPending) return skeleton;
+    return null;
+  };
+
+  /** Rows on screen and the refresh failed: the stale line, or that the session ended. */
+  const staleLine = (read: { isError: boolean; sessionEnded: boolean }, generatedAt: string) =>
+    !read.isError ? null : read.sessionEnded ? (
+      sessionEndedLine
+    ) : (
+      <p className="text-xs text-muted-foreground">{staleSentence(generatedAt)}</p>
+    );
 
   // -- Show all, and the search fall-through: every status, 20 a page --
   const allRows = all.data?.pages.flatMap((page) => page.orders) ?? [];
   const allNoMemberships = all.data?.pages[0]?.scope === "no-memberships";
   const allSection = () => (
     <>
-      {all.isLoading ? (
-        skeleton
-      ) : all.isError && all.data === undefined ? (
-        queueFailed(() => all.refetch())
+      {all.data === undefined ? (
+        emptyRead(all, () => all.refetch())
       ) : allNoMemberships ? (
         note(NO_MEMBERSHIPS_SENTENCE)
       ) : (
         <>
-          {all.isError && all.data !== undefined && (
-            <p className="text-xs text-muted-foreground">{staleSentence(all.data.pages[0].generatedAt)}</p>
-          )}
+          {staleLine(all, all.data.pages[0].generatedAt)}
           {allRows.map((row) => renderRow(row, "all"))}
           {allRows.length === 0 && searching && noMatch()}
           {all.hasNextPage && (
@@ -345,9 +377,8 @@ export function ToPackList({
 
   // -- The To pack view --
   const toPackView = (): ReactNode => {
-    if (toPack.isLoading) return skeleton;
-    // Failed with nothing loaded (I5: never an empty list).
-    if (toPack.data === undefined) return toPack.isError ? queueFailed(() => toPack.refetch()) : null;
+    // Nothing loaded (I5: never an empty list; CR1-6: never a blank region).
+    if (toPack.data === undefined) return emptyRead(toPack, () => toPack.refetch());
     if (toPack.data.scope === "no-memberships") return note(NO_MEMBERSHIPS_SENTENCE);
     if (fallThrough) {
       return (
@@ -384,15 +415,12 @@ export function ToPackList({
             }}
           >
             <p className="text-xs text-muted-foreground">{definitions.older}</p>
-            {older.isLoading ? (
-              skeleton
-            ) : older.data === undefined ? (
-              older.isError ? queueFailed(() => older.refetch()) : null
+            {/* Not read before its first expand: nothing to wait for yet. */}
+            {!olderRead ? null : older.data === undefined ? (
+              emptyRead(older, () => older.refetch())
             ) : (
               <>
-                {older.isError && (
-                  <p className="text-xs text-muted-foreground">{staleSentence(older.data.generatedAt)}</p>
-                )}
+                {staleLine(older, older.data.generatedAt)}
                 {olderHits.map((row) => renderRow(row, "to-pack", olderOpen))}
                 {olderRows.length === 0 && note("Nothing older to pack")}
               </>
@@ -461,9 +489,7 @@ export function ToPackList({
       )}
 
       {!showAll && reply?.truncated && <p className="text-xs text-muted-foreground">{TRUNCATED_SENTENCE}</p>}
-      {!showAll && !fallThrough && toPack.isError && reply !== undefined && (
-        <p className="text-xs text-muted-foreground">{staleSentence(reply.generatedAt)}</p>
-      )}
+      {!showAll && !fallThrough && reply !== undefined && staleLine(toPack, reply.generatedAt)}
 
       {/* G1-9, OC-3: the list scrolls inside its own bounded region, so the
           cart and Complete keep the rest of the screen (the phone: 55% of the
@@ -515,12 +541,15 @@ function Fold({
   );
 }
 
-/** Why the last open failed, OUTSIDE the row's button, with its own Retry (R2-8). */
+/**
+ * Why the last open failed, OUTSIDE the row's button, with its own Retry
+ * (R2-8) — unless a retry cannot work (an ended session, FR1 OC-5).
+ */
 function OpenErrorLine({
   error,
   onRetry,
 }: {
-  error: { orderNumber: string; message: string };
+  error: { orderNumber: string; message: string; canRetry?: boolean };
   onRetry: () => void;
 }) {
   return (
@@ -529,9 +558,11 @@ function OpenErrorLine({
       className={cn("flex flex-wrap items-center justify-between gap-2 rounded-lg px-3 py-2", toneClasses.negative)}
     >
       <p className="text-xs">{error.message}</p>
-      <Button variant="outline" size="sm" className="min-h-[44px] shrink-0" onClick={() => onRetry()}>
-        Retry opening #{error.orderNumber}
-      </Button>
+      {error.canRetry !== false && (
+        <Button variant="outline" size="sm" className="min-h-[44px] shrink-0" onClick={() => onRetry()}>
+          Retry opening #{error.orderNumber}
+        </Button>
+      )}
     </div>
   );
 }

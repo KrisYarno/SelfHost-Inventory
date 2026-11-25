@@ -14,7 +14,7 @@
 // A REAL QueryClient over a fetch router, and fake timers for the clock.
 
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, focusManager, onlineManager } from "@tanstack/react-query";
 import * as React from "react";
 
 import { useWorkbenchQueue, useWorkbenchQueueAll } from "@/hooks/use-workbench-queue";
@@ -264,5 +264,104 @@ describe("M3-2 — every inventory write invalidates the queue", () => {
       await invalidateInventoryCaches(client);
     });
     expect(viewCalls("to-pack")).toHaveLength(2);
+  });
+});
+
+describe("F3 S1 FR1 (OC-8) — Show all does not refetch on window focus; To pack and Older still do", () => {
+  afterEach(() => {
+    act(() => focusManager.setFocused(undefined));
+  });
+
+  it("the options: Show all's refetchOnWindowFocus is false (the list views' true is pinned above)", async () => {
+    answers = [ok(makeQueueAllReply())];
+    const all = renderHook(() => useWorkbenchQueueAll({ search: "", enabled: true }), { wrapper });
+    await waitFor(() => expect(all.result.current.data).toBeDefined());
+    const allQuery = client.getQueryCache().find({ queryKey: ["workbench-queue", "all", ""] })!;
+    expect(allQuery.options).toMatchObject({ refetchOnWindowFocus: false, retry: false, staleTime: 10_000 });
+  });
+
+  it("a refocus past the stale time re-reads a list view (Older, which does not poll), never Show all", async () => {
+    jest.useFakeTimers();
+    answers = [ok(makeQueueAllReply())];
+    renderHook(() => useWorkbenchQueueAll({ search: "", enabled: true }), { wrapper });
+    await advance(0);
+    expect(viewCalls("all")).toHaveLength(1);
+
+    answers = [ok(makeQueueListReply())];
+    renderHook(() => useWorkbenchQueue({ view: "older", enabled: true }), { wrapper });
+    await advance(0);
+    expect(viewCalls("older")).toHaveLength(1);
+
+    await advance(10_001);
+    act(() => focusManager.setFocused(false));
+    act(() => focusManager.setFocused(true));
+    await advance(0);
+    expect(viewCalls("older")).toHaveLength(2);
+    expect(viewCalls("all")).toHaveLength(1);
+  });
+});
+
+describe("F3 S1 FR1 (OC-5) — a 401 or a 403 is the session ending, not a refresh that failed", () => {
+  it.each([401, 403])("To pack answered %i: an error with sessionEnded", async (code) => {
+    answers = [refused(code)];
+    const { result } = renderHook(() => useWorkbenchQueue({ view: "to-pack", enabled: true }), { wrapper });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.sessionEnded).toBe(true);
+    expect(result.current.data).toBeUndefined();
+  });
+
+  it.each([401, 403])("Show all answered %i: sessionEnded too", async (code) => {
+    answers = [refused(code)];
+    const { result } = renderHook(() => useWorkbenchQueueAll({ search: "", enabled: true }), { wrapper });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.sessionEnded).toBe(true);
+  });
+
+  it.each([429, 500, 503])("%i is a failed read, not an ended session", async (code) => {
+    answers = [refused(code)];
+    const { result } = renderHook(() => useWorkbenchQueue({ view: "to-pack", enabled: true }), { wrapper });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.sessionEnded).toBe(false);
+  });
+
+  it("a good read after it clears it", async () => {
+    answers = [refused(401), ok(makeQueueListReply())];
+    const { result } = renderHook(() => useWorkbenchQueue({ view: "to-pack", enabled: true }), { wrapper });
+    await waitFor(() => expect(result.current.sessionEnded).toBe(true));
+    await act(async () => {
+      await result.current.refetch();
+    });
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(result.current.sessionEnded).toBe(false);
+  });
+});
+
+describe("F3 S1 FR1 (CR1-6) — the read states the list needs to never render a blank region", () => {
+  afterEach(() => {
+    act(() => onlineManager.setOnline(true));
+  });
+
+  it("offline before the first read: no data, pending, and paused (no fetch goes out)", async () => {
+    act(() => onlineManager.setOnline(false));
+    const { result } = renderHook(() => useWorkbenchQueue({ view: "to-pack", enabled: true }), { wrapper });
+    await act(async () => {});
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(result.current.data).toBeUndefined();
+    expect(result.current.isPending).toBe(true);
+    expect(result.current.fetchStatus).toBe("paused");
+    // isLoading is false here: it alone would have rendered nothing.
+    expect(result.current.isLoading).toBe(false);
+
+    act(() => onlineManager.setOnline(true));
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(result.current.fetchStatus).toBe("idle");
+  });
+
+  it("Show all, offline: paused as well", async () => {
+    act(() => onlineManager.setOnline(false));
+    const { result } = renderHook(() => useWorkbenchQueueAll({ search: "", enabled: true }), { wrapper });
+    await act(async () => {});
+    expect(result.current.isPending).toBe(true);
+    expect(result.current.fetchStatus).toBe("paused");
   });
 });

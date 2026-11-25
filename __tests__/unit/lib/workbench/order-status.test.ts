@@ -6,7 +6,9 @@
  *
  * Pins every row of the status-word table, both arms of `isEligibleStatus`
  * (native wins; the internal fallback), `orderGate` for each internal status,
- * and that `refunded` and `failed` gate as cancelled (OC-12).
+ * and that `refunded` and `failed` gate as cancelled (OC-12). F3 S1 FR1
+ * (CR1-3): the native status wins in the gate too, and both drift shapes are
+ * pinned.
  */
 
 import {
@@ -16,6 +18,7 @@ import {
   PAID_CUSTOM_STATUSES,
   PAID_NATIVE,
   UNPAID_ACK,
+  UNPAID_NATIVE,
   isEligibleStatus,
   orderGate,
   statusWord,
@@ -28,6 +31,7 @@ describe("the constants", () => {
     expect(PAID_CUSTOM_STATUSES).toEqual(["ready-pickup", "out-delivery"]);
     expect(PAID_NATIVE).toEqual(["processing", "completed", "ready-pickup", "out-delivery"]);
     expect(CANCELLED_NATIVE).toEqual(["cancelled", "refunded", "failed", "trash", "trashed"]);
+    expect(UNPAID_NATIVE).toEqual(["pending", "on-hold", "checkout-draft", "awaiting-payment", "ldsp-queued"]);
     expect(ORDER_LINKING_FROM).toBe("2026-08-14");
     expect(CANCELLED_SENTENCE).toBe("This order was cancelled in Woo: nothing to deduct.");
     expect(UNPAID_ACK).toBe("This order isn't paid yet.");
@@ -104,9 +108,11 @@ describe("isEligibleStatus — native wins, then the internal fallback (R2-9)", 
   });
 
   it.each(["pending", "on-hold", "checkout-draft", "awaiting-payment", "ldsp-queued"])(
-    "native %s with internal pending is not paid",
+    "native %s is not paid whatever the internal status says (FR1, CR1-3)",
     (native) => {
-      expect(isEligibleStatus(pair("pending", native))).toBe(false);
+      for (const internal of ["pending", "processing", "fulfilled", "cancelled"]) {
+        expect(isEligibleStatus(pair(internal, native))).toBe(false);
+      }
     },
   );
 
@@ -124,6 +130,26 @@ describe("isEligibleStatus — native wins, then the internal fallback (R2-9)", 
   });
 });
 
+describe("FR1 (CR1-3) — the two drift shapes: the native status wins in BOTH rules", () => {
+  it("native processing over internal cancelled: eligible, and the gate is ok", () => {
+    expect(isEligibleStatus(pair("cancelled", "processing"))).toBe(true);
+    expect(orderGate(pair("cancelled", "processing"))).toBe("ok");
+  });
+
+  it("native on-hold over internal processing: not eligible, and the gate is unpaid", () => {
+    expect(isEligibleStatus(pair("processing", "on-hold"))).toBe(false);
+    expect(orderGate(pair("processing", "on-hold"))).toBe("unpaid");
+  });
+
+  it("the two rules never disagree on a paid, cancelled or unpaid native status", () => {
+    for (const internal of ["pending", "processing", "fulfilled", "cancelled"]) {
+      for (const native of PAID_NATIVE) expect([isEligibleStatus(pair(internal, native)), orderGate(pair(internal, native))]).toEqual([true, "ok"]);
+      for (const native of CANCELLED_NATIVE) expect([isEligibleStatus(pair(internal, native)), orderGate(pair(internal, native))]).toEqual([false, "cancelled"]);
+      for (const native of UNPAID_NATIVE) expect([isEligibleStatus(pair(internal, native)), orderGate(pair(internal, native))]).toEqual([false, "unpaid"]);
+    }
+  });
+});
+
 describe("orderGate — for each internal status", () => {
   it("internal pending: unpaid under an unpaid native, ok under a paid one, cancelled under a cancel one", () => {
     expect(orderGate(pair("pending", "pending"))).toBe("unpaid");
@@ -137,9 +163,10 @@ describe("orderGate — for each internal status", () => {
     expect(orderGate(pair("pending", "cancelled"))).toBe("cancelled");
   });
 
-  it("internal processing: ok", () => {
+  it("internal processing: ok, unless the native status says unpaid or cancelled", () => {
     expect(orderGate(pair("processing", "processing"))).toBe("ok");
     expect(orderGate(pair("processing", "some-gateway-state"))).toBe("ok");
+    expect(orderGate(pair("processing", "pending"))).toBe("unpaid");
   });
 
   it("internal fulfilled: ok", () => {
@@ -147,10 +174,18 @@ describe("orderGate — for each internal status", () => {
     expect(orderGate(pair("fulfilled", "some-gateway-state"))).toBe("ok");
   });
 
-  it("internal cancelled: cancelled, whatever the native status says", () => {
+  it("internal cancelled: cancelled under a cancel native or one with no rule; a ruled native status wins (FR1)", () => {
     expect(orderGate(pair("cancelled", "cancelled"))).toBe("cancelled");
-    expect(orderGate(pair("cancelled", "processing"))).toBe("cancelled");
     expect(orderGate(pair("cancelled", "some-gateway-state"))).toBe("cancelled");
+    expect(orderGate(pair("cancelled", "processing"))).toBe("ok");
+    expect(orderGate(pair("cancelled", "on-hold"))).toBe("unpaid");
+  });
+
+  it("an unruled native status falls back to the internal one: pending is unpaid, anything else ok", () => {
+    expect(orderGate(pair("pending", "some-gateway-state"))).toBe("unpaid");
+    expect(orderGate(pair("fulfilled", "some-gateway-state"))).toBe("ok");
+    expect(orderGate(pair("processing", ""))).toBe("ok");
+    expect(orderGate(pair("pending", ""))).toBe("unpaid");
   });
 
   it("refunded and failed map to cancelled (OC-12), as do trash and trashed", () => {
@@ -162,7 +197,8 @@ describe("orderGate — for each internal status", () => {
   });
 
   it("is lowercased", () => {
-    expect(orderGate(pair("CANCELLED", "processing"))).toBe("cancelled");
+    expect(orderGate(pair("CANCELLED", "some-gateway-state"))).toBe("cancelled");
+    expect(orderGate(pair("PENDING", "Some-State"))).toBe("unpaid");
     expect(orderGate(pair("pending", "On-Hold"))).toBe("unpaid");
     expect(orderGate(pair("pending", "Refunded"))).toBe("cancelled");
   });

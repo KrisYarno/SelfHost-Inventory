@@ -41,39 +41,41 @@ import {
 // The queue hooks, as typed states per view
 // ---------------------------------------------------------------------------
 
-type ListState = {
-  data: QueueListReply | undefined;
+// F3 S1 FR1: the hooks also hand over `isPending`, `fetchStatus` and
+// `sessionEnded`. As react-query's: a query with no data and no error is
+// pending unless a case says otherwise, and it is idle unless it is fetching.
+type ReadFlags = {
   isLoading: boolean;
+  isPending: boolean;
   isError: boolean;
   isFetching: boolean;
+  fetchStatus: "fetching" | "paused" | "idle";
+  sessionEnded: boolean;
   refetch: jest.Mock;
 };
-type AllState = {
+type ListState = ReadFlags & { data: QueueListReply | undefined };
+type AllState = ReadFlags & {
   data: { pages: QueueAllReply[]; pageParams: unknown[] } | undefined;
-  isLoading: boolean;
-  isError: boolean;
-  isFetching: boolean;
-  refetch: jest.Mock;
   fetchNextPage: jest.Mock;
   hasNextPage: boolean;
 };
 
-const listState = (over: Partial<ListState> = {}): ListState => ({
-  data: undefined,
+const flagsOf = (over: Partial<ReadFlags> & { data?: unknown }): ReadFlags => ({
   isLoading: false,
+  isPending: over.data === undefined && !over.isError,
   isError: false,
   isFetching: false,
+  fetchStatus: over.isFetching ? "fetching" : "idle",
+  sessionEnded: false,
   refetch: jest.fn(),
   ...over,
 });
+const listState = (over: Partial<ListState> = {}): ListState => ({ data: undefined, ...flagsOf(over), ...over });
 const allStateOf = (over: Partial<AllState> = {}): AllState => ({
   data: undefined,
-  isLoading: false,
-  isError: false,
-  isFetching: false,
-  refetch: jest.fn(),
   fetchNextPage: jest.fn(),
   hasNextPage: false,
+  ...flagsOf(over),
   ...over,
 });
 const pagesOf = (...pages: QueueAllReply[]) => ({ pages, pageParams: pages.map((_, i) => (i === 0 ? null : `c${i}`)) });
@@ -84,6 +86,8 @@ let queueCalls: Array<{ view: string; enabled: boolean }>;
 let allCalls: Array<{ search: string; enabled: boolean }>;
 
 jest.mock("@/hooks/use-workbench-queue", () => ({
+  // F3 S1 FR1: the session-ended sentence is the hook module's copy, used as is.
+  SESSION_ENDED_SENTENCE: jest.requireActual("@/hooks/use-workbench-queue").SESSION_ENDED_SENTENCE,
   // A disabled query with nothing cached reads as idle, as react-query's does.
   useWorkbenchQueue: ({ view, enabled }: { view: "to-pack" | "older"; enabled: boolean }) => {
     queueCalls.push({ view, enabled });
@@ -598,6 +602,107 @@ describe("M3-3 — the states", () => {
       .map((b) => b.textContent ?? "")
       .filter((t) => t.startsWith("Retry"));
     expect(names.sort()).toEqual(["Retry loading stock", "Retry loading the queue", "Retry opening #9100"].sort());
+  });
+});
+
+describe("F3 S1 FR1 (CR1-6) — a read with nothing to show is never a blank region", () => {
+  it("paused (offline) before the first read: 'Waiting for a connection…', no skeleton, no failure", () => {
+    queues["to-pack"] = listState({ isPending: true, fetchStatus: "paused" });
+    renderList();
+    expect(within(region()).getByText("Waiting for a connection…")).toBeInTheDocument();
+    expect(region().querySelectorAll(".animate-pulse")).toHaveLength(0);
+    expect(screen.queryByText("Couldn't load the queue")).toBeNull();
+  });
+
+  it("paused after a failure (no data): still 'Waiting for a connection…', not the failure", () => {
+    queues["to-pack"] = listState({ isError: true, fetchStatus: "paused" });
+    renderList();
+    expect(screen.getByText("Waiting for a connection…")).toBeInTheDocument();
+    expect(screen.queryByText("Couldn't load the queue")).toBeNull();
+  });
+
+  it("pending and idle (isLoading false): the skeleton, never nothing", () => {
+    queues["to-pack"] = listState({ isPending: true, isLoading: false, fetchStatus: "idle" });
+    renderList();
+    expect(region().querySelectorAll(".animate-pulse").length).toBeGreaterThan(0);
+    expect(region().textContent).toBe("");
+  });
+
+  it("the Older fold, opened while offline: waiting, not blank", async () => {
+    const user = userEvent.setup();
+    queues["to-pack"] = listState({ data: makeQueueListReply({ orders: [ROW_9001], counts: { toPack: 1, partly: 0, older: 2 } }) });
+    queues.older = listState({ isPending: true, fetchStatus: "paused" });
+    renderList();
+    await user.click(screen.getByRole("button", { name: "Older than 7 days (2)" }));
+    expect(screen.getByText("Waiting for a connection…")).toBeVisible();
+  });
+
+  it("Show all, offline: waiting, not blank", async () => {
+    const user = userEvent.setup();
+    allQueue = allStateOf({ isPending: true, fetchStatus: "paused" });
+    renderList();
+    await user.click(screen.getByRole("button", { name: "Show all orders" }));
+    expect(within(region()).getByText("Waiting for a connection…")).toBeInTheDocument();
+  });
+
+  it("Show all, pending: the skeleton", async () => {
+    const user = userEvent.setup();
+    allQueue = allStateOf({ isPending: true, isFetching: true, isLoading: true });
+    renderList();
+    await user.click(screen.getByRole("button", { name: "Show all orders" }));
+    expect(region().querySelectorAll(".animate-pulse").length).toBeGreaterThan(0);
+  });
+});
+
+describe("F3 S1 FR1 (OC-5) — the session ended (a 401 or 403 on the list read)", () => {
+  const SESSION_ENDED = "Your session has ended. Sign in again to continue.";
+
+  it("rows on screen: the sentence IN PLACE OF the stale line", () => {
+    const reply = makeQueueListReply({ orders: [ROW_9001] });
+    queues["to-pack"] = listState({ data: reply, isError: true, sessionEnded: true });
+    renderList();
+    expect(screen.getByText(SESSION_ENDED)).toBeInTheDocument();
+    expect(screen.queryByText(/couldn't refresh/)).toBeNull();
+    expect(orderRow()).toBeInTheDocument();
+  });
+
+  it("nothing loaded: the sentence in place of the failure, and no Retry (a retry cannot work)", () => {
+    queues["to-pack"] = listState({ isError: true, sessionEnded: true });
+    renderList();
+    expect(within(region()).getByText(SESSION_ENDED)).toBeInTheDocument();
+    expect(screen.queryByText("Couldn't load the queue")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry loading the queue" })).toBeNull();
+  });
+
+  it("a failure that is not the session keeps its own line (control)", () => {
+    const reply = makeQueueListReply({ orders: [ROW_9001] });
+    queues["to-pack"] = listState({ data: reply, isError: true, sessionEnded: false });
+    renderList();
+    expect(screen.queryByText(SESSION_ENDED)).toBeNull();
+    expect(screen.getByText(/couldn't refresh/)).toBeInTheDocument();
+  });
+
+  it("Show all and the Older fold say it the same way", async () => {
+    const user = userEvent.setup();
+    queues["to-pack"] = listState({ data: makeQueueListReply({ orders: [ROW_9001], counts: { toPack: 1, partly: 0, older: 1 } }) });
+    queues.older = listState({ isError: true, sessionEnded: true });
+    renderList();
+    await user.click(screen.getByRole("button", { name: "Older than 7 days (1)" }));
+    expect(screen.getByText(SESSION_ENDED)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Retry loading the queue" })).toBeNull();
+
+    allQueue = allStateOf({ isError: true, sessionEnded: true });
+    await user.click(screen.getByRole("button", { name: "Show all orders" }));
+    expect(within(region()).getByText(SESSION_ENDED)).toBeInTheDocument();
+  });
+
+  it("an open error that cannot be retried shows its sentence with no Retry", () => {
+    renderList({
+      openError: { orderId: "ord-1", orderNumber: "9001", message: SESSION_ENDED, canRetry: false },
+    });
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent(SESSION_ENDED);
+    expect(within(alert).queryByRole("button")).toBeNull();
   });
 });
 

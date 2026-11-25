@@ -30,7 +30,7 @@ jest.mock("@/lib/prisma", () => ({
   __esModule: true,
   default: {
     userCompany: { findMany: jest.fn(), findFirst: jest.fn() },
-    externalOrder: { findMany: jest.fn(), findUnique: jest.fn() },
+    externalOrder: { findMany: jest.fn(), findUnique: jest.fn(), findFirst: jest.fn() },
     externalOrderItem: { findMany: jest.fn() },
     product: { findMany: jest.fn() },
     $queryRaw: jest.fn(),
@@ -83,7 +83,7 @@ import {
 type Fn = jest.Mock;
 const db = prisma as unknown as {
   userCompany: { findMany: Fn; findFirst: Fn };
-  externalOrder: { findMany: Fn; findUnique: Fn };
+  externalOrder: { findMany: Fn; findUnique: Fn; findFirst: Fn };
   externalOrderItem: { findMany: Fn };
   product: { findMany: Fn };
   $queryRaw: Fn;
@@ -336,13 +336,19 @@ function evaluate(row: Record<string, unknown>, where: Record<string, unknown>):
   return true;
 }
 
+/** F3 S1 FR1 (SEC-9): every read's order, with its total tie-break. */
+const QUEUE_ORDER = [{ externalCreatedAt: "desc" }, { createdAt: "desc" }, { id: "desc" }];
+
 function compareForOrderBy(orderBy: unknown): (a: FakeOrder, b: FakeOrder) => number {
-  expect(orderBy).toEqual([{ externalCreatedAt: "desc" }, { id: "desc" }]);
+  expect(orderBy).toEqual(QUEUE_ORDER);
   return (a, b) => {
     // MySQL: NULL is the lowest value, so it sorts last under DESC.
     const at = a.externalCreatedAt?.getTime() ?? -Infinity;
     const bt = b.externalCreatedAt?.getTime() ?? -Infinity;
     if (at !== bt) return bt - at;
+    const ac = a.createdAt.getTime();
+    const bc = b.createdAt.getTime();
+    if (ac !== bc) return bc - ac;
     return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
   };
 }
@@ -378,6 +384,13 @@ function install(data: FakeDb): void {
     const order = data.orders.find((o) => o.id === where.id);
     return order === undefined ? null : full(order);
   });
+  // The cursor check (SEC-4): an id equality, and the rest through the strict evaluator.
+  db.externalOrder.findFirst.mockImplementation(
+    async ({ where: { id, ...rest } }: { where: { id: string } & Record<string, unknown> }) => {
+      const order = data.orders.find((o) => o.id === id && evaluate(o as Record<string, unknown>, rest));
+      return order === undefined ? null : { id: order.id };
+    },
+  );
   db.externalOrderItem.findMany.mockImplementation(async ({ where }: { where: { orderId: { in: string[] } } }) =>
     where.orderId.in.flatMap((id) => (data.itemsByOrder.get(id) ?? []).map((item) => ({ ...item }))),
   );
@@ -682,7 +695,7 @@ describe("the population", () => {
     await get();
     const idRead = db.externalOrder.findMany.mock.calls[0][0];
     expect(idRead.select).toEqual({ id: true });
-    expect(idRead.orderBy).toEqual([{ externalCreatedAt: "desc" }, { id: "desc" }]);
+    expect(idRead.orderBy).toEqual(QUEUE_ORDER);
     expect(idRead.take).toBe(1001);
     expect(idRead.where.orderNumber).toBeUndefined();
   });
@@ -811,6 +824,69 @@ describe("buckets and counts", () => {
     expect(res.body.order.lineCount).toBe(5);
     expect(res.body.order.unitCount).toBe(2 + 4 + 1 + 1 + 1);
     expect(res.body.order.undeductibleLineCount).toBe(4);
+  });
+
+  it("[FR1 D3] an undeductible line already fulfilled is not counted: the cart has nothing to do for it", async () => {
+    install(
+      seed([
+        {
+          id: "facts-done",
+          items: [
+            { productId: 1, quantity: 2 },
+            { noLink: true, quantity: 1, fulfilledQty: 1 },
+            { bundle: [{ productId: 5, quantity: 2 }], quantity: 1, fulfilledQty: 1 },
+            { noLink: true, quantity: 3, fulfilledQty: 1 },
+          ],
+        },
+      ]),
+    );
+    const res = await get("?orderId=facts-done");
+    // Only the partly fulfilled unmapped line still needs the cart.
+    expect(res.body.order.undeductibleLineCount).toBe(1);
+    expect(res.body.order.lineCount).toBe(2);
+    // The tracking fact still counts every untracked line, fulfilled or not.
+    expect(res.body.order.deduction.untrackedLines).toBe(2);
+  });
+
+  it("[FR1 A1] a WPC order (the parent mapped as a bundle, its children mapped to the parts), children fulfilled: done, not partly", async () => {
+    install(
+      seed([
+        {
+          id: "wpc",
+          items: [
+            { bundle: [{ productId: 11, quantity: 1 }, { productId: 12, quantity: 2 }], quantity: 1 },
+            { productId: 11, quantity: 1, fulfilledQty: 1 },
+            { productId: 12, quantity: 2, fulfilledQty: 2 },
+          ],
+          ledger: [
+            { productId: 11, out: 1 },
+            { productId: 12, out: 2 },
+          ],
+        },
+      ]),
+    );
+    const list = await get();
+    expect(list.body.counts).toEqual({ toPack: 0, partly: 0, older: 0 });
+    const one = await get("?orderId=wpc");
+    expect(one.body.order.bucket).toBe("done");
+    expect(one.body.order.deduction).toEqual({
+      state: "full",
+      reasons: [],
+      orderedUnits: 3,
+      takenUnits: 3,
+      elsewhereUnits: 0,
+      untrackedLines: 0,
+    });
+  });
+
+  it("[FR1 A2/A3] an order whose only deduction is a product it never named: partly (not To pack), elsewhere, no row note", async () => {
+    install(seed([{ id: "extra-only", items: [{ productId: 1, quantity: 2 }], ledger: [{ productId: 9, out: 1 }] }]));
+    const list = await get();
+    expect(list.body.counts).toEqual({ toPack: 0, partly: 1, older: 0 });
+    expect(list.body.orders.map((o: any) => [o.id, o.bucket])).toEqual([["extra-only", "partly"]]);
+    const one = await get("?orderId=extra-only");
+    expect(one.body.order.deduction).toMatchObject({ state: "partly", reasons: ["owed"], elsewhereUnits: 1 });
+    expect(one.body.order.elsewhereByProduct).toEqual({});
   });
 
   it("beforeLinking: dated before 2026-08-14 (UTC)", async () => {
@@ -971,7 +1047,7 @@ describe("view=all: paging, the cursor and the deduction word", () => {
     expect(page1.body.nextCursor).toBe("bulk-0019");
     const first = rowReads()[0];
     expect(first.where).toEqual({ companyId: { in: [CO_A, CO_B] } });
-    expect(first.orderBy).toEqual([{ externalCreatedAt: "desc" }, { id: "desc" }]);
+    expect(first.orderBy).toEqual(QUEUE_ORDER);
     expect(first.take).toBe(21);
     expect(first.cursor).toBeUndefined();
     expect(first.skip).toBeUndefined();
@@ -1010,6 +1086,56 @@ describe("view=all: paging, the cursor and the deduction word", () => {
     expect(word["on-hold"]).toEqual(["not-eligible", "not-eligible"]);
     expect(word["refunded"]).toEqual(["not-eligible", "not-eligible"]);
     expect(word["ancient"]).toEqual(["not-deducted", "to-pack"]);
+  });
+
+  it("[FR1 SEC-9] a tie on the date is broken by createdAt, then the id, the same way on every read", async () => {
+    const at = ago(DAY);
+    install(
+      seed([
+        { id: "tie-a", externalCreatedAt: at, createdAt: ago(3 * DAY) },
+        { id: "tie-b", externalCreatedAt: at, createdAt: ago(2 * DAY) },
+        { id: "tie-c", externalCreatedAt: at, createdAt: ago(2 * DAY) },
+      ]),
+    );
+    const res = await get("?view=all");
+    expect(ids(res.body.orders)).toEqual(["tie-c", "tie-b", "tie-a"]);
+  });
+
+  it("[FR1 SEC-4] a cursor is checked first: it must be an order of the caller's OWN companies", async () => {
+    install(seed([...bulk(25), { id: "foreign", companyId: CO_OTHER }]));
+    const good = await get("?view=all&cursor=bulk-0019");
+    expect(good.status).toBe(200);
+    expect(db.externalOrder.findFirst).toHaveBeenCalledWith({
+      where: { id: "bulk-0019", companyId: { in: [CO_A, CO_B] } },
+      select: { id: true },
+    });
+    // The check runs inside the page's own transaction, before the page is read.
+    expect(db.$transaction.mock.invocationCallOrder[0]).toBeLessThan(
+      db.externalOrder.findFirst.mock.invocationCallOrder[0],
+    );
+    expect(db.externalOrder.findFirst.mock.invocationCallOrder[0]).toBeLessThan(
+      db.externalOrder.findMany.mock.invocationCallOrder[0],
+    );
+  });
+
+  it.each([
+    ["a foreign order's id", "foreign"],
+    ["an id that does not exist", "no-such-order"],
+  ])("[FR1 SEC-4] %s as the cursor: the same 400 'Invalid cursor', and no page is read", async (_label, cursor) => {
+    install(seed([...bulk(25), { id: "foreign", companyId: CO_OTHER }]));
+    const res = await get(`?view=all&cursor=${cursor}`);
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: "Invalid cursor", code: QUEUE_ERROR_CODES.validation });
+    expect(rowReads()).toHaveLength(0);
+    expect(db.externalOrderItem.findMany).not.toHaveBeenCalled();
+  });
+
+  it("[FR1 SEC-4] an admin's cursor is held to the admin's own memberships too", async () => {
+    signIn(ADMIN);
+    install(seed([{ id: "foreign", companyId: CO_OTHER }], [{ userId: ADMIN.id, companyId: CO_A }]));
+    const res = await get("?view=all&cursor=foreign");
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe(QUEUE_ERROR_CODES.validation);
   });
 
   it("the search is a DB contains on the order number, trimmed", async () => {

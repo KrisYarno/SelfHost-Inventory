@@ -29,7 +29,12 @@
  *     8-to-90-day to-pack rows. `done` and not-eligible rows are dropped. The
  *     counts are taken before the search, and the search filters in memory.
  *   - `all`: every status, newest first, 20 a page, each row classified and
- *     given a deduction word.
+ *     given a deduction word. A cursor is checked first: it must name an order
+ *     of the caller's own companies, or the page is a 400 (SEC-4).
+ *
+ * ONE ORDER, EVERYWHERE (F3 S1 FR1, SEC-9): every read sorts by
+ * `QUEUE_ORDER_BY`, the date, then the row's own creation time, then the id,
+ * so the 1,000-row cut and Show all's pages are deterministic on ties.
  *
  * ONE SNAPSHOT PER CHUNK (G1-14, G2s-15): each chunk of at most 200 orders is
  * ONE REPEATABLE READ transaction that reads the rows, their items
@@ -94,6 +99,13 @@ const WINDOW_DAYS = 90;
 
 /** The internal statuses the population reads as paid; `PAID_NATIVE` is the other arm. */
 const POPULATION_INTERNAL_STATUSES = ['processing', 'fulfilled'];
+
+/** Newest first, with a total tie-break (SEC-9): the ids read, the cut and every Show all page. */
+const QUEUE_ORDER_BY: Prisma.ExternalOrderOrderByWithRelationInput[] = [
+  { externalCreatedAt: 'desc' },
+  { createdAt: 'desc' },
+  { id: 'desc' },
+];
 
 export const QUEUE_DEFINITIONS = Object.freeze({
   toPack: 'Paid orders from the last 7 days with nothing deducted for them in this app.',
@@ -305,13 +317,17 @@ function classify(record: QueueOrderRecord, match: OrderMatch | undefined, items
 
   let lineCount = 0;
   let unitCount = 0;
+  // THE WORKBENCH CART'S LIMITATION (CR1-2): the lines still to fulfil that
+  // this cart cannot deduct (unmapped, a link with no product, a bundle). It
+  // is not the tracking fact `deduction.untrackedLines`, which counts every
+  // such line whether or not it is already fulfilled; a line already done
+  // needs nothing from the cart, so it is not counted here.
   let undeductibleLineCount = 0;
   for (const item of record.items) {
     const remaining = item.quantity - item.fulfilledQty;
-    if (remaining > 0) {
-      lineCount += 1;
-      unitCount += remaining;
-    }
+    if (remaining <= 0) continue;
+    lineCount += 1;
+    unitCount += remaining;
     const link = item.productLinkId === null ? null : item.productLink;
     if (item.isMapped === false || link === null || link.isBundle || link.internalProductId === null) {
       undeductibleLineCount += 1;
@@ -470,7 +486,7 @@ async function readList(
   const idRows = await client.externalOrder.findMany({
     where: populationWhere(companyIds, now),
     select: { id: true },
-    orderBy: [{ externalCreatedAt: 'desc' }, { id: 'desc' }],
+    orderBy: QUEUE_ORDER_BY,
     take: QUEUE_ROW_CEILING + 1,
   });
   // The NEWEST 1,000 are kept: the stale rows are the ones that drop (G1-20).
@@ -532,13 +548,24 @@ async function readAllPage(
 ): Promise<QueueAllReply> {
   checkDeadline(deadline);
   const page = await client.$transaction(async (tx) => {
+    // SEC-4: a cursor names an order of the caller's OWN companies, checked
+    // before the page is read. Prisma pages from the cursor row's position
+    // whoever owns it, so a foreign id would page this caller's orders from a
+    // stranger's order's date. Missing and foreign are the same 400.
+    if (cursor !== undefined) {
+      const at = await tx.externalOrder.findFirst({
+        where: { id: cursor, companyId: { in: [...companyIds] } },
+        select: { id: true },
+      });
+      if (at === null) throw new AppError('Invalid cursor', 'VALIDATION_ERROR', 400);
+    }
     const records = (await tx.externalOrder.findMany({
       where: {
         companyId: { in: [...companyIds] },
         ...(search === '' ? {} : { orderNumber: { contains: search } }),
       },
       select: WORKBENCH_QUEUE_SELECT,
-      orderBy: [{ externalCreatedAt: 'desc' }, { id: 'desc' }],
+      orderBy: QUEUE_ORDER_BY,
       take: QUEUE_ALL_PAGE_SIZE + 1,
       ...(cursor === undefined ? {} : { cursor: { id: cursor }, skip: 1 }),
     })) as unknown as QueueOrderRecord[];

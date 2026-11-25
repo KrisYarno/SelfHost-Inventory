@@ -23,6 +23,14 @@
 // on open; and `handleComplete` refuses past the disabled action. An older
 // selection with none of the fields changes nothing. The request bodies do not
 // change (I1): an acknowledged order posts exactly what a clean one posts.
+//
+// F3 S1 FR1 (B1; SEC-2 = OC-4): the gates no longer read only the snapshot the
+// build stamped. Opening the dialog from the page re-reads the order's facts
+// (the queue's order mode) and re-stamps them; until then the dialog says
+// "Checking #N…" and Complete waits. A deduction or a cancellation that
+// appeared since the open gates the completion; a stale answer does nothing; a
+// failed read asks for the "couldn't check" acknowledgement; taps given under
+// facts that then changed are void; a stopped order stays stopped across it.
 
 import * as React from "react";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
@@ -116,16 +124,20 @@ import type { OrderDeduction } from "@/lib/reconciliation/order-deduction-state"
 import { UNKNOWN_DEDUCTION } from "@/lib/reconciliation/order-deduction-state";
 import type { ExternalOrder } from "@/types/external-orders";
 import type { ProductWithQuantity } from "@/types/product";
+import { makeQueueDeduction, makeQueueOrderReply } from "../../fixtures/workbench-queue";
+import { matchOrder, type DeductedProduct, type OrderItems, type ProductFacts } from "@/lib/reconciliation/match";
+import { orderDeductionState } from "@/lib/reconciliation/order-deduction-state";
 
 // ---------------------------------------------------------------------------
 // Copy (plan M3-4, verbatim)
 // ---------------------------------------------------------------------------
 
 const ALREADY_DEDUCTED = "Already deducted for this order.";
+// F3 S1 FR1 (A3): the copy names the substitute, which now raises it too.
 const ELSEWHERE_ACK =
-  "Some of this order was already deducted outside its order lines (a manual cart, Adjust, or a hand-added line).";
+  "Some of this order was already deducted outside its order lines (a substitute, a manual cart, or Adjust).";
 const ELSEWHERE_BAND =
-  "Some of this order was already deducted outside its order lines (a manual cart, Adjust, or a hand-added line). Check the box before packing.";
+  "Some of this order was already deducted outside its order lines (a substitute, a manual cart, or Adjust). Check the box before packing.";
 const UNKNOWN_ACK = "Couldn't check what was already deducted for this order.";
 const COUNTER = (x: number, n: number) => `Confirm each before completing (${x} of ${n})`;
 
@@ -254,7 +266,8 @@ describe("M3-4 — a cancelled order is view-only (refunded and failed are cance
     ["native cancelled", "processing", "cancelled"],
     ["native refunded", "processing", "refunded"],
     ["native failed", "processing", "failed"],
-    ["internal cancelled", "cancelled", "on-hold"],
+    // FR1 (CR1-3): the internal status decides only under a native status with no rule.
+    ["internal cancelled", "cancelled", "some-gateway-state"],
   ])("%s — the page: Complete disabled, the notice says why", (_label, internal, native) => {
     seed(internal, native, deduction());
     renderPage();
@@ -412,6 +425,87 @@ describe("M3-4 (G1-8) — units deducted elsewhere: the band, the row note and t
 
     await user.click(screen.getByRole("checkbox", { name: ELSEWHERE_ACK }));
     expect(dialogComplete()).toBeEnabled();
+  });
+});
+
+describe("FR1 (A3, CR1-1 + SEC-1) — substitutes and extras raise the elsewhere signal (from the REAL classifier)", () => {
+  // The order of `orderWith`: 2 x Widget 10mg (501) and 1 x Gadget 5mg (502).
+  const ITEMS: OrderItems = {
+    lines: [
+      { productId: 501, quantity: 2, fulfilledQty: 0, fromBundle: false, itemId: "l-1" },
+      { productId: 502, quantity: 1, fulfilledQty: 0, fromBundle: false, itemId: "l-2" },
+    ],
+    unmappedLines: 0,
+    unmappedUnits: 0,
+    bundleLines: 0,
+    unresolvableBundleLines: 0,
+  };
+  const plain = (productId: number): ProductFacts => ({
+    productId,
+    productName: `Product ${productId}`,
+    baseName: null,
+    unit: null,
+    hundredths: null,
+  });
+  // 599 is another 5 mg of the Gadget family: a substitute the tolerance balances.
+  const FACTS: ProductFacts[] = [
+    plain(501),
+    { productId: 502, productName: "Gadget 5mg", baseName: "Gadget", unit: "mg", hundredths: 500 },
+    { productId: 599, productName: "Gadget 5mg (other)", baseName: "Gadget", unit: "mg", hundredths: 500 },
+    plain(777),
+  ];
+  const classify = (items: OrderItems, deducted: DeductedProduct[], raw: number) =>
+    orderDeductionState(matchOrder({ items, deducted, products: FACTS }), items, { rawFulfilledUnits: raw });
+
+  it("partly with a tolerance substitute: the band, the acknowledgement, and the note on the ORDERED product's row", async () => {
+    const d = classify(ITEMS, [{ productId: 599, out: 1, corrected: 0 }], 0);
+    expect(d).toMatchObject({ state: "partly", elsewhereUnits: 1, elsewhereByProduct: { 502: 1 } });
+    seed("processing", "processing", d);
+    const page = renderPage();
+    expect(screen.getByTestId("order-deduction-band")).toHaveTextContent(ELSEWHERE_BAND);
+    const note = screen.getByText("1 already deducted for this order elsewhere");
+    const row = note.closest("div.rounded-xl") as HTMLElement;
+    expect(within(row).getByRole("heading", { name: "Gadget 5mg" })).toBeInTheDocument();
+    page.unmount();
+
+    renderDialog();
+    expect(screen.getByRole("checkbox", { name: ELSEWHERE_ACK })).toBeInTheDocument();
+    expect(dialogComplete()).toBeDisabled();
+  });
+
+  it("partly with an unrelated extra: the band and the acknowledgement, and NO row note (it has no row)", async () => {
+    const d = classify(ITEMS, [{ productId: 777, out: 1, corrected: 0 }], 0);
+    expect(d).toMatchObject({ state: "partly", elsewhereUnits: 1, elsewhereByProduct: {} });
+    seed("processing", "processing", d);
+    const page = renderPage();
+    expect(screen.getByTestId("order-deduction-band")).toHaveTextContent(ELSEWHERE_BAND);
+    expect(screen.queryByText(/already deducted for this order elsewhere/)).toBeNull();
+    page.unmount();
+
+    renderDialog();
+    expect(screen.getByRole("checkbox", { name: ELSEWHERE_ACK })).toBeInTheDocument();
+  });
+
+  it("full with an extra: no band (full is view-only), the refusal instead", () => {
+    const done: OrderItems = {
+      ...ITEMS,
+      lines: ITEMS.lines.map((l) => ({ ...l, fulfilledQty: l.quantity })),
+    };
+    const d = classify(
+      done,
+      [
+        { productId: 501, out: 2, corrected: 0 },
+        { productId: 502, out: 1, corrected: 0 },
+        { productId: 777, out: 1, corrected: 0 },
+      ],
+      3
+    );
+    expect(d).toMatchObject({ state: "full", elsewhereUnits: 1 });
+    seed("processing", "processing", d);
+    renderPage();
+    expect(screen.queryByTestId("order-deduction-band")).toBeNull();
+    expect(screen.getByText(ALREADY_DEDUCTED)).toBeInTheDocument();
+    expect(pageComplete()).toBeDisabled();
   });
 });
 
@@ -641,5 +735,266 @@ describe("M3-1 — the dialog names the store, not the platform", () => {
     renderDialog();
     expect(screen.queryByText("WOO")).toBeNull();
     expect(document.querySelector("[title]")).toBeNull();
+  });
+});
+
+// ===========================================================================
+// F3 S1 FR1 (B1; SEC-2 = OC-4) — the facts are re-read as the dialog opens
+// ===========================================================================
+
+describe("FR1 (B1) — opening the dialog from the page re-reads the order's facts", () => {
+  type Answer = () => Promise<Response>;
+  const ok = (body: unknown): Answer => async () =>
+    ({ ok: true, status: 200, json: async () => body }) as unknown as Response;
+  let queueAnswer: { promise: Promise<Response>; resolve: (r: Response) => void; reject: (e: unknown) => void };
+  const queueCalls = () => fetchMock.mock.calls.filter(([u]) => String(u).startsWith("/api/workbench/queue"));
+
+  function holdQueue() {
+    let resolve!: (r: Response) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<Response>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    queueAnswer = { promise, resolve, reject };
+  }
+
+  const replyWith = (over: Parameters<typeof makeQueueOrderReply>[0]) =>
+    makeQueueOrderReply({ id: "ord-1", orderNumber: "9001", internalStatus: "processing", nativeStatus: "processing", ...over });
+  const answer = async (body: unknown) => {
+    await act(async () => queueAnswer.resolve(await ok(body)()));
+    await act(async () => {});
+  };
+
+  beforeEach(() => {
+    holdQueue();
+    fetchMock = jest.fn(async (input: unknown) => {
+      if (String(input).startsWith("/api/workbench/queue")) return queueAnswer.promise;
+      return { ok: true, status: 200, json: async () => ({ success: true }) } as unknown as Response;
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+  });
+
+  /** The page with the REAL dialog; the page's Complete opens it. */
+  function openFromPage() {
+    dialogStub = false;
+    renderPage();
+    fireEvent.click(pageComplete());
+    return screen.getByRole("alertdialog");
+  }
+  const inDialog = () => within(screen.getByRole("alertdialog"));
+  const dialogAction = () => inDialog().getByRole("button", { name: "Complete & Fulfill" });
+
+  it("open -> ONE no-store read of the order (with its clock) -> 'Checking #N…' and Complete waits -> the answer is stamped, Complete live", async () => {
+    seed("processing", "processing", deduction());
+    const before = useWorkbench.getState();
+    openFromPage();
+
+    expect(queueCalls()).toHaveLength(1);
+    const [url, init] = queueCalls()[0];
+    expect(String(url)).toBe("/api/workbench/queue?orderId=ord-1");
+    expect((init as RequestInit).cache).toBe("no-store");
+    expect((init as RequestInit).signal).toBeInstanceOf(AbortSignal);
+    expect(inDialog().getByText("Checking #9001…")).toBeInTheDocument();
+    expect(dialogAction()).toBeDisabled();
+
+    const fresh = makeQueueDeduction({ state: "none", orderedUnits: 3, takenUnits: 0, elsewhereUnits: 0 });
+    await answer(replyWith({ deduction: fresh, elsewhereByProduct: {} }));
+    expect(inDialog().queryByText("Checking #9001…")).toBeNull();
+    expect(dialogAction()).toBeEnabled();
+
+    const after = useWorkbench.getState();
+    expect(after.selectedExternalOrder?.deduction).toEqual({ ...fresh, elsewhereByProduct: {} });
+    // The same selection, re-stamped: no new generation, and the cart untouched.
+    expect(after.selectionSeq).toBe(before.selectionSeq);
+    expect(after.orderItems).toBe(before.orderItems);
+  });
+
+  it("Complete is disabled while checking, and handleComplete refuses past the disabled action", async () => {
+    seed("processing", "processing", deduction());
+    openFromPage();
+    expect(dialogAction()).toBeDisabled();
+    await clickPastDisabled(dialogAction());
+    expect(fulfilCalls()).toHaveLength(0);
+  });
+
+  it("a deduction that appeared since the open: the elsewhere acknowledgement, and the band in the cart", async () => {
+    const user = userEvent.setup();
+    seed("processing", "processing", deduction());
+    openFromPage();
+    await answer(
+      replyWith({
+        bucket: "partly",
+        deduction: makeQueueDeduction({ state: "partly", reasons: ["owed"], orderedUnits: 3, takenUnits: 1, elsewhereUnits: 1 }),
+        elsewhereByProduct: { 501: 1 },
+      })
+    );
+    expect(inDialog().getByText(COUNTER(0, 1))).toBeInTheDocument();
+    expect(dialogAction()).toBeDisabled();
+    expect(screen.getByTestId("order-deduction-band")).toHaveTextContent(ELSEWHERE_BAND);
+    await user.click(inDialog().getByRole("checkbox", { name: ELSEWHERE_ACK }));
+    expect(dialogAction()).toBeEnabled();
+  });
+
+  it("the order became fully deducted: refused, and nothing is sent past the disabled action", async () => {
+    seed("processing", "processing", deduction());
+    openFromPage();
+    await answer(replyWith({ bucket: "done", deduction: makeQueueDeduction({ state: "full", orderedUnits: 3, takenUnits: 3 }) }));
+    expect(inDialog().getByRole("alert")).toHaveTextContent(ALREADY_DEDUCTED);
+    expect(dialogAction()).toBeDisabled();
+    await clickPastDisabled(dialogAction());
+    expect(fulfilCalls()).toHaveLength(0);
+  });
+
+  it("a cancellation that appeared since the open: refused with the cancelled sentence", async () => {
+    seed("processing", "processing", deduction());
+    openFromPage();
+    await answer(replyWith({ internalStatus: "cancelled", nativeStatus: "cancelled", bucket: "not-eligible" }));
+    expect(useWorkbench.getState().selectedExternalOrder).toMatchObject({ status: "cancelled", nativeStatus: "cancelled" });
+    expect(inDialog().getByRole("alert")).toHaveTextContent(CANCELLED_SENTENCE);
+    expect(dialogAction()).toBeDisabled();
+    await clickPastDisabled(dialogAction());
+    expect(fulfilCalls()).toHaveLength(0);
+  });
+
+  it("a stale answer (the selection moved while it was out) does nothing", async () => {
+    seed("processing", "processing", deduction());
+    openFromPage();
+    // A new build of the order lands while the read is out (a rebuild).
+    seed("processing", "processing", deduction());
+    const current = useWorkbench.getState().selectedExternalOrder;
+    await answer(replyWith({ internalStatus: "cancelled", nativeStatus: "cancelled", bucket: "not-eligible" }));
+    expect(useWorkbench.getState().selectedExternalOrder).toBe(current);
+    expect(inDialog().queryByRole("alert")).toBeNull();
+    // The check died with its selection: nothing holds Complete.
+    expect(inDialog().queryByText("Checking #9001…")).toBeNull();
+    expect(dialogAction()).toBeEnabled();
+  });
+
+  it.each<[string, () => Promise<void>]>([
+    ["a rejected read", async () => {
+      await act(async () => queueAnswer.reject(new TypeError("Failed to fetch")));
+      await act(async () => {});
+    }],
+    ["a 503", async () => {
+      await act(async () =>
+        queueAnswer.resolve({ ok: false, status: 503, json: async () => ({ error: "busy" }) } as unknown as Response)
+      );
+      await act(async () => {});
+    }],
+    ["a malformed body", async () => answer({ success: true })],
+  ])("%s: the unknown deduction is stamped, so the 'couldn't check' acknowledgement appears; the cart is kept", async (_label, fail) => {
+    const user = userEvent.setup();
+    seed("processing", "processing", deduction());
+    const cart = useWorkbench.getState().orderItems;
+    openFromPage();
+    await fail();
+    expect(useWorkbench.getState().selectedExternalOrder?.deduction).toEqual(UNKNOWN_DEDUCTION("read-failed"));
+    // The statuses the build stamped stay.
+    expect(useWorkbench.getState().selectedExternalOrder).toMatchObject({ status: "processing", nativeStatus: "processing" });
+    expect(useWorkbench.getState().orderItems).toBe(cart);
+    expect(dialogAction()).toBeDisabled();
+    await user.click(inDialog().getByRole("checkbox", { name: UNKNOWN_ACK }));
+    expect(dialogAction()).toBeEnabled();
+  });
+
+  it("a tap given before an answer that CHANGES the facts is void; under the same facts it stands", async () => {
+    const user = userEvent.setup();
+    seed("pending", "pending", deduction());
+    openFromPage();
+    await user.click(inDialog().getByRole("checkbox", { name: UNPAID_ACK }));
+    await answer(
+      replyWith({
+        internalStatus: "pending",
+        nativeStatus: "pending",
+        bucket: "not-eligible",
+        deduction: makeQueueDeduction({ state: "partly", reasons: ["owed"], orderedUnits: 3, takenUnits: 1, elsewhereUnits: 1 }),
+        elsewhereByProduct: { 501: 1 },
+      })
+    );
+    expect(inDialog().getByText(COUNTER(0, 2))).toBeInTheDocument();
+    expect(inDialog().getByRole("checkbox", { name: UNPAID_ACK })).toHaveAttribute("aria-checked", "false");
+    expect(dialogAction()).toBeDisabled();
+  });
+
+  it("control: the same facts re-stamped keep the tap", async () => {
+    const user = userEvent.setup();
+    seed("pending", "pending", deduction());
+    openFromPage();
+    await user.click(inDialog().getByRole("checkbox", { name: UNPAID_ACK }));
+    const same = deduction();
+    const { elsewhereByProduct, ...rowDeduction } = same;
+    await answer(
+      replyWith({ internalStatus: "pending", nativeStatus: "pending", bucket: "not-eligible", deduction: rowDeduction, elsewhereByProduct })
+    );
+    expect(inDialog().getByRole("checkbox", { name: UNPAID_ACK })).toHaveAttribute("aria-checked", "true");
+    expect(dialogAction()).toBeEnabled();
+  });
+
+  it("a manual cart (no store order) opens the dialog with no read", () => {
+    act(() => {
+      useWorkbench.getState().setOrderReference("manual-1");
+      useWorkbench.getState().addItem(ROWS[0] as unknown as ProductWithQuantity, 1, "manual");
+    });
+    dialogStub = false;
+    renderPage();
+    fireEvent.click(screen.getByRole("button", { name: "Complete & Deduct" }));
+    expect(queueCalls()).toHaveLength(0);
+    expect(within(screen.getByRole("alertdialog")).queryByText(/^Checking #/)).toBeNull();
+  });
+});
+
+describe("FR1 (B1) — a stopped order stays stopped across a re-stamp (FR-R2 (3) is not re-armed by the re-read)", () => {
+  const STOPPED =
+    "Part of this order went through but the rest failed and the reply couldn't be read — nothing more will be sent from here. Ask an admin to check this order.";
+
+  it("stopped; the facts re-stamped under the same selection: still stopped; selected again: cleared", async () => {
+    const user = userEvent.setup();
+    fetchMock.mockImplementation(async (url: unknown) => {
+      const href = String(url);
+      if (href.includes("/unfulfill")) return { ok: true, json: async () => ({ restored: [] }) } as unknown as Response;
+      if (href.includes("/fulfill")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => {
+            throw new SyntaxError("Unexpected end of JSON input");
+          },
+        } as unknown as Response;
+      }
+      return {
+        ok: false,
+        status: 400,
+        json: async () => ({ error: "Insufficient inventory", code: "INSUFFICIENT_STOCK" }),
+      } as unknown as Response;
+    });
+    seed("processing", "processing", deduction());
+    act(() => {
+      useWorkbench.getState().addItem({ id: 777, name: "Manual Vial", currentQuantity: 9 } as unknown as ProductWithQuantity, 1);
+    });
+    renderDialog();
+    await user.click(dialogComplete());
+    expect(await screen.findByTestId("complete-order-stopped")).toHaveTextContent(STOPPED);
+
+    // What the page does when this dialog is reopened: the facts re-read
+    // (the fulfil leg went through, so the order now reads partly).
+    const before = useWorkbench.getState().selectedExternalOrder;
+    let restamped = false;
+    act(() => {
+      const { selectionSeq } = useWorkbench.getState();
+      restamped = useWorkbench.getState().restampOrderFacts(selectionSeq, "ord-1", {
+        status: "processing",
+        nativeStatus: "processing",
+        deduction: deduction({ state: "partly", reasons: ["owed"], takenUnits: 2 }),
+      });
+    });
+    expect(restamped).toBe(true);
+    expect(useWorkbench.getState().selectedExternalOrder).not.toBe(before);
+    expect(screen.getByTestId("complete-order-stopped")).toHaveTextContent(STOPPED);
+    expect(dialogComplete()).toBeDisabled();
+
+    // Selected again: a fresh build, the terminal state ends (the oracle's rule).
+    seed("processing", "processing", deduction());
+    expect(screen.queryByTestId("complete-order-stopped")).toBeNull();
   });
 });

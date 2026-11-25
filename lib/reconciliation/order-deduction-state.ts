@@ -19,20 +19,47 @@
  * pre-stamping fulfil plus a later ledgered Adjust on the same product reads as
  * the max, not the sum.
  *
- * WHAT COUNTS AS "SOMETHING WAS DEDUCTED" (plan REV 4, M1 ruling A):
+ * A BUNDLE AND ITS OWN CHILD LINES ARE ONE ORDER, NOT TWO (F3 S1 FR1, OC-1).
+ * A WooCommerce Product Bundles order stores the parent line AND one child
+ * line per part; on the dev copy 48 of 69 such orders map the parent to an
+ * `isBundle` link and the children to the parts, so `items.ts` expands the
+ * parent into the parts and the children name them again. Summed, a correctly
+ * packed bundle order reads as half packed for 90 days. So per product the
+ * ordered units are the LARGER of the direct lines' sum and the bundle
+ * expansion's sum (`fromBundle`), and the fulfilled units the same way. The
+ * known residual of max over sum, pinned as an accepted reading: an order with
+ * a bundle AND a separate line for one of its parts, outside the
+ * parent-plus-children shape, reads the part's ordered units as the max, not
+ * the sum (no bundle-linked line exists outside those orders on the copy).
+ *
+ * WHAT COUNTS AS "SOMETHING WAS DEDUCTED" (F3 S1 FR1, SEC-1; reverses R2-4):
  *   - any fulfilled unit on ANY stored line, unmapped lines included
  *     (`rawFulfilledUnits`, the caller's sum: fulfil can serve an unmapped line
  *     with an override product, `lib/fulfillment.ts:777-783`, and `items.lines`
  *     never carries an unmapped line);
- *   - or a ledger deduction of a product that is ordered, OR that the matcher's
- *     tolerance absorbed (its kind is null after tolerance), OR on an order with
- *     an untracked line (the deduction may stand in for that line).
- * Only an unrelated extra on an order with NO untracked line leaves the order
- * `none` (R2-4). An extra never counts as "deducted elsewhere" either (G1-6).
+ *   - or a ledger deduction of ANY product stamped to the order, ordered or
+ *     not. The workbench's own flow makes the unordered shape: a packer who
+ *     adds a substitute by hand to a store order's cart deducts a product the
+ *     order never named. Reading that order as `none` puts it back in To pack
+ *     as untouched, and invites a second deduction for the same order. So it
+ *     reads `partly` (the ordered product is still owed), never `none`.
+ * Owed and untracked lines still decide partly against full.
+ *
+ * "DEDUCTED ELSEWHERE" RAISES ON SUBSTITUTES AND EXTRAS TOO (F3 S1 FR1, CR1-1):
+ *   - an ordered product's own ledger units beyond what was fulfilled
+ *     (`elsewhere(p)`, below);
+ *   - every unit of a product the order did not name (`ordered(p) === 0`):
+ *     those feed `elsewhereUnits` only, because there is no cart row to note;
+ *   - and a tolerance-balanced substitution credits the ordered products it
+ *     stood in for (`tolerance.equivalentGroups[].shortfall[]`), capped at what
+ *     each still lacks, so the ordered product's cart row says so. The credit
+ *     is per product only: the substitute's own units are already in
+ *     `elsewhereUnits`, and one deduction is not counted twice.
  *
  * THE MATCHER'S TOLERANCE IS HONOURED, NOT RE-SPELLED: a product is owed only
  * while its kind AFTER tolerance is non-null, so a balanced substitution (two
- * 5 mg ordered, one 10 mg deducted) owes nothing.
+ * 5 mg ordered, one 10 mg deducted) owes nothing. Its shortfall list is read
+ * as the matcher wrote it, never recomputed.
  *
  * FORBIDDEN READS (spec I9): the order's class and its gross deducted total are
  * never read here. The class is the admin surface's vocabulary, and the gross
@@ -52,13 +79,13 @@ export type OrderDeduction = {
   state: DeductionState;
   /** [] for none and full; for partly, `owed` then `untracked-lines`; for unknown, its one reason. */
   reasons: DeductionReason[];
-  /** Σ items.lines[].quantity (expanded; always known). */
+  /** Σ over products of ordered(p) (expanded, bundles counted once; always known). */
   orderedUnits: number;
   /** Σ over ordered products of min(ordered, max(ledger, fulfilled)); null when unknown. */
   takenUnits: number | null;
-  /** Σ over products of elsewhere(p); null when unknown. */
+  /** Σ over ordered products of elsewhere(p), plus every unordered product's ledger units; null when unknown. */
   elsewhereUnits: number | null;
-  /** Only the products with elsewhere(p) > 0; null when unknown. */
+  /** Ordered products only, each with elsewhereFor(p) > 0; null when unknown. */
   elsewhereByProduct: Record<number, number> | null;
   /** items.unmappedLines + items.unresolvableBundleLines. */
   untrackedLines: number;
@@ -93,19 +120,29 @@ export type OrderDeductionFacts = {
   rawFulfilledUnits: number;
 };
 
+/** The larger of the sides that are present; a side with no line is not a 0 that wins. */
+function larger(direct: number | undefined, bundled: number | undefined): number {
+  if (direct === undefined) return bundled ?? 0;
+  if (bundled === undefined) return direct;
+  return Math.max(direct, bundled);
+}
+
 /**
  * Per product `p`, over the union of the ledger side and the ordered lines:
  *
- *   ordered(p)    Σ lines.quantity
- *   fulfilled(p)  Σ lines.fulfilledQty (bundle-expanded)
- *   ledger(p)     max(0, perProduct.deducted)
- *   kind(p)       perProduct.kind (after tolerance)
- *   owed(p)       ordered(p) > 0 AND kind(p) !== null AND max(ledger(p), fulfilled(p)) < ordered(p)
- *   elsewhere(p)  ordered(p) > 0 ? max(0, min(ordered(p) - fulfilled(p), ledger(p) - fulfilled(p))) : 0
+ *   ordered(p)      max(Σ direct lines.quantity, Σ bundle-expanded lines.quantity)
+ *   fulfilled(p)    max(Σ direct lines.fulfilledQty, Σ bundle-expanded lines.fulfilledQty)
+ *   ledger(p)       max(0, perProduct.deducted)
+ *   kind(p)         perProduct.kind (after tolerance)
+ *   owed(p)         ordered(p) > 0 AND kind(p) !== null AND max(ledger(p), fulfilled(p)) < ordered(p)
+ *   elsewhere(p)    ordered(p) > 0 ? max(0, min(ordered(p) - fulfilled(p), ledger(p) - fulfilled(p))) : 0
+ *   credit(p)       Σ the units of p in every balanced tolerance group's shortfall
+ *   elsewhereFor(p) min(ordered(p) - fulfilled(p), elsewhere(p) + credit(p)), ordered p only
+ *
+ *   elsewhereUnits  Σ elsewhere(p) over ordered p + Σ ledger(p) over p with ordered(p) === 0
  *
  * State: `undefined` match -> unknown (`match-error`). Otherwise
- *   any = rawFulfilledUnits > 0 OR some p has ledger(p) > 0 AND
- *         (ordered(p) > 0 OR kind(p) === null OR untrackedLines > 0);
+ *   any = rawFulfilledUnits > 0 OR some p has ledger(p) > 0;
  *   !any -> none; any AND (some owed(p) OR untracked lines) -> partly;
  *   otherwise full.
  */
@@ -114,13 +151,22 @@ export function orderDeductionState(
   items: OrderItems,
   facts: OrderDeductionFacts,
 ): OrderDeduction {
+  const direct = new Map<number, number>();
+  const bundled = new Map<number, number>();
+  const directFulfilled = new Map<number, number>();
+  const bundledFulfilled = new Map<number, number>();
+  for (const line of items.lines) {
+    addTo(line.fromBundle ? bundled : direct, line.productId, line.quantity);
+    addTo(line.fromBundle ? bundledFulfilled : directFulfilled, line.productId, line.fulfilledQty);
+  }
   let orderedUnits = 0;
   const ordered = new Map<number, number>();
   const fulfilled = new Map<number, number>();
-  for (const line of items.lines) {
-    orderedUnits += line.quantity;
-    addTo(ordered, line.productId, line.quantity);
-    addTo(fulfilled, line.productId, line.fulfilledQty);
+  for (const productId of Array.from(new Set([...Array.from(direct.keys()), ...Array.from(bundled.keys())]))) {
+    const orderedP = larger(direct.get(productId), bundled.get(productId));
+    orderedUnits += orderedP;
+    ordered.set(productId, orderedP);
+    fulfilled.set(productId, larger(directFulfilled.get(productId), bundledFulfilled.get(productId)));
   }
   const untrackedLines = items.unmappedLines + items.unresolvableBundleLines;
 
@@ -134,6 +180,13 @@ export function orderDeductionState(
   for (const product of match.perProduct) {
     ledger.set(product.productId, Math.max(0, product.deducted));
     kinds.set(product.productId, product.kind);
+  }
+
+  // The ordered products a balanced substitution stood in for, by the units
+  // the matcher's tolerance found short (its own report, not re-derived).
+  const credit = new Map<number, number>();
+  for (const group of match.tolerance?.equivalentGroups ?? []) {
+    for (const short of group.shortfall) addTo(credit, short.productId, short.units);
   }
 
   const productIds = Array.from(new Set([...Array.from(ordered.keys()), ...Array.from(ledger.keys())])).sort(
@@ -157,15 +210,19 @@ export function orderDeductionState(
     const kindP = kinds.has(productId) ? (kinds.get(productId) ?? null) : orderedP > 0 ? 'missing' : null;
     const takenP = Math.max(ledgerP, fulfilledP);
 
-    if (ledgerP > 0 && (orderedP > 0 || kindP === null || untrackedLines > 0)) something = true;
+    if (ledgerP > 0) something = true;
     if (orderedP > 0 && kindP !== null && takenP < orderedP) owedAny = true;
-    if (orderedP > 0) takenUnits += Math.min(orderedP, takenP);
 
-    const elsewhereP =
-      orderedP > 0 ? Math.max(0, Math.min(orderedP - fulfilledP, ledgerP - fulfilledP)) : 0;
-    if (elsewhereP > 0) {
+    if (orderedP > 0) {
+      takenUnits += Math.min(orderedP, takenP);
+      const elsewhereP = Math.max(0, Math.min(orderedP - fulfilledP, ledgerP - fulfilledP));
       elsewhereUnits += elsewhereP;
-      elsewhereByProduct[productId] = elsewhereP;
+      const noted = Math.min(orderedP - fulfilledP, elsewhereP + (credit.get(productId) ?? 0));
+      if (noted > 0) elsewhereByProduct[productId] = noted;
+    } else {
+      // Not ordered: a substitute, or a hand-added extra. Every unit of it was
+      // deducted outside the order's lines; there is no cart row to note.
+      elsewhereUnits += ledgerP;
     }
   }
 

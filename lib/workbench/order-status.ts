@@ -6,12 +6,16 @@
  * print the word, and the page and the completion dialog gate on them, so a
  * status rule that changes changes everywhere at once.
  *
- * THE NATIVE STATUS WINS (plan REV 3, R2-9). `internalStatus` is derived from the
- * native one when an order syncs (`lib/external-orders/shared.ts`
- * `deriveInternalStatus`), but rows exist where the two disagree (the dev copy
- * has internal `pending` with native `processing` twice). The native status is
- * what the store says now, so a paid or cancelled native status decides; only
- * a native status this module has no rule for falls back to the internal one.
+ * THE NATIVE STATUS WINS, EVERYWHERE (plan REV 3, R2-9; F3 S1 FR1, CR1-3).
+ * `internalStatus` is derived from the native one when an order syncs
+ * (`lib/external-orders/shared.ts` `deriveInternalStatus`), but rows exist
+ * where the two disagree (the dev copy has internal `pending` with native
+ * `processing` twice). The native status is what the store says now, so a
+ * paid, cancelled or unpaid native status decides, in both the eligibility
+ * rule and the completion gate; only a native status this module has no rule
+ * for falls back to the internal one. Both drift shapes are pinned: native
+ * `processing` over internal `cancelled` is paid, and native `on-hold` over
+ * internal `processing` is unpaid.
  *
  * `out-delivery` and `ready-pickup` are PAID (Kris 2026-11-24). Both come from
  * the Local Delivery and Store Pickup plugin, which places them after
@@ -35,11 +39,15 @@ export const PAID_NATIVE = ['processing', 'completed', ...PAID_CUSTOM_STATUSES] 
 /** Native statuses that mean the order will never ship (Woo's cancel and soft-delete states). */
 export const CANCELLED_NATIVE = ['cancelled', 'refunded', 'failed', 'trash', 'trashed'] as const;
 
+/** Native statuses that mean not paid yet (`ldsp-queued` sits before processing). They win too. */
+export const UNPAID_NATIVE = ['pending', 'on-hold', 'checkout-draft', 'awaiting-payment', 'ldsp-queued'] as const;
+
 /** The internal statuses `deriveInternalStatus` gives a paid order. */
 const PAID_INTERNAL: ReadonlySet<string> = new Set(['processing', 'fulfilled']);
 
 const PAID_NATIVE_SET: ReadonlySet<string> = new Set(PAID_NATIVE);
 const CANCELLED_NATIVE_SET: ReadonlySet<string> = new Set(CANCELLED_NATIVE);
+const UNPAID_NATIVE_SET: ReadonlySet<string> = new Set(UNPAID_NATIVE);
 
 export const CANCELLED_SENTENCE = 'This order was cancelled in Woo: nothing to deduct.';
 export const UNPAID_ACK = "This order isn't paid yet.";
@@ -55,29 +63,32 @@ function lower(value: string | null | undefined): string {
 
 /**
  * Paid, by precedence: a native status in `PAID_NATIVE` is paid; a native
- * status in `CANCELLED_NATIVE` is not; anything else is paid when the internal
- * status is `processing` or `fulfilled`.
+ * status in `CANCELLED_NATIVE` or `UNPAID_NATIVE` is not; anything else is
+ * paid when the internal status is `processing` or `fulfilled`.
  */
 export function isEligibleStatus(s: StatusPair): boolean {
   const native = lower(s.nativeStatus);
   if (PAID_NATIVE_SET.has(native)) return true;
-  if (CANCELLED_NATIVE_SET.has(native)) return false;
+  if (CANCELLED_NATIVE_SET.has(native) || UNPAID_NATIVE_SET.has(native)) return false;
   return PAID_INTERNAL.has(lower(s.internalStatus));
 }
 
 /**
- * The completion gate:
- *   - `cancelled` when the native status is a cancel state OR the internal
- *     status is `cancelled`;
- *   - `unpaid` when the order is not eligible and not cancelled (pending,
- *     on-hold, checkout-draft, awaiting-payment, ldsp-queued, ...);
- *   - otherwise `ok`.
+ * The completion gate, by the same precedence:
+ *   - a native status in `CANCELLED_NATIVE` -> `cancelled`;
+ *   - a native status in `UNPAID_NATIVE` -> `unpaid`;
+ *   - a native status in `PAID_NATIVE` -> `ok`;
+ *   - otherwise the internal status: `cancelled` -> `cancelled`, `pending` ->
+ *     `unpaid`, anything else -> `ok`.
  */
 export function orderGate(s: StatusPair): 'cancelled' | 'unpaid' | 'ok' {
-  if (CANCELLED_NATIVE_SET.has(lower(s.nativeStatus)) || lower(s.internalStatus) === 'cancelled') {
-    return 'cancelled';
-  }
-  if (!isEligibleStatus(s)) return 'unpaid';
+  const native = lower(s.nativeStatus);
+  if (CANCELLED_NATIVE_SET.has(native)) return 'cancelled';
+  if (UNPAID_NATIVE_SET.has(native)) return 'unpaid';
+  if (PAID_NATIVE_SET.has(native)) return 'ok';
+  const internal = lower(s.internalStatus);
+  if (internal === 'cancelled') return 'cancelled';
+  if (internal === 'pending') return 'unpaid';
   return 'ok';
 }
 

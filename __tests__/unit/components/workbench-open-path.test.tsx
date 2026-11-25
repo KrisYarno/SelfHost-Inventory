@@ -76,7 +76,7 @@ type SelectorProps = {
   onClear: () => void;
   stockLoading?: boolean;
   // F3 S1 M3-3: the open error is the list's to show, under the tapped row.
-  openError?: { orderId: string; orderNumber: string; message: string } | null;
+  openError?: { orderId: string; orderNumber: string; message: string; canRetry?: boolean } | null;
   onRetryOpen?: () => void;
 };
 let selectorProps: SelectorProps | null;
@@ -631,6 +631,81 @@ describe("F3 S1 M2-2 (R2-8, R2-5) — a failed open says why, under its row (M3-
     fireEvent.mouseDown(screen.getByRole("tab", { name: "Manual" }));
     fireEvent.mouseDown(screen.getByRole("tab", { name: "To pack" }));
     await waitFor(() => expect(selectorProps!.openError).toBeNull());
+  });
+});
+
+describe("F3 S1 FR1 (CR1-4) — an open never silently replaces a cart that is not a store order's", () => {
+  const listOpenError = async () => {
+    await waitFor(() => expect(selectorProps?.openError).toBeTruthy());
+    return selectorProps!.openError!;
+  };
+
+  it("lines in the cart and no store order selected: refused under the row, no read goes out, the cart and the selection kept", async () => {
+    await renderReady();
+    act(() => {
+      useWorkbench.getState().addItem(MAIN_ROWS[0], 2, "manual");
+    });
+    const before = useWorkbench.getState();
+    tap(ORDER_X);
+
+    expect(await listOpenError()).toEqual({
+      orderId: "ord-x",
+      orderNumber: "9001",
+      message: "Clear or complete the cart before opening an order.",
+    });
+    expect(orderFetches("ord-x")).toHaveLength(0);
+    expect(queueFetches("ord-x")).toHaveLength(0);
+    expect(openingNotice()).toBeNull();
+    const after = useWorkbench.getState();
+    expect(after.orderItems).toBe(before.orderItems);
+    expect(after.selectedExternalOrder).toBeNull();
+    expect(after.selectionSeq).toBe(before.selectionSeq);
+
+    // Once the cart is cleared, the same row opens (its Retry included).
+    act(() => {
+      useWorkbench.getState().clearOrder();
+    });
+    act(() => {
+      selectorProps!.onRetryOpen!();
+    });
+    await waitFor(() => expect(useWorkbench.getState().selectedExternalOrder?.id).toBe("ord-x"));
+  });
+
+  it("control: an empty cart opens at once, and a store order's own cart is replaced by the open (S3's confirm, not this fix)", async () => {
+    selectXAtMain();
+    act(() => {
+      useWorkbench.getState().addItem(MAIN_ROWS[1], 1, "manual");
+    });
+    await renderReady();
+    tap(ORDER_Y);
+    await waitFor(() => expect(useWorkbench.getState().selectedExternalOrder?.id).toBe("ord-y"));
+    expect(selectorProps!.openError).toBeNull();
+  });
+});
+
+describe("F3 S1 FR1 (OC-5) — the detail read answered 401 or 403: the session ended", () => {
+  it.each([401, 403])("%i: its own sentence as the open error, no Retry, nothing built", async (code) => {
+    await renderReady();
+    orderReply["ord-x"] = async () => status(code, { error: "Authentication required" });
+    tap(ORDER_X);
+
+    await waitFor(() => expect(selectorProps?.openError).toBeTruthy());
+    expect(selectorProps!.openError).toEqual({
+      orderId: "ord-x",
+      orderNumber: "9001",
+      message: "Your session has ended. Sign in again to continue.",
+      canRetry: false,
+    });
+    expect(useWorkbench.getState().selectedExternalOrder).toBeNull();
+    expect(openingNotice()).toBeNull();
+
+    // No Retry loop: the page's retry does nothing for it.
+    const sent = orderFetches("ord-x").length;
+    act(() => {
+      selectorProps!.onRetryOpen!();
+    });
+    await act(async () => {});
+    expect(orderFetches("ord-x")).toHaveLength(sent);
   });
 });
 

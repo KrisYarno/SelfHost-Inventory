@@ -24,6 +24,7 @@ import {
   type MoveTarget,
 } from "@/components/workbench/move-batch-dialog";
 import { ToPackList } from "@/components/workbench/to-pack-list";
+import { SESSION_ENDED_SENTENCE } from "@/hooks/use-workbench-queue";
 import { noLocationSentence } from "@/lib/locations/no-location-sentence";
 import { UnmappedItemsAlert } from "@/components/workbench/unmapped-items-alert";
 import { FloatingCartButton } from "@/components/workbench/floating-cart-button";
@@ -69,8 +70,8 @@ const MOVE_UNANSWERED_WARNING =
  * cannot hold "Opening #N…" (and Complete) forever. This page never calls
  * `AbortSignal.timeout` itself: the guard is `lib/reconciliation/move-timeout.ts`'s
  * (pinned there), through its `timeoutSignal(ms)` at the reads' own 15 s. Where
- * `AbortSignal.timeout` is missing, the read runs on the browser's own clock
- * instead of failing before it starts.
+ * `AbortSignal.timeout` is missing, that module's fallback clock keeps the
+ * 15 s (F3 S1 FR1, OC-6) instead of failing before the read starts.
  */
 function orderReadSignal(): AbortSignal | undefined {
   return timeoutSignal(ORDER_READ_TIMEOUT_MS);
@@ -88,6 +89,13 @@ const MODE_KEY = "workbench.mode";
 
 /** VERBATIM (plan M2-2): a detail read answered 404 — the order has left the caller's scope. */
 const ORDER_NOT_AVAILABLE_SENTENCE = "This order isn't available to you";
+
+/**
+ * VERBATIM (F3 S1 FR1, CR1-4): an open would silently replace a cart that is
+ * not a store order's (lines added on To pack before any order was opened).
+ * S3 replaces this refusal with a confirm.
+ */
+const CART_IN_THE_WAY_SENTENCE = "Clear or complete the cart before opening an order.";
 
 /**
  * Facelift F3 S1 (plan M2-2; G1-3, R2-2): THE DEDUCTION READ,
@@ -119,6 +127,23 @@ function deductionFrom(reply: unknown, orderId: string): OrderDeduction {
     return { ...reply.order.deduction, elsewhereByProduct: reply.order.elsewhereByProduct };
   }
   return UNKNOWN_DEDUCTION("read-failed");
+}
+
+/**
+ * F3 S1 FR1 (B1): the facts the gates read, from the same order-mode reply —
+ * the statuses too, when the reply is this order's. A failed or malformed read
+ * carries only the unknown deduction (the statuses stamped at the build stay,
+ * and the "couldn't check" acknowledgement appears).
+ */
+function orderFactsFrom(
+  reply: unknown,
+  orderId: string
+): { status?: string; nativeStatus?: string | null; deduction: OrderDeduction } {
+  const deduction = deductionFrom(reply, orderId);
+  if (isQueueOrderReply(reply) && reply.order.id === orderId) {
+    return { status: reply.order.internalStatus, nativeStatus: reply.order.nativeStatus, deduction };
+  }
+  return { deduction };
 }
 
 export default function WorkbenchPage() {
@@ -245,6 +270,7 @@ export default function WorkbenchPage() {
     selectionSeq,
     invalidateInFlightReads,
     beginOpen,
+    restampOrderFacts,
   } = useWorkbench();
 
   const isWCOrder = !!selectedExternalOrder;
@@ -903,9 +929,12 @@ export default function WorkbenchPage() {
     () => openingRef.current !== null && openingRef.current.seq === useWorkbench.getState().selectionSeq,
     []
   );
-  const [openError, setOpenError] = useState<{ orderId: string; orderNumber: string; message: string } | null>(
-    null
-  );
+  const [openError, setOpenError] = useState<{
+    orderId: string;
+    orderNumber: string;
+    message: string;
+    canRetry?: boolean;
+  } | null>(null);
 
   /**
    * F0-1 (e), OC1-1, made a STATE by FR1-1 (b): THE REBUILD. A selected store
@@ -1049,6 +1078,14 @@ export default function WorkbenchPage() {
   // deduction.
   const openExternalOrder = async (orderId: string, orderNumber: string) => {
     if (!stockArrived || openingLive || openInFlightNow()) return;
+    // F3 S1 FR1 (CR1-4): a cart with lines and no store order is work the open
+    // would replace without a word (the build replaces the cart). Refused, and
+    // said under the row; S3 replaces this with a confirm.
+    const before = useWorkbench.getState();
+    if (before.orderItems.length > 0 && before.selectedExternalOrder === null) {
+      setOpenError({ orderId, orderNumber, message: CART_IN_THE_WAY_SENTENCE });
+      return;
+    }
     setOpenError(null);
     const seq = beginOpen();
     openingRef.current = { seq };
@@ -1063,10 +1100,18 @@ export default function WorkbenchPage() {
       const deductionReply = await deductionRead;
       if (isStale()) return;
       if (!res.ok) {
+        // FR1 (OC-5): a 401 or a 403 is the session ending. Its own sentence,
+        // and no Retry: nothing opens again until a new sign-in.
+        const sessionEnded = res.status === 401 || res.status === 403;
         setOpenError({
           orderId,
           orderNumber,
-          message: res.status === 404 ? ORDER_NOT_AVAILABLE_SENTENCE : `Couldn't open #${orderNumber}`,
+          message: sessionEnded
+            ? SESSION_ENDED_SENTENCE
+            : res.status === 404
+              ? ORDER_NOT_AVAILABLE_SENTENCE
+              : `Couldn't open #${orderNumber}`,
+          ...(sessionEnded ? { canRetry: false } : {}),
         });
         return;
       }
@@ -1105,7 +1150,36 @@ export default function WorkbenchPage() {
    * slot).
    */
   const retryOpen = () => {
-    if (openError !== null) void openExternalOrder(openError.orderId, openError.orderNumber);
+    if (openError !== null && openError.canRetry !== false) {
+      void openExternalOrder(openError.orderId, openError.orderNumber);
+    }
+  };
+
+  /**
+   * F3 S1 FR1 (B1; SEC-2 = OC-4): THE FACTS, RE-READ AS THE DIALOG OPENS. The
+   * gates read what the build stamped, and an order can be cancelled, or
+   * deducted somewhere else, between the open and Complete. So opening the
+   * completion dialog for a store order re-reads the order through the same
+   * never-throwing queue read (15 s clock), and stamps its statuses and its
+   * deduction onto the selection (`restampOrderFacts`: the same generation,
+   * no rebuild). Until it answers the dialog says "Checking #N…" and Complete
+   * waits. A failed or malformed read stamps the unknown deduction, so the
+   * "couldn't check" acknowledgement appears; it never clears the cart. The
+   * check is scoped to the generation it was issued under (a selection change
+   * ends it and its answer does nothing), and only the latest check counts.
+   */
+  const [checking, setChecking] = useState<{ seq: number } | null>(null);
+  const checkingOrder = checking !== null && checking.seq === selectionSeq;
+  const checkReadSeqRef = useRef(0);
+  const recheckOrderFacts = (orderId: string) => {
+    const seq = useWorkbench.getState().selectionSeq;
+    const mine = ++checkReadSeqRef.current;
+    setChecking({ seq });
+    void readOrderDeduction(orderId).then((reply) => {
+      if (!pageAliveRef.current || mine !== checkReadSeqRef.current) return;
+      restampOrderFacts(seq, orderId, orderFactsFrom(reply, orderId));
+      setChecking(null);
+    });
   };
 
   /**
@@ -1161,6 +1235,8 @@ export default function WorkbenchPage() {
       return;
     }
     setShowCompleteDialog(true);
+    // FR1 (B1): a store order's facts are re-read as its dialog opens.
+    if (selectedExternalOrder) recheckOrderFacts(selectedExternalOrder.id);
   };
 
   const handleClearOrder = () => {
@@ -1620,6 +1696,7 @@ export default function WorkbenchPage() {
       <CompleteOrderDialog
         open={showCompleteDialog}
         onOpenChange={setShowCompleteDialog}
+        checkingOrder={checkingOrder}
         onSuccess={({
           orderReference: completedRef,
           items: deductedItems,

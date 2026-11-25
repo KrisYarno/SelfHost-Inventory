@@ -21,10 +21,15 @@ import { ShoppingCart } from "lucide-react";
 
 /** VERBATIM (plan M3-4; Kris round 3): a fully deducted order is view-only. */
 const ALREADY_DEDUCTED_SENTENCE = "Already deducted for this order.";
-/** VERBATIM (plan M3-4): the dialog's acknowledgement for units deducted elsewhere. */
+/**
+ * VERBATIM (plan M3-4; F3 S1 FR1 A3): the dialog's acknowledgement for units
+ * deducted elsewhere. From FR1 it raises on a substitute or an extra product
+ * too (`elsewhereUnits` counts every unit of a product the order did not
+ * name), so the copy names the substitute first.
+ */
 const ELSEWHERE_ACK =
-  "Some of this order was already deducted outside its order lines (a manual cart, Adjust, or a hand-added line).";
-/** VERBATIM (plan M3-4): the cart's band for the same fact. */
+  "Some of this order was already deducted outside its order lines (a substitute, a manual cart, or Adjust).";
+/** VERBATIM (plan M3-4; FR1 A3): the cart's band for the same fact. */
 const ELSEWHERE_BAND = `${ELSEWHERE_ACK} Check the box before packing.`;
 /** VERBATIM (plan M3-4): the deduction read failed, or the matcher refused the order. */
 const UNKNOWN_DEDUCTION_ACK = "Couldn't check what was already deducted for this order.";

@@ -360,6 +360,26 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
     return get().selectionSeq;
   },
 
+  // Facelift F3 S1 FR1 (B1): the facts the gates read, re-stamped from a read
+  // issued when the completion dialog opened. Only while the selection is
+  // still the one the read was issued under, and only onto that order. The
+  // generation stays (this is the same selection, its facts re-read) and the
+  // cart, its skipped lines and the reference are untouched.
+  restampOrderFacts: (seq, orderId, facts) => {
+    const state = get();
+    const current = state.selectedExternalOrder;
+    if (state.selectionSeq !== seq || current === null || current.id !== orderId) return false;
+    set({
+      selectedExternalOrder: {
+        ...current,
+        ...(facts.status !== undefined ? { status: facts.status } : {}),
+        ...(facts.nativeStatus !== undefined ? { nativeStatus: facts.nativeStatus } : {}),
+        deduction: facts.deduction,
+      },
+    });
+    return true;
+  },
+
   // Computed values
   getTotalItems: () => {
     const state = get();

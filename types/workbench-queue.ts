@@ -31,7 +31,7 @@ export type QueueRow = {
   /** Lines and units with quantity - fulfilledQty > 0. */
   lineCount: number;
   unitCount: number;
-  /** Unmapped lines, links with a null internal product, and bundle lines (G1-21). */
+  /** Unmapped lines, links with a null internal product, and bundle lines (G1-21), counted only while quantity - fulfilledQty > 0 (FR1 D3): the workbench cart's limitation, not the tracking fact `untrackedLines`. */
   undeductibleLineCount: number;
   /** 'not-eligible' when the status is not paid; else none -> to-pack, partly -> partly, unknown -> unknown, full -> done. */
   bucket: QueueBucket | 'not-eligible';

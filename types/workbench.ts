@@ -35,12 +35,17 @@ export interface SelectedExternalOrder {
   builtAtLocationId: number | null;
   builtCartCount: number;
   // Facelift F3 S1 (plan M2-1): what the build read about the order, captured
-  // at the open and again at every rebuild, for the status gates and the
-  // completion dialog's acknowledgements. `status` is the internal status and
-  // `storeName` the integration's name, both from the detail read; `deduction`
-  // is the queue's answer for this order, or the unknown deduction when that
-  // read failed (never "nothing deducted"). Optional: a build that read none
-  // of them still type-checks, and an absent deduction is not a clear one.
+  // at the open and again at every rebuild, and re-read when the completion
+  // dialog opens (FR1 B1, `restampOrderFacts`), for the status gates and the
+  // dialog's acknowledgements. `status` is the internal status and `storeName`
+  // the integration's name, both from the detail read; `deduction` is the
+  // queue's answer for this order, or the unknown deduction when that read
+  // failed (never "nothing deducted"). Optional, and an ABSENT status or
+  // deduction means NO GATE (FR1 CR1-5): `orderGates` reads a missing status
+  // as ok and a missing deduction as nothing to acknowledge. Only selections
+  // seeded before F3 S1 lack them; both production callers
+  // (`selectExternalOrder` from the open and from the rebuild) always pass
+  // them, the unknown deduction included.
   status?: string;
   nativeStatus?: string | null;
   storeName?: string;
@@ -134,6 +139,17 @@ export interface WorkbenchState {
   // mode, and returns the new generation the open's reads are scoped to. The
   // cart is NOT cleared: the build that lands replaces it.
   beginOpen: () => number;
+  // Facelift F3 S1 FR1 (B1; SEC-2 = OC-4): the order's facts, re-read when the
+  // completion dialog opens, stamped onto the selected order. Guarded by the
+  // generation the read was issued under (`seq`) and the order's id: a stale
+  // answer does nothing and returns false. It is NOT a new selection (the
+  // generation stays) and it never rebuilds the cart. A fact left out keeps
+  // its value (a failed read re-stamps only the unknown deduction).
+  restampOrderFacts: (
+    seq: number,
+    orderId: string,
+    facts: { status?: string; nativeStatus?: string | null; deduction: OrderDeduction }
+  ) => boolean;
 
   // Computed values
   getTotalItems: () => number;

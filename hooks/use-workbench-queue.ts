@@ -25,6 +25,13 @@ import type { QueueAllReply, QueueListReply } from "@/types/workbench-queue";
  * (`invalidateInventoryCaches`).
  *
  * A reply that is not the queue's shape is an error, never an empty list (I5).
+ *
+ * F3 S1 FR1: each hook says when its read failed because the session ended
+ * (a 401 or a 403, OC-5: `sessionEnded`), so the list can say so instead of a
+ * "couldn't refresh" that no retry will fix; and it hands over `isPending` and
+ * `fetchStatus`, so a read that is paused (offline) or still pending never
+ * leaves a blank region (CR1-6). Show all does not refetch on focus (OC-8):
+ * a refocus would re-read every page loaded, from the first.
  */
 
 const QUEUE_POLL_MS = 30_000;
@@ -81,11 +88,29 @@ function isAllReply(x: unknown): x is QueueAllReply {
   );
 }
 
+/**
+ * VERBATIM (F3 S1 FR1, OC-5): a read refused with a 401 or a 403. The list says
+ * it in place of the stale line (or of the failed one), and the page says it
+ * as the open error when the order's detail read is refused the same way, with
+ * no Retry: nothing works again until a new sign-in. It lives here, beside the
+ * fact it names, so the page and the list read one spelling.
+ */
+export const SESSION_ENDED_SENTENCE = "Your session has ended. Sign in again to continue.";
+
+/** The read was refused because the session is gone (401) or not approved (403). */
+export class QueueSessionEndedError extends Error {
+  constructor(status: number) {
+    super(`The queue answered ${status}`);
+    this.name = "QueueSessionEndedError";
+  }
+}
+
 async function readQueue<T>(params: URLSearchParams, isReply: (x: unknown) => x is T): Promise<T> {
   const res = await fetch(`/api/workbench/queue?${params.toString()}`, {
     cache: "no-store",
     signal: timeoutSignal(QUEUE_READ_TIMEOUT_MS),
   });
+  if (res.status === 401 || res.status === 403) throw new QueueSessionEndedError(res.status);
   if (!res.ok) throw new Error(`The queue answered ${res.status}`);
   const body: unknown = await res.json();
   if (!isReply(body)) throw new Error("The queue's reply is not a queue reply");
@@ -122,8 +147,11 @@ export function useWorkbenchQueue({ view, enabled }: { view: ListView; enabled: 
   return {
     data: query.data,
     isLoading: query.isLoading,
+    isPending: query.isPending,
     isError: query.isError,
     isFetching: query.isFetching,
+    fetchStatus: query.fetchStatus,
+    sessionEnded: query.isError && query.error instanceof QueueSessionEndedError,
     refetch: query.refetch,
   };
 }
@@ -141,14 +169,19 @@ export function useWorkbenchQueueAll({ search, enabled }: { search: string; enab
     getNextPageParam: (last) => (last.hasMore && last.nextCursor ? last.nextCursor : undefined),
     enabled,
     staleTime: QUEUE_STALE_MS,
-    refetchOnWindowFocus: true,
+    // OC-8: an infinite query refetches EVERY loaded page on a refetch, so a
+    // refocus would re-read them all. Show all is read on demand only.
+    refetchOnWindowFocus: false,
     retry: false,
   });
   return {
     data: query.data,
     isLoading: query.isLoading,
+    isPending: query.isPending,
     isError: query.isError,
     isFetching: query.isFetching,
+    fetchStatus: query.fetchStatus,
+    sessionEnded: query.isError && query.error instanceof QueueSessionEndedError,
     refetch: query.refetch,
     fetchNextPage: query.fetchNextPage,
     hasNextPage: query.hasNextPage,
