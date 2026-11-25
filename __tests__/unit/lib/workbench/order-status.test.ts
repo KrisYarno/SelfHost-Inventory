@@ -50,7 +50,7 @@ describe("statusWord — every row of the table", () => {
     ["completed", "Completed in Woo"],
     ["on-hold", "On hold"],
     ["pending", "Pending payment"],
-    ["checkout-draft", "Draft"],
+    ["checkout-draft", "Checkout draft"],
     ["ldsp-queued", "Queued"],
     ["ready-pickup", "Ready for pickup"],
     ["out-delivery", "Out for delivery"],

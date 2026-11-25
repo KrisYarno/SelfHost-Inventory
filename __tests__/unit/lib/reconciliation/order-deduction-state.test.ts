@@ -475,6 +475,18 @@ describe("orderDeductionState — the plan's cases", () => {
     expect(result.orderedUnits).toBe(3);
   });
 
+  it("[FD4-1 accepted residual] a WPC order whose child holds FEWER units than the app's expansion reads by the SUM: partly, owed (fails toward not done)", () => {
+    // The parent {X x2} is an isBundle link (expands to X 2); the customer's
+    // WPC child line holds X 1 and was packed. direct 1 < bundled 2 reads as
+    // "no children stored", so the sides sum: ordered 3, taken 1.
+    const items = itemsOf([line(11, 2, 0, true), line(11, 1, 1)], { bundleLines: 1 });
+    const result = orderDeductionState(matched(items, [out(11, 1)]), items, factsOf(1));
+    expect(result.state).toBe("partly");
+    expect(result.reasons).toEqual(["owed"]);
+    expect(result.orderedUnits).toBe(3);
+    expect(result.takenUnits).toBe(1);
+  });
+
   describe("[FR4 QA-1] an admin-made bundle mapping (a kit, no child lines) plus a separate part line", () => {
     // The mass-map screen can bundle-map any product, so a kit is not always a
     // WPC parent. KIT: one kit of A x3, which items.ts expands to A 3 (its

@@ -123,7 +123,7 @@ const STATUS_WORDS: ReadonlyMap<string, string> = new Map([
   ['completed', 'Completed in Woo'],
   ['on-hold', 'On hold'],
   ['pending', 'Pending payment'],
-  ['checkout-draft', 'Draft'],
+  ['checkout-draft', 'Checkout draft'], // FD4-3: distinct from an unruled native 'draft' ("Draft")
   ['ldsp-queued', 'Queued'],
   ['ready-pickup', 'Ready for pickup'],
   ['out-delivery', 'Out for delivery'],

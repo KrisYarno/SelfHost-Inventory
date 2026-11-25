@@ -32,14 +32,25 @@
  * parent: the mass-map screen can bundle-map any product, so a kit with no
  * child lines can sit beside a separate line for one of its parts. Per product
  * `p`, with direct(p) and bundled(p) the two sides' sums:
- *   - direct(p) < bundled(p): the children are not stored as lines, so it is
- *     not the WPC shape, and the two sides are two purchases: the SUM, for the
- *     ordered and the fulfilled units alike;
- *   - direct(p) >= bundled(p): the WPC shape (children present, maybe with a
- *     standalone extra): the MAX, as above.
- * The accepted residual, pinned: order items carry no parent link, so a kit
- * beside a separate line of at least the kit's own units of a part reads as
- * the WPC shape, by the max, and can read done while the kit is unpacked.
+ *   - direct(p) < bundled(p): READ AS no child lines stored, so not the WPC
+ *     shape, and the two sides as two purchases: the SUM, for the ordered and
+ *     the fulfilled units alike;
+ *   - direct(p) >= bundled(p): READ AS the WPC shape (children present, maybe
+ *     with a standalone extra): the MAX, as above.
+ * The trigger is a HEURISTIC, not a fact (FD4-1): order items carry no parent
+ * link, and bundled(p) comes from the app's composition, not WPC's. Two
+ * accepted residuals, both pinned:
+ *   - a real WPC order whose child line holds FEWER units of a part than the
+ *     app's expansion (a customer-lowered optional part; an app composition
+ *     that differs from WPC's) reads by the SUM: ordered too high, so it stays
+ *     `partly` instead of `full`. That fails toward "not done", but leaves the
+ *     WPC parent's "fulfil via Order Details" line in reach (the registered
+ *     QA-2 hazard). Measured 2026-11-24 on the dev copy: 0 of 161 WPC part
+ *     pairs; the S1 runbook counts it on prod.
+ *   - a kit beside a separate line of a part whose units EQUAL the kit's
+ *     expansion reads as the WPC shape, by the max, and can read done while
+ *     EITHER side is unpacked; above the kit's units, the kit side alone can
+ *     hide (FD4-2). The runbook counts non-WPC bundle items on prod.
  *
  * WHAT COUNTS AS "SOMETHING WAS DEDUCTED" (F3 S1 FR1, SEC-1; reverses R2-4):
  *   - any fulfilled unit on ANY stored line, unmapped lines included
