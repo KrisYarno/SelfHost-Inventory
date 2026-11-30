@@ -10,6 +10,14 @@
  * The status and acknowledgement sentences stay in `order-status.ts`, and the
  * skipped-line strings in `skipped-lines.ts`: each next to the rule it words.
  *
+ * EVERY STRING HERE HAS ONE FIELD THAT SHOWS IT (spec §15.7; plan A3). The
+ * table in `__tests__/unit/components/workbench-to-pack-gating.test.tsx` names
+ * that field for each string, and pins that a null or absent field never shows
+ * it: "N still to pack" is `deduction.owedUnits`, "N units" is
+ * `deduction.orderedUnits` (shown only while `untrackedLines` is 0, plan FV-2),
+ * "N items not set up" is `deduction.untrackedLines`, the row note's figure is
+ * `elsewhereByProduct[p]` and its instruction the line's `neededQuantity`.
+ *
  * Pure: no React, no Next, no Prisma, no imports. The client imports it.
  */
 
@@ -27,3 +35,168 @@ export const QUEUE_DEFINITIONS = Object.freeze({
   unknown:
     "The app couldn't work out what was taken out for these orders. Check each one before packing, and tell an admin.",
 });
+
+// ---------------------------------------------------------------------------
+// The list's fixed words (§15.1, §15.3; plan A4, F8)
+// ---------------------------------------------------------------------------
+
+/** §15.2 "Empty". */
+export const EMPTY_TO_PACK = 'Nothing to pack from the last 7 days';
+
+/** The three folds, in screen order (§15.1). Each label carries its count: "Partly done (3)". */
+export const FOLD_LABELS = Object.freeze({
+  unknown: "Couldn't check",
+  partly: 'Partly done',
+  older: 'Older than a week',
+});
+
+/** §15.1: "Show all orders" becomes "Find any order"; its way back is unchanged. */
+export const FIND_ANY_ORDER = 'Find any order';
+export const BACK_TO_TO_PACK = 'Back to To pack';
+
+/** §15.3 line 1: the row's action word (it said "Select"). */
+export const OPEN_WORD = 'Open';
+
+/** §15.2 "Strip": the sibling control on Partly done and Couldn't check rows. */
+export const STRIP_LABEL = 'Why is this here?';
+
+/** The list pill for an unknown row, and the banner pill for an unknown deduction. */
+export const COULDNT_CHECK = "Couldn't check";
+
+/** §15.2 "Partly row, owedUnits absent": an S1 server, or rollback skew. Always true of partly. */
+export const SOME_TAKEN_OUT = 'Some taken out';
+
+/**
+ * The banner pill for `elsewhereUnits > 0` (§15.2 "Already taken out", refined
+ * by plan F8 / G2-9 to the truthful "some"; Kris is told). NEVER on a list row.
+ */
+export const SOME_ALREADY_TAKEN_OUT = 'Some already taken out';
+
+/**
+ * Find any order's answer words (§15.1; plan A4). One per row: from the
+ * server's `deductionWord`, or, for a row that is not eligible, from
+ * `orderGate` (`ANSWER_WORD_FOR_GATE`).
+ */
+export const ANSWER_WORDS = Object.freeze({
+  deducted: 'Done',
+  partly: 'Partly done',
+  'not-deducted': 'Nothing taken out',
+  unknown: "Couldn't check",
+});
+
+/** Appended to "Nothing taken out" when the order predates order linking (`beforeLinking`). */
+export const BEFORE_LINKING = ' (before order linking)';
+
+/** A not-eligible row's answer word, by its `orderGate` (an `ok` gate has none: the status word speaks). */
+export const ANSWER_WORD_FOR_GATE = Object.freeze({
+  cancelled: 'Cancelled',
+  unpaid: 'Not paid',
+  'unknown-status': 'Check in Woo',
+});
+
+// ---------------------------------------------------------------------------
+// Counted phrases (plan F8 plurals)
+// ---------------------------------------------------------------------------
+
+/** "1 unit", "2 units": line 2's figure, `deduction.orderedUnits`. */
+export function unitsText(n: number): string {
+  return `${n} ${n === 1 ? 'unit' : 'units'}`;
+}
+
+/** "1 item not set up", "2 items not set up": the pill, and the partly line's tail. */
+export function itemsNotSetUp(n: number): string {
+  return `${n} ${n === 1 ? 'item' : 'items'} not set up`;
+}
+
+// ---------------------------------------------------------------------------
+// The owed figure (plan F6, REV 2.1 FV-1)
+// ---------------------------------------------------------------------------
+
+function isRecord(x: unknown): x is Record<string, unknown> {
+  return typeof x === 'object' && x !== null && !Array.isArray(x);
+}
+
+/**
+ * THE CLIENT'S ONLY READER of `deduction.owedUnits` (FV-1). The wire type says
+ * it is always there, because this server always sends it; an S1 server
+ * (rollback skew) does not, so it is narrowed here at runtime:
+ *   - a count (a non-negative safe integer): the figure;
+ *   - null: the owner could not say (an unknown deduction);
+ *   - undefined: ABSENT (an S1 server), or not a count at all.
+ * The figure is read, never computed: `orderDeductionState` is its one owner,
+ * and the source scan (`queue-source-scans.test.ts`, FV-5) flags arithmetic.
+ */
+export function owedOf(deduction: unknown): number | null | undefined {
+  if (!isRecord(deduction)) return undefined;
+  const owed = deduction.owedUnits;
+  if (owed === null) return null;
+  if (typeof owed === 'number' && Number.isSafeInteger(owed) && owed >= 0) return owed;
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// The Partly done row's line (plan A3, F8 precedence)
+// ---------------------------------------------------------------------------
+
+/** What the partly line reads: the deduction's reasons, its untracked count and (via `owedOf`) its owed figure. */
+type PartlyLineInput = { reasons: readonly string[]; untrackedLines: number };
+
+/**
+ * The partly line, and whether it already names the items not set up (then
+ * the row's "N items not set up" pill is suppressed: one fact, said once).
+ *
+ * Precedence (plan F8):
+ *   1. `owedOf` undefined or null (an S1 server): "Some taken out", whatever the reasons;
+ *   2. `owed` with untracked lines: "Some taken out · N still to pack · K item(s) not set up";
+ *   3. `owed`: "Some taken out · N still to pack";
+ *   4. untracked only: "Everything the app can count is out. K item(s) isn't/aren't set up, ...".
+ * A partly deduction always has a reason (the owner's rule); one with neither
+ * reads "Some taken out", which is always true of partly.
+ */
+export function describePartly(deduction: PartlyLineInput): { line: string; namesUntracked: boolean } {
+  const owed = owedOf(deduction);
+  if (owed === undefined || owed === null) return { line: SOME_TAKEN_OUT, namesUntracked: false };
+  const owing = deduction.reasons.includes('owed');
+  const untracked = deduction.untrackedLines;
+  if (owing && untracked > 0) {
+    return { line: `${SOME_TAKEN_OUT} · ${owed} still to pack · ${itemsNotSetUp(untracked)}`, namesUntracked: true };
+  }
+  if (owing) return { line: `${SOME_TAKEN_OUT} · ${owed} still to pack`, namesUntracked: false };
+  if (deduction.reasons.includes('untracked-lines') && untracked > 0) {
+    const items = untracked === 1 ? "1 item isn't set up" : `${untracked} items aren't set up`;
+    return {
+      line: `Everything the app can count is out. ${items}, so the app can't tell if this order is finished.`,
+      namesUntracked: true,
+    };
+  }
+  return { line: SOME_TAKEN_OUT, namesUntracked: false };
+}
+
+/** The partly row's line (plan A3): `describePartly`'s text. */
+export function partlyLine(deduction: PartlyLineInput): string {
+  return describePartly(deduction).line;
+}
+
+// ---------------------------------------------------------------------------
+// The opened order's cart row note (plan A5, F2, F3)
+// ---------------------------------------------------------------------------
+
+/**
+ * One store-order cart row's note, from the stamped `elsewhereByProduct[p]`
+ * (`covered`, the units already covered for this order) and the line's target
+ * `M = max(0, neededQuantity − covered)` (`target`, null when M is not defined
+ * for this row: the product sits on more than one store-order line, the order
+ * has a bundle line, or the line has no `neededQuantity`).
+ *
+ * The instruction shows only while the cart holds more than M (F3 (c)):
+ *   - M ≥ 1: "N already covered for this order · lower this to M";
+ *   - M = 0: "N already covered for this order · remove it from this cart"
+ *     (plan F3's completion of §15.2's "lower or remove"; Kris is told);
+ *   - otherwise: "N already covered for this order".
+ * Display only: the cart's quantities never change here (S3).
+ */
+export function cartRowNote(covered: number, target: number | null, cartQuantity: number): string {
+  const plain = `${covered} already covered for this order`;
+  if (target === null || cartQuantity <= target) return plain;
+  return target === 0 ? `${plain} · remove it from this cart` : `${plain} · lower this to ${target}`;
+}

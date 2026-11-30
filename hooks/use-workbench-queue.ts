@@ -32,6 +32,16 @@ import type { QueueAllReply, QueueListReply } from "@/types/workbench-queue";
  * `fetchStatus`, so a read that is paused (offline) or still pending never
  * leaves a blank region (CR1-6). Show all does not refetch on focus (OC-8):
  * a refocus would re-read every page loaded, from the first.
+ *
+ * F3 S1R-a (plan A2, F6, REV 2.1 FV-1): the wire gained `counts.unknown`,
+ * `definitions.unknown` and each row's `deduction.owedUnits`. The types say
+ * they are always there, because this server always sends them; an S1 server
+ * (rollback skew) sends none of them, and its reply is still a reply. So the
+ * guards below accept each one ABSENT, or as its own shape (a count; a string;
+ * a count or null), and reject any other value; the list reads them with a
+ * fallback (`owedOf`, the rows' own counts, the client's copy of the
+ * definition). `__tests__/fixtures/s1-guards-828b2fa.ts` holds the S1 guards,
+ * which an S1R reply must still pass (skew (a)).
  */
 
 const QUEUE_POLL_MS = 30_000;
@@ -47,7 +57,15 @@ function isRecord(x: unknown): x is Record<string, unknown> {
   return typeof x === "object" && x !== null && !Array.isArray(x);
 }
 
-/** Enough of a row to render it: the fields the list reads without a fallback. */
+function isCount(x: unknown): boolean {
+  return typeof x === "number" && Number.isSafeInteger(x) && x >= 0;
+}
+
+/**
+ * Enough of a row to render it: the fields the list reads without a fallback.
+ * F3 S1R-a: `deduction.owedUnits` is read with one (`owedOf`), so it may be
+ * absent (an S1 server); when present it is a count or null, as the owner says.
+ */
 function isRenderableRow(x: unknown): boolean {
   return (
     isRecord(x) &&
@@ -59,8 +77,19 @@ function isRenderableRow(x: unknown): boolean {
     typeof x.unitCount === "number" &&
     typeof x.undeductibleLineCount === "number" &&
     isRecord(x.deduction) &&
-    Array.isArray(x.deduction.reasons)
+    Array.isArray(x.deduction.reasons) &&
+    (x.deduction.owedUnits === undefined || x.deduction.owedUnits === null || isCount(x.deduction.owedUnits))
   );
+}
+
+/** F3 S1R-a: `counts.unknown` absent (an S1 server) or a count. */
+function isCounts(x: unknown): boolean {
+  return x === null || (isRecord(x) && (x.unknown === undefined || isCount(x.unknown)));
+}
+
+/** F3 S1R-a: `definitions.unknown` absent (an S1 server) or a string. */
+function isDefinitions(x: unknown): boolean {
+  return isRecord(x) && (x.unknown === undefined || typeof x.unknown === "string");
 }
 
 function isListReply(x: unknown): x is QueueListReply {
@@ -68,8 +97,8 @@ function isListReply(x: unknown): x is QueueListReply {
     isRecord(x) &&
     (x.scope === "ok" || x.scope === "no-memberships") &&
     typeof x.generatedAt === "string" &&
-    (x.counts === null || isRecord(x.counts)) &&
-    isRecord(x.definitions) &&
+    isCounts(x.counts) &&
+    isDefinitions(x.definitions) &&
     typeof x.truncated === "boolean" &&
     Array.isArray(x.orders) &&
     x.orders.every(isRenderableRow)

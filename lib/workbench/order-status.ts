@@ -58,12 +58,18 @@ const PAID_NATIVE_SET: ReadonlySet<string> = new Set(PAID_NATIVE);
 const CANCELLED_NATIVE_SET: ReadonlySet<string> = new Set(CANCELLED_NATIVE);
 const UNPAID_NATIVE_SET: ReadonlySet<string> = new Set(UNPAID_NATIVE);
 
-export const CANCELLED_SENTENCE = 'This order was cancelled in Woo: nothing to deduct.';
+/** VERBATIM (F3 S1R-a, spec §15.2 "Cancelled refusal"): the plain-word rule, "deduct" is "take out". */
+export const CANCELLED_SENTENCE = "This order was cancelled. There's nothing to take out.";
+/** VERBATIM (spec §15.2 "Unpaid acknowledgement", unchanged). */
 export const UNPAID_ACK = "This order isn't paid yet.";
 
-/** VERBATIM (F3 S1 FR4, QA-3): the acknowledgement for a native status with no rule, by its word. */
+/**
+ * VERBATIM (F3 S1 FR4, QA-3; F3 S1R-a, spec §15.2 "Unknown status
+ * acknowledgement"): the acknowledgement for a native status with no rule, by
+ * its word.
+ */
 export function unknownStatusAck(word: string): string {
-  return `Woo shows this order as "${word}", which isn't a status the workbench knows. Check the order in Woo before packing.`;
+  return `Woo shows this order as "${word}". Check it in Woo before packing.`;
 }
 
 /** The completion gate's answers. */

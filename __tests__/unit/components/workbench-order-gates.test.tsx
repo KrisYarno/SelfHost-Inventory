@@ -11,8 +11,8 @@
 //   |-------------------------|-----------------------------------|----------------------------------------|
 //   | cancelled (refunded,    | Complete disabled, the notice     | refuses: the sentence as an alert,     |
 //   |   failed, ...)          |   says CANCELLED_SENTENCE         |   Complete disabled                    |
-//   | fully deducted          | Complete disabled, "Already       | refuses, the same way                  |
-//   |                         |   deducted for this order."       |                                        |
+//   | fully deducted          | Complete disabled, "Done:         | refuses, the same way                  |
+//   |                         |   everything ... View only."      |                                        |
 //   | unpaid                  | unchanged                         | acknowledgement UNPAID_ACK             |
 //   | a native status with no | unchanged                         | acknowledgement naming the status      |
 //   |   rule (FR4, QA-3)      |                                   |   (never UNPAID_ACK)                   |
@@ -36,6 +36,12 @@
 // appeared since the open gates the completion; a stale answer does nothing; a
 // failed read asks for the "couldn't check" acknowledgement; taps given under
 // facts that then changed are void; a stopped order stays stopped across it.
+//
+// F3 S1R-a (spec §15.2, plan A5): the sentences take their plain words; the
+// conditions that show them are unchanged. The row note says what is already
+// covered, on the product's first store-order row, with "· lower this to M" or
+// "· remove it from this cart" where the line's target M is defined and the
+// cart holds more (the rule's own suite: workbench-row-notes.test.tsx).
 
 import * as React from "react";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
@@ -146,16 +152,17 @@ import { orderDeductionState } from "@/lib/reconciliation/order-deduction-state"
 // Copy (plan M3-4, verbatim)
 // ---------------------------------------------------------------------------
 
-const ALREADY_DEDUCTED = "Already deducted for this order.";
-// F3 S1 FR1 (A3): the copy names the substitute, which now raises it too.
-const ELSEWHERE_ACK =
-  "Some of this order was already deducted outside its order lines (a substitute, a manual cart, or Adjust).";
+// F3 S1R-a: spec §15.2, verbatim ("Full refusal", "Elsewhere acknowledgement",
+// "Band", "Unknown acknowledgement", "Unknown status acknowledgement").
+const ALREADY_DEDUCTED = "Done: everything for this order was taken out. View only.";
+const ELSEWHERE_ACK = "I checked the cart: it only holds what still needs to come out.";
 const ELSEWHERE_BAND =
-  "Some of this order was already deducted outside its order lines (a substitute, a manual cart, or Adjust). Check the box before packing.";
-const UNKNOWN_ACK = "Couldn't check what was already deducted for this order.";
+  "Some stock was already taken out for this order. The cart may still list it. Check each item before packing.";
+const UNKNOWN_ACK = "Couldn't check what was already taken out for this order.";
 // F3 S1 FR4 (QA-3), verbatim: a native status with no rule, by its word.
-const UNKNOWN_STATUS_ACK = (word: string) =>
-  `Woo shows this order as "${word}", which isn't a status the workbench knows. Check the order in Woo before packing.`;
+const UNKNOWN_STATUS_ACK = (word: string) => `Woo shows this order as "${word}". Check it in Woo before packing.`;
+/** F3 S1R-a: every row note starts so (spec §15.2 "Cart row note"). */
+const ANY_ROW_NOTE = /already covered for this order/;
 const COUNTER = (x: number, n: number) => `Confirm each before completing (${x} of ${n})`;
 
 // ---------------------------------------------------------------------------
@@ -325,7 +332,7 @@ describe("M3-4 — a cancelled order is view-only (refunded and failed are cance
 });
 
 describe("M3-4 (Kris round 3) — a fully deducted order is view-only", () => {
-  it("the page: Complete disabled, 'Already deducted for this order.'", () => {
+  it("the page: Complete disabled, 'Done: everything for this order was taken out. View only.'", () => {
     seed("processing", "processing", FULL);
     renderPage();
     expect(pageComplete()).toBeDisabled();
@@ -441,7 +448,7 @@ describe("FR4 (QA-3) — a native status with no rule asks for a check in Woo, n
     seed("pending", "on-hold", deduction());
     renderDialog();
     expect(screen.getByRole("checkbox", { name: UNPAID_ACK })).toBeInTheDocument();
-    expect(screen.queryByText(/isn't a status the workbench knows/)).toBeNull();
+    expect(screen.queryByText(/Check it in Woo before packing/)).toBeNull();
   });
 
   it("with units deducted elsewhere too: its own tap beside the elsewhere one ('0 of 2')", async () => {
@@ -468,7 +475,7 @@ describe("FR4 (QA-4) — a refused order shows no row notes: it is view-only, an
     // The store-order rows are still there to view...
     expect(useWorkbench.getState().orderItems.map((item) => item.product.id)).toEqual([501, 502]);
     // ...with no note and no band.
-    expect(screen.queryByText(/already deducted for this order elsewhere/)).toBeNull();
+    expect(screen.queryByText(ANY_ROW_NOTE)).toBeNull();
     expect(screen.queryByTestId("order-deduction-band")).toBeNull();
   });
 
@@ -476,13 +483,14 @@ describe("FR4 (QA-4) — a refused order shows no row notes: it is view-only, an
     seed("processing", "cancelled", deduction({ state: "partly", reasons: ["owed"], takenUnits: 2, ...NOTED }));
     renderPage();
     expect(screen.getByText(CANCELLED_SENTENCE)).toBeInTheDocument();
-    expect(screen.queryByText(/already deducted for this order elsewhere/)).toBeNull();
+    expect(screen.queryByText(ANY_ROW_NOTE)).toBeNull();
   });
 
   it("control: the same note on a partly order still shows, on its row", () => {
     seed("processing", "processing", deduction({ state: "partly", reasons: ["owed"], takenUnits: 2, ...NOTED }));
     renderPage();
-    const note = screen.getByText("2 already deducted for this order elsewhere");
+    // Two of the line's two units covered: M = 0, and the cart still holds 2.
+    const note = screen.getByText("2 already covered for this order · remove it from this cart");
     const row = note.closest("div.rounded-xl") as HTMLElement;
     expect(within(row).getByRole("heading", { name: "Widget 10mg" })).toBeInTheDocument();
     expect(screen.getByTestId("order-deduction-band")).toHaveTextContent(ELSEWHERE_BAND);
@@ -494,9 +502,10 @@ describe("M3-4 (G1-8) — units deducted elsewhere: the band, the row note and t
     seed("processing", "processing", ELSEWHERE);
     renderPage();
     expect(screen.getByTestId("order-deduction-band")).toHaveTextContent(ELSEWHERE_BAND);
-    expect(screen.getAllByText("1 already deducted for this order elsewhere")).toHaveLength(1);
+    // One of the line's two units covered: M = 1, and the cart holds 2.
+    expect(screen.getAllByText("1 already covered for this order · lower this to 1")).toHaveLength(1);
     // The note sits on product 501's row (Widget 10mg), and only there.
-    const row = screen.getByText("1 already deducted for this order elsewhere").closest("div.rounded-xl") as HTMLElement;
+    const row = screen.getByText("1 already covered for this order · lower this to 1").closest("div.rounded-xl") as HTMLElement;
     expect(within(row).getByRole("heading", { name: "Widget 10mg" })).toBeInTheDocument();
     // An acknowledgement is not a refusal: the page lets the dialog open.
     expect(pageComplete()).toBeEnabled();
@@ -508,7 +517,10 @@ describe("M3-4 (G1-8) — units deducted elsewhere: the band, the row note and t
       useWorkbench.getState().addItem(ROWS[0] as unknown as ProductWithQuantity, 1, "manual");
     });
     renderPage();
-    expect(screen.getAllByText("1 already deducted for this order elsewhere")).toHaveLength(1);
+    // The hand-added line is not a store-order line: still ONE note, and the
+    // product's ONE store-order line keeps its target.
+    expect(screen.getAllByText(ANY_ROW_NOTE)).toHaveLength(1);
+    expect(screen.getByText("1 already covered for this order · lower this to 1")).toBeInTheDocument();
   });
 
   it("the dialog, with ZERO skipped lines: the block renders, and Complete enables after the tap", async () => {
@@ -561,7 +573,8 @@ describe("FR1 (A3, CR1-1 + SEC-1) — substitutes and extras raise the elsewhere
     seed("processing", "processing", d);
     const page = renderPage();
     expect(screen.getByTestId("order-deduction-band")).toHaveTextContent(ELSEWHERE_BAND);
-    const note = screen.getByText("1 already deducted for this order elsewhere");
+    // The Gadget line's one unit is covered by the substitute: M = 0.
+    const note = screen.getByText("1 already covered for this order · remove it from this cart");
     const row = note.closest("div.rounded-xl") as HTMLElement;
     expect(within(row).getByRole("heading", { name: "Gadget 5mg" })).toBeInTheDocument();
     page.unmount();
@@ -577,7 +590,7 @@ describe("FR1 (A3, CR1-1 + SEC-1) — substitutes and extras raise the elsewhere
     seed("processing", "processing", d);
     const page = renderPage();
     expect(screen.getByTestId("order-deduction-band")).toHaveTextContent(ELSEWHERE_BAND);
-    expect(screen.queryByText(/already deducted for this order elsewhere/)).toBeNull();
+    expect(screen.queryByText(ANY_ROW_NOTE)).toBeNull();
     page.unmount();
 
     renderDialog();
@@ -651,7 +664,8 @@ describe("FR2 (FD1-1) — the substitute is itself an ORDERED product: the band,
     });
     const page = renderPage();
     expect(screen.getByTestId("order-deduction-band")).toHaveTextContent(ELSEWHERE_BAND);
-    const note = screen.getByText("2 already deducted for this order elsewhere");
+    // Both of the 5 mg line's units are credited: M = 0.
+    const note = screen.getByText("2 already covered for this order · remove it from this cart");
     const row = note.closest("div.rounded-xl") as HTMLElement;
     expect(within(row).getByRole("heading", { name: "Gadget 5mg" })).toBeInTheDocument();
     page.unmount();
@@ -700,7 +714,7 @@ describe("FR3 (FD2-1) — a hand-added extra of an ORDERED product past its orde
     });
     const page = renderPage();
     expect(screen.getByTestId("order-deduction-band")).toHaveTextContent(ELSEWHERE_BAND);
-    expect(screen.queryByText(/already deducted for this order elsewhere/)).toBeNull();
+    expect(screen.queryByText(ANY_ROW_NOTE)).toBeNull();
     // An acknowledgement is not a refusal: the page lets the dialog open.
     expect(pageComplete()).toBeEnabled();
     page.unmount();
@@ -717,7 +731,7 @@ describe("M3-4 (G1-3) — the deduction could not be checked: the band and the a
     seed("processing", "processing", UNKNOWN_DEDUCTION("read-failed"));
     renderPage();
     expect(screen.getByTestId("order-deduction-band")).toHaveTextContent(UNKNOWN_ACK);
-    expect(screen.queryByText(/already deducted for this order elsewhere/)).toBeNull();
+    expect(screen.queryByText(ANY_ROW_NOTE)).toBeNull();
     expect(pageComplete()).toBeEnabled();
   });
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { OrderItemComponent } from "./order-item";
+import { OrderItemComponent, type CartRowNote } from "./order-item";
 import { useWorkbench } from "@/hooks/use-workbench";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { toneClasses } from "@/components/ui/tone-classes";
@@ -12,8 +12,9 @@ import {
   unknownStatusAck,
   type OrderGate,
 } from "@/lib/workbench/order-status";
+import { classifySkippedLine } from "@/lib/workbench/skipped-lines";
 import { cn } from "@/lib/utils";
-import type { SelectedExternalOrder } from "@/types/workbench";
+import type { OrderItem, SelectedExternalOrder, UnmappedExternalItem } from "@/types/workbench";
 import { ShoppingCart } from "lucide-react";
 
 // ---------------------------------------------------------------------------
@@ -26,20 +27,27 @@ import { ShoppingCart } from "lucide-react";
 // `lib/workbench/order-status.ts`'s; nothing here re-spells one.
 // ---------------------------------------------------------------------------
 
-/** VERBATIM (plan M3-4; Kris round 3): a fully deducted order is view-only. */
-const ALREADY_DEDUCTED_SENTENCE = "Already deducted for this order.";
+// F3 S1R-a (spec §15.2, plan A5): the plain-word strings. "Deduct" is "take
+// out of stock"; the conditions that show each one are S1's, unchanged.
+
+/** VERBATIM (spec §15.2 "Full refusal"; Kris round 3): a fully deducted order is view-only. */
+const ALREADY_DEDUCTED_SENTENCE = "Done: everything for this order was taken out. View only.";
 /**
- * VERBATIM (plan M3-4; F3 S1 FR1 A3): the dialog's acknowledgement for units
- * deducted elsewhere. From FR1 it raises on a substitute or an extra product
- * too (`elsewhereUnits` counts every unit of a product the order did not
- * name), so the copy names the substitute first.
+ * VERBATIM (spec §15.2 "Elsewhere acknowledgement"): the dialog's
+ * acknowledgement for units taken out for this order outside its lines (a
+ * substitute, an extra product, a manual cart, an Adjust: F3 S1 FR1 A3). The
+ * packer confirms what the band asked them to check.
  */
-const ELSEWHERE_ACK =
-  "Some of this order was already deducted outside its order lines (a substitute, a manual cart, or Adjust).";
-/** VERBATIM (plan M3-4; FR1 A3): the cart's band for the same fact. */
-const ELSEWHERE_BAND = `${ELSEWHERE_ACK} Check the box before packing.`;
-/** VERBATIM (plan M3-4): the deduction read failed, or the matcher refused the order. */
-const UNKNOWN_DEDUCTION_ACK = "Couldn't check what was already deducted for this order.";
+const ELSEWHERE_ACK = "I checked the cart: it only holds what still needs to come out.";
+/** VERBATIM (spec §15.2 "Band"): the cart's one fixed sentence for the same fact. */
+const ELSEWHERE_BAND =
+  "Some stock was already taken out for this order. The cart may still list it. Check each item before packing.";
+/**
+ * VERBATIM (spec §15.2 "Unknown acknowledgement"): the deduction read failed,
+ * or the matcher refused the order. It is the band's sentence too (plan F7:
+ * the read-failed string and its Retry are S1R-b's).
+ */
+const UNKNOWN_DEDUCTION_ACK = "Couldn't check what was already taken out for this order.";
 
 type OrderAcknowledgement = {
   key: "unpaid" | "unknown-status" | "elsewhere" | "unknown";
@@ -102,12 +110,60 @@ interface OrderListProps {
   readOnly?: boolean;
 }
 
+/**
+ * F3 S1R-a (spec §15.5; plan A5, F2, F3, FV-4, FV-7): each store-order cart
+ * line's note, keyed by its `fulfillmentItemId`.
+ *
+ *   - The note goes on the FIRST store-order cart line of each product only
+ *     (PX-3), when `elsewhereByProduct[p] > 0` (the units already covered).
+ *   - Its target M is defined only when (a) the product has exactly one
+ *     store-order cart line, (b) the order has NO `bundle`-class skipped line
+ *     (the kit-sum shape, G2-4; FV-7 (a): conservative on WPC orders too), and
+ *     the line carries `neededQuantity` (F2; a line without it gets the plain
+ *     note). Then M = max(0, neededQuantity − covered). The instruction shows
+ *     when the cart holds more than M (the row decides, `cartRowNote`), and
+ *     the row's shortfall line is measured against M (FV-4).
+ *
+ * `neededQuantity` is the build's, `elsewhereByProduct` the latest stamp's
+ * (F2 mixed ages): a re-stamp that raises the covered units moves the note
+ * with it. Display only; the cart's quantities never change here (S3).
+ */
+export function cartRowNotes(
+  orderItems: readonly OrderItem[],
+  elsewhereByProduct: Record<number, number> | null,
+  skippedLines: readonly UnmappedExternalItem[]
+): Map<string, CartRowNote> {
+  const notes = new Map<string, CartRowNote>();
+  if (!elsewhereByProduct) return notes;
+  const storeLines = orderItems.filter((item) => item.source === "wc-order" && item.fulfillmentItemId !== undefined);
+  const linesOf = new Map<number, number>();
+  for (const item of storeLines) linesOf.set(item.product.id, (linesOf.get(item.product.id) ?? 0) + 1);
+  const bundlePresent = skippedLines.some((line) => classifySkippedLine(line) === "bundle");
+  const noted = new Set<number>();
+  for (const item of storeLines) {
+    const productId = item.product.id;
+    if (noted.has(productId)) continue;
+    noted.add(productId);
+    const covered = elsewhereByProduct[productId] ?? 0;
+    if (!(covered > 0)) continue;
+    const targetDefined = linesOf.get(productId) === 1 && !bundlePresent && item.neededQuantity !== undefined;
+    notes.set(item.fulfillmentItemId as string, {
+      covered,
+      target: targetDefined ? Math.max(0, (item.neededQuantity as number) - covered) : null,
+    });
+  }
+  return notes;
+}
+
 export function OrderList({ readOnly = false }: OrderListProps = {}) {
-  const { orderItems, updateItemQuantity, removeItem, getTotalQuantity, selectedExternalOrder } = useWorkbench();
+  const { orderItems, updateItemQuantity, removeItem, getTotalQuantity, selectedExternalOrder, unmappedExternalItems } =
+    useWorkbench();
   // F3 S1 (plan M3-4): the store order's band, in the cart on both layouts,
-  // and the units of each product already deducted for this order outside its
-  // lines, for the store-order rows' own note (none on a refused order, FR4).
+  // and the units of each product already taken out for this order outside
+  // its lines, for the store-order rows' own note (none on a refused order,
+  // FR4). F3 S1R-a: the note's rule is `cartRowNotes`.
   const { band, rowNotes: elsewhereByProduct } = orderGates(selectedExternalOrder);
+  const notes = cartRowNotes(orderItems, elsewhereByProduct, unmappedExternalItems);
   const bandLine = band ? (
     <p data-testid="order-deduction-band" className={cn("mx-4 mt-3 rounded-lg px-3 py-2 text-xs", toneClasses.warning)}>
       {band}
@@ -157,9 +213,7 @@ export function OrderList({ readOnly = false }: OrderListProps = {}) {
               key={item.fulfillmentItemId ?? `manual-${item.product.id}`}
               item={item}
               readOnly={readOnly}
-              elsewhereUnits={
-                item.source === "wc-order" ? (elsewhereByProduct?.[item.product.id] ?? undefined) : undefined
-              }
+              note={item.fulfillmentItemId !== undefined ? notes.get(item.fulfillmentItemId) : undefined}
               onUpdateQuantity={(quantity) =>
                 updateItemQuantity(item.product.id, quantity, item.fulfillmentItemId)
               }

@@ -10,7 +10,25 @@ import { StoreBadge } from "@/components/orders/store-badge";
 import { useDebounce } from "@/hooks/use-debounce";
 import { SESSION_ENDED_SENTENCE, useWorkbenchQueue, useWorkbenchQueueAll } from "@/hooks/use-workbench-queue";
 import { noLocationSentence, type LocationListState } from "@/lib/locations/no-location-sentence";
-import { statusWord } from "@/lib/workbench/order-status";
+import { orderGate, statusWord } from "@/lib/workbench/order-status";
+import {
+  ANSWER_WORDS,
+  ANSWER_WORD_FOR_GATE,
+  BACK_TO_TO_PACK,
+  BEFORE_LINKING,
+  COULDNT_CHECK,
+  EMPTY_TO_PACK,
+  FIND_ANY_ORDER,
+  FOLD_LABELS,
+  OPEN_WORD,
+  QUEUE_DEFINITIONS,
+  SOME_ALREADY_TAKEN_OUT,
+  STRIP_LABEL,
+  describePartly,
+  itemsNotSetUp,
+  unitsText,
+} from "@/lib/workbench/to-pack-copy";
+import { orderGates } from "@/components/workbench/order-list";
 import { cn } from "@/lib/utils";
 import type { SelectedExternalOrder } from "@/types/workbench";
 import type { DeductionWord, QueueListReply, QueueRow } from "@/types/workbench-queue";
@@ -27,6 +45,23 @@ import type { DeductionWord, QueueListReply, QueueRow } from "@/types/workbench-
  * A tap names the order (`onOrderSelected(id, number)`); the page opens it.
  * While an order is selected, its banner REPLACES the list, as before: there
  * is no tap on a selected order and no new way to drop a cart (G1-10).
+ *
+ * F3 S1R-a (spec §15.1 to §15.5; plan A3, A4, F6, F8, REV 2.1 FV-2): plain
+ * words (`lib/workbench/to-pack-copy.ts`), and the structure Kris approved:
+ *   - three folds below the main list, each with its definition visible
+ *     without expanding: Couldn't check (only when it has rows; never in
+ *     Partly done), Partly done, Older than a week;
+ *   - a row is "#N · customer · Open", then the store · "N units" · the age,
+ *     a Partly done row's line, and at most ONE pill ("Couldn't check" >
+ *     "N items not set up"; never "Already taken out" on a list row);
+ *   - Partly done and Couldn't check rows carry a sibling "Why is this here?"
+ *     strip, never nested in the row's button, so one tap still opens any row;
+ *   - "Show all orders" is "Find any order", one answer word per row;
+ *   - the open-order banner carries one pill from the stamped deduction.
+ * Every figure has one field that shows it, and a null or absent field never
+ * shows its string (the gating table pins it). An S1 server's reply (rollback
+ * skew: no `counts.unknown`, no `definitions.unknown`, no `owedUnits`) renders
+ * with the client's own definition, counts from the rows and "Some taken out".
  */
 
 interface ToPackListProps {
@@ -64,21 +99,20 @@ const STOCK_FAILED_SENTENCE = "Stock couldn't be loaded — try again shortly.";
 const QUEUE_FAILED_SENTENCE = "Couldn't load the queue";
 const NO_MEMBERSHIPS_SENTENCE = "You aren't a member of any store yet. Ask an admin to add you.";
 const TRUNCATED_SENTENCE = "Showing the newest 1,000 orders; counts are at least these numbers";
-const UNKNOWN_DEDUCTION_SENTENCE = "Couldn't check what was deducted for this order";
 /** VERBATIM (F3 S1 FR1, CR1-6): a read with nothing to show is paused (offline). */
 const WAITING_SENTENCE = "Waiting for a connection…";
 
-const DEDUCTION_WORD_TEXT: Readonly<Record<Exclude<DeductionWord, "not-eligible">, string>> = {
-  deducted: "Deducted",
-  partly: "Partly deducted",
-  "not-deducted": "Not deducted",
-  unknown: "Couldn't check",
-};
-const DEDUCTION_WORD_TONE: Readonly<Record<Exclude<DeductionWord, "not-eligible">, string>> = {
+/** Find any order's answer words, toned (F3 S1R-a; the words are `to-pack-copy.ts`'s). */
+const ANSWER_WORD_TONE: Readonly<Record<Exclude<DeductionWord, "not-eligible">, string>> = {
   deducted: toneClasses.positive,
   partly: toneClasses.warning,
   "not-deducted": toneClasses.neutral,
   unknown: toneClasses.warning,
+};
+const GATE_WORD_TONE: Readonly<Record<keyof typeof ANSWER_WORD_FOR_GATE, string>> = {
+  cancelled: toneClasses.neutral,
+  unpaid: toneClasses.warning,
+  "unknown-status": toneClasses.warning,
 };
 
 /** The route's own bound on `search` (`QUEUE_SEARCH_MAX`, server-side; a longer one is a 400). */
@@ -88,12 +122,11 @@ const SEARCH_MAX = 100;
 // Helpers
 // ---------------------------------------------------------------------------
 
-const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
-
 /**
- * How long ago an order was placed, in the row's short form: under a minute
- * (or in the future, a clock skew) "just now", then "N m", "N h", "N d". A date
- * that does not parse says nothing rather than a guess.
+ * How long ago an order was placed (F3 S1R-a, plan F8): under a minute (or in
+ * the future, a clock skew) "just now", then "N min ago", "N h ago", "1 day
+ * ago", "N days ago". A date that does not parse says nothing rather than a
+ * guess.
  */
 export function formatAge(createdAt: string, now: Date): string {
   const placed = Date.parse(createdAt);
@@ -101,10 +134,11 @@ export function formatAge(createdAt: string, now: Date): string {
   const ms = now.getTime() - placed;
   if (ms < 60_000) return "just now";
   const minutes = Math.floor(ms / 60_000);
-  if (minutes < 60) return `${minutes} m`;
+  if (minutes < 60) return `${minutes} min ago`;
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours} h`;
-  return `${Math.floor(hours / 24)} d`;
+  if (hours < 24) return `${hours} h ago`;
+  const days = Math.floor(hours / 24);
+  return days === 1 ? "1 day ago" : `${days} days ago`;
 }
 
 /** "Queue as of HH:MM · couldn't refresh": a refresh failed over rows already on screen. */
@@ -115,7 +149,72 @@ function staleSentence(generatedAt: string): string {
 
 const matchesSearch = (row: QueueRow, q: string) => row.orderNumber.toLowerCase().includes(q.toLowerCase());
 
-type RowVariant = "to-pack" | "partly" | "all";
+/** A non-negative safe integer: the only figure a row prints. */
+const isCount = (x: unknown): x is number => typeof x === "number" && Number.isSafeInteger(x) && x >= 0;
+
+/**
+ * Which list a row is in (plan A4): the main To pack list, the Older fold,
+ * the Partly done fold, the Couldn't check fold, or Find any order.
+ */
+type RowVariant = "to-pack" | "older" | "partly" | "unknown" | "all";
+
+/**
+ * Whether a row prints its status word (plan F8, REV 2.1 Leftovers). The word
+ * is news only where it is not the ordinary one: To pack, Partly done and
+ * Couldn't check hide "Processing" and "Completed in Woo"; Older hides only
+ * "Processing" (there "Completed in Woo" is evidence); Find any order prints
+ * it unless the answer word already came from the status (no "Cancelled ·
+ * Cancelled"). "Ready for pickup" and "Out for delivery" always show.
+ */
+function showsStatusWord(variant: RowVariant, word: string, answerFromStatus: boolean): boolean {
+  if (word === "") return false;
+  if (variant === "all") return !answerFromStatus;
+  if (word === "Processing") return false;
+  return variant === "older" || word !== "Completed in Woo";
+}
+
+/** The fold definitions a reply carries; an S1 server sends no `unknown` (rollback skew). */
+type DefinitionKey = keyof typeof QUEUE_DEFINITIONS;
+
+/** The server's definition, or the client's own copy when the reply has none (plan A2, FV-1). */
+function definitionOf(reply: QueueListReply, key: DefinitionKey): string {
+  const sent: unknown = (reply.definitions as Partial<Record<DefinitionKey, unknown>>)[key];
+  return typeof sent === "string" ? sent : QUEUE_DEFINITIONS[key];
+}
+
+/**
+ * The fold counts (plan F6 rollback counts). With `counts.unknown` on the
+ * reply, the server's counts; without it (an S1 server, whose `partly` also
+ * counted the unknown rows), Partly done and Couldn't check count the rows
+ * the reply holds.
+ */
+function foldCounts(
+  counts: QueueListReply["counts"],
+  partlyRows: number,
+  unknownRows: number
+): { partly: number; unknown: number; older: number } {
+  const unknown: unknown = counts === null ? undefined : (counts as Partial<Record<"unknown", unknown>>).unknown;
+  if (counts !== null && isCount(unknown)) {
+    return { partly: counts.partly, unknown, older: counts.older };
+  }
+  return { partly: partlyRows, unknown: unknownRows, older: counts?.older ?? 0 };
+}
+
+/**
+ * The open-order banner's one pill (plan A4, F8), from the deduction the open
+ * stamped: "Couldn't check" > "Some already taken out" > "N items not set up".
+ * None on a refused order (fully taken out, or cancelled: its notice says
+ * why), and none without a deduction (an older selection shape).
+ */
+function bannerPill(order: SelectedExternalOrder): string | null {
+  const deduction = order.deduction;
+  if (!deduction) return null;
+  if (orderGates(order).refusal !== null) return null;
+  if (deduction.state === "unknown") return COULDNT_CHECK;
+  if ((deduction.elsewhereUnits ?? 0) > 0) return SOME_ALREADY_TAKEN_OUT;
+  if (deduction.untrackedLines > 0) return itemsNotSetUp(deduction.untrackedLines);
+  return null;
+}
 
 // ---------------------------------------------------------------------------
 // Component
@@ -138,12 +237,19 @@ export function ToPackList({
   // Today's selector timing (R2-15): the list waits 300 ms after the last key.
   const q = useDebounce(search, 300).trim();
   const [showAll, setShowAll] = useState(false);
+  const [unknownOpen, setUnknownOpen] = useState(false);
   const [partlyOpen, setPartlyOpen] = useState(false);
   const [olderOpen, setOlderOpen] = useState(false);
   // The Older fold is read once it has been opened at least once (plan M3-2).
   const [olderRead, setOlderRead] = useState(false);
+  // F3 S1R-a (plan A4, F8): the "Why is this here?" strips open now, by order
+  // id, so an open strip survives the 30 s polls; pruned below to the ids the
+  // reply still carries, so a row that leaves takes its strip with it.
+  const [openStrips, setOpenStrips] = useState<ReadonlySet<string>>(() => new Set());
+  const unknownId = useId();
   const partlyId = useId();
   const olderId = useId();
+  const stripBaseId = useId();
 
   // No reads behind the banner: the list is not on screen while an order is.
   const listing = selectedOrder === null;
@@ -152,21 +258,31 @@ export function ToPackList({
 
   const reply = toPack.data?.scope === "ok" ? toPack.data : undefined;
   const mainRows = reply ? reply.orders.filter((row) => row.bucket === "to-pack") : [];
-  const partlyRows = reply ? reply.orders.filter((row) => row.bucket === "partly" || row.bucket === "unknown") : [];
+  // F3 S1R-a (spec §15.1): an unknown row is Couldn't check, never Partly done.
+  const partlyRows = reply ? reply.orders.filter((row) => row.bucket === "partly") : [];
+  const unknownRows = reply ? reply.orders.filter((row) => row.bucket === "unknown") : [];
   const olderRows = older.data?.scope === "ok" ? older.data.orders : [];
 
   const searching = q.length > 0;
   const mainHits = searching ? mainRows.filter((row) => matchesSearch(row, q)) : mainRows;
   const partlyHits = searching ? partlyRows.filter((row) => matchesSearch(row, q)) : partlyRows;
+  const unknownHits = searching ? unknownRows.filter((row) => matchesSearch(row, q)) : unknownRows;
   const olderHits = searching ? olderRows.filter((row) => matchesSearch(row, q)) : olderRows;
   // G2s-9: a search with no hit in the To pack view falls through to every order.
   const fallThrough =
-    !showAll && searching && reply !== undefined && mainHits.length + partlyHits.length + olderHits.length === 0;
+    !showAll &&
+    searching &&
+    reply !== undefined &&
+    mainHits.length + partlyHits.length + unknownHits.length + olderHits.length === 0;
   const all = useWorkbenchQueueAll({ search: q, enabled: listing && (showAll || fallThrough) });
 
   // A hit inside a fold opens it, so a search never hides its own answer.
+  const unknownHit = searching && unknownHits.length > 0;
   const partlyHit = searching && partlyHits.length > 0;
   const olderHit = searching && olderHits.length > 0;
+  useEffect(() => {
+    if (unknownHit) setUnknownOpen(true);
+  }, [unknownHit, q]);
   useEffect(() => {
     if (partlyHit) setPartlyOpen(true);
   }, [partlyHit, q]);
@@ -174,8 +290,29 @@ export function ToPackList({
     if (olderHit) setOlderOpen(true);
   }, [olderHit, q]);
 
+  // Plan F8: the strips are pruned against the ids in the reply (not those on
+  // screen: a closed fold or a search keeps a strip's state). No reply, no
+  // pruning: there is nothing to prune against.
+  const listData = toPack.data;
+  useEffect(() => {
+    if (listData?.scope !== "ok") return;
+    const ids = new Set(listData.orders.map((row) => row.id));
+    setOpenStrips((open) => {
+      const kept = Array.from(open).filter((id) => ids.has(id));
+      return kept.length === open.size ? open : new Set(kept);
+    });
+  }, [listData]);
+  const toggleStrip = (orderId: string) =>
+    setOpenStrips((open) => {
+      const next = new Set(open);
+      if (next.has(orderId)) next.delete(orderId);
+      else next.add(orderId);
+      return next;
+    });
+
   // -- The selected order's banner replaces the list --
   if (selectedOrder) {
+    const pill = bannerPill(selectedOrder);
     return (
       <div className="rounded-xl border border-primary/30 bg-primary/5 p-3">
         <div className="flex items-start justify-between gap-2">
@@ -185,6 +322,11 @@ export function ToPackList({
               <div className="flex flex-wrap items-center gap-2">
                 <span className="font-mono text-sm font-semibold">#{selectedOrder.orderNumber}</span>
                 <StoreBadge name={selectedOrder.storeName} />
+                {pill && (
+                  <span data-testid="order-banner-pill" className={cn("rounded px-1.5 text-xs", toneClasses.warning)}>
+                    {pill}
+                  </span>
+                )}
               </div>
               {selectedOrder.customerName && (
                 <p className="mt-0.5 truncate text-xs text-muted-foreground">{selectedOrder.customerName}</p>
@@ -222,14 +364,64 @@ export function ToPackList({
   const renderRow = (row: QueueRow & { deductionWord?: DeductionWord }, variant: RowVariant, visible = true) => {
     if (visible) shown.add(row.id);
     const isOpening = opening?.orderId === row.id;
-    const word = statusWord({ internalStatus: row.internalStatus, nativeStatus: row.nativeStatus ?? "" });
-    // The status word is news only when it is not the ordinary one.
-    const showStatus = word !== "" && (variant === "all" || word !== "Processing");
+    const statuses = { internalStatus: row.internalStatus, nativeStatus: row.nativeStatus ?? "" };
     const { deduction } = row;
-    const isUnknown = deduction.state === "unknown" || row.bucket === "unknown";
-    const deductionWord = row.deductionWord;
     const error = openError?.orderId === row.id ? openError : null;
     const age = formatAge(row.createdAt, now);
+
+    // Find any order: ONE answer word, from the deduction word, or for a row
+    // that is not eligible from the status gate (plan A4).
+    const deductionWord = variant === "all" ? row.deductionWord : undefined;
+    const gate = deductionWord === "not-eligible" ? orderGate(statuses) : null;
+    const answer =
+      deductionWord === undefined
+        ? null
+        : deductionWord === "not-eligible"
+          ? gate !== null && gate !== "ok"
+            ? { text: ANSWER_WORD_FOR_GATE[gate], tone: GATE_WORD_TONE[gate] }
+            : null
+          : {
+              text:
+                ANSWER_WORDS[deductionWord] +
+                (deductionWord === "not-deducted" && row.beforeLinking ? BEFORE_LINKING : ""),
+              tone: ANSWER_WORD_TONE[deductionWord],
+            };
+    const word = statusWord(statuses);
+    const showStatus = showsStatusWord(variant, word, deductionWord === "not-eligible" && answer !== null);
+
+    // Line 2's "N units" is the owner's `orderedUnits` (plan F8 amendment 2),
+    // and only while every item is set up (FV-2): with one that isn't, the
+    // figure would undercount, and the pill speaks instead. A figure that is
+    // not a count says nothing (never "undefined units").
+    const showUnits =
+      deduction.untrackedLines === 0 &&
+      isCount(deduction.orderedUnits) &&
+      (variant === "to-pack" || variant === "older" || (variant === "all" && deduction.state === "none"));
+    // A Partly done row's line (plan A3); it may already name the items not set up.
+    const partly = variant === "partly" ? describePartly(deduction) : null;
+    // At most ONE pill (plan A4, F8): "Couldn't check" (an unknown row, never
+    // on Find any order, whose answer word says it) > "N items not set up"
+    // (unless the partly line already says it). Never "Already taken out".
+    const pill =
+      variant !== "all" && row.bucket === "unknown"
+        ? COULDNT_CHECK
+        : isCount(deduction.untrackedLines) && deduction.untrackedLines > 0 && !partly?.namesUntracked
+          ? itemsNotSetUp(deduction.untrackedLines)
+          : null;
+
+    // The strip (plan A4, F8): Partly done and Couldn't check rows only. A
+    // sibling of the row's button, never inside it, so one tap still opens
+    // the row; it expands to the fold's definition (and a partly row's line),
+    // from facts already on screen, with no new read.
+    const strip =
+      reply !== undefined && (variant === "partly" || variant === "unknown")
+        ? {
+            open: openStrips.has(row.id),
+            id: `${stripBaseId}-why-${row.id}`,
+            definition: definitionOf(reply, variant === "partly" ? "partly" : "unknown"),
+          }
+        : null;
+
     return (
       <div key={row.id} className="space-y-1">
         <button
@@ -245,19 +437,24 @@ export function ToPackList({
           )}
         >
           <div className="min-w-0 flex-1 space-y-0.5">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span className="font-mono text-sm font-medium">#{row.orderNumber}</span>
-              <StoreBadge name={row.store.name} />
-              {showStatus && <span className="text-xs text-muted-foreground">{word}</span>}
-              {deductionWord && deductionWord !== "not-eligible" && (
-                <span className={cn("rounded px-1.5 text-xs", DEDUCTION_WORD_TONE[deductionWord])}>
-                  {DEDUCTION_WORD_TEXT[deductionWord]}
-                  {deductionWord === "not-deducted" && row.beforeLinking ? " (before order linking)" : ""}
-                </span>
+            {/* Line 1: the number, the customer (cut to fit), and the words. */}
+            <div className="flex min-w-0 items-center gap-x-2">
+              <span className="shrink-0 font-mono text-sm font-medium">#{row.orderNumber}</span>
+              {row.customerName && (
+                <span className="min-w-0 truncate text-xs text-muted-foreground">{row.customerName}</span>
               )}
+              {showStatus && <span className="shrink-0 text-xs text-muted-foreground">{word}</span>}
+              {answer && <span className={cn("shrink-0 rounded px-1.5 text-xs", answer.tone)}>{answer.text}</span>}
             </div>
+            {/* Line 2: the store, "N units", the age. */}
             <div className="flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
-              <span>{`${plural(row.lineCount, "line", "lines")} · ${plural(row.unitCount, "unit", "units")}`}</span>
+              <StoreBadge name={row.store.name} />
+              {showUnits && (
+                <>
+                  <span aria-hidden="true">&middot;</span>
+                  <span>{unitsText(deduction.orderedUnits)}</span>
+                </>
+              )}
               {age && (
                 <>
                   <span aria-hidden="true">&middot;</span>
@@ -265,36 +462,41 @@ export function ToPackList({
                 </>
               )}
             </div>
-            {row.undeductibleLineCount > 0 && (
-              <p className={cn("inline-flex rounded px-1.5 text-xs", toneClasses.warning)}>
-                {`${plural(row.undeductibleLineCount, "line", "lines")} not deducted here`}
+            {partly && <p className="text-xs text-muted-foreground">{partly.line}</p>}
+            {pill && (
+              <p
+                data-testid="to-pack-row-pill"
+                className={cn("inline-flex rounded px-1.5 text-xs", toneClasses.warning)}
+              >
+                {pill}
               </p>
             )}
-            {variant === "partly" &&
-              (isUnknown ? (
-                <p className="text-xs text-muted-foreground">{UNKNOWN_DEDUCTION_SENTENCE}</p>
-              ) : (
-                deduction.takenUnits !== null && (
-                  <p className="text-xs text-muted-foreground">
-                    {`${deduction.takenUnits} of ${deduction.orderedUnits} units deducted here (bundle parts counted)`}
-                    {/* F3 S1 FR2 (FD1-4): "N of M" counts the order's own lines only, so
-                        a substitute, a manual cart or an Adjust says itself. */}
-                    {/* Orchestrator, FR2 copy: no count here. Since FR3 `elsewhereUnits` is a physical count, but it is not comparable with the line's "N of M" (ordered units), so the suffix stays a plain statement. */}
-                    {(deduction.elsewhereUnits ?? 0) > 0 && " · some deducted outside its lines"}
-                  </p>
-                )
-              ))}
-            {variant === "partly" && deduction.reasons.includes("untracked-lines") && (
-              <p className="text-xs text-muted-foreground">
-                {`${plural(deduction.untrackedLines, "line", "lines")} can't be tracked here`}
-              </p>
-            )}
-            {row.customerName && <p className="truncate text-xs text-muted-foreground">{row.customerName}</p>}
           </div>
           <span className="shrink-0 text-xs text-muted-foreground">
-            {gateLabel ?? (isOpening ? "Opening…" : "Select")}
+            {gateLabel ?? (isOpening ? "Opening…" : OPEN_WORD)}
           </span>
         </button>
+        {strip && (
+          <>
+            <button
+              type="button"
+              aria-expanded={strip.open}
+              aria-controls={strip.id}
+              onClick={() => toggleStrip(row.id)}
+              className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-lg px-3 text-left text-xs text-muted-foreground hover:bg-muted/50"
+            >
+              <span>{STRIP_LABEL}</span>
+              <ChevronDown
+                aria-hidden="true"
+                className={cn("h-3.5 w-3.5 shrink-0 transition-transform", strip.open && "rotate-180")}
+              />
+            </button>
+            <div id={strip.id} hidden={!strip.open} className="space-y-1 px-3 pb-1 text-xs text-muted-foreground">
+              <p>{strip.definition}</p>
+              {partly && <p>{partly.line}</p>}
+            </div>
+          </>
+        )}
         {error && visible && <OpenErrorLine error={error} onRetry={onRetryOpen} />}
       </div>
     );
@@ -350,7 +552,7 @@ export function ToPackList({
       <p className="text-xs text-muted-foreground">{staleSentence(generatedAt)}</p>
     );
 
-  // -- Show all, and the search fall-through: every status, 20 a page --
+  // -- Find any order, and the search fall-through: every status, 20 a page --
   const allRows = all.data?.pages.flatMap((page) => page.orders) ?? [];
   const allNoMemberships = all.data?.pages[0]?.scope === "no-memberships";
   const allSection = () => (
@@ -393,40 +595,59 @@ export function ToPackList({
         </>
       );
     }
-    const { counts, definitions } = toPack.data;
+    const counts = foldCounts(toPack.data.counts, partlyRows.length, unknownRows.length);
     return (
       <>
         {mainHits.map((row) => renderRow(row, "to-pack"))}
-        {!searching && mainRows.length === 0 && note("Nothing to pack in the last 7 days")}
+        {!searching && mainRows.length === 0 && note(EMPTY_TO_PACK)}
+        {/* Spec §15.1: Couldn't check, only when it has rows, its count in a warning tone. */}
+        {(searching ? unknownHits.length > 0 : unknownRows.length > 0) && (
+          <Fold
+            id={unknownId}
+            label={
+              <>
+                {`${FOLD_LABELS.unknown} `}
+                <span data-testid="unknown-fold-count" className="font-semibold text-warning-foreground">
+                  {`(${counts.unknown})`}
+                </span>
+              </>
+            }
+            definition={definitionOf(toPack.data, "unknown")}
+            expanded={unknownOpen}
+            onToggle={() => setUnknownOpen((open) => !open)}
+          >
+            {unknownHits.map((row) => renderRow(row, "unknown", unknownOpen))}
+          </Fold>
+        )}
         {(searching ? partlyHits.length > 0 : partlyRows.length > 0) && (
           <Fold
             id={partlyId}
-            label={`Partly deducted (${counts?.partly ?? partlyRows.length})`}
+            label={`${FOLD_LABELS.partly} (${counts.partly})`}
+            definition={definitionOf(toPack.data, "partly")}
             expanded={partlyOpen}
             onToggle={() => setPartlyOpen((open) => !open)}
           >
-            <p className="text-xs text-muted-foreground">{definitions.partly}</p>
             {partlyHits.map((row) => renderRow(row, "partly", partlyOpen))}
           </Fold>
         )}
         {(!searching || olderHits.length > 0) && (
           <Fold
             id={olderId}
-            label={`Older than 7 days (${counts?.older ?? 0})`}
+            label={`${FOLD_LABELS.older} (${counts.older})`}
+            definition={definitionOf(toPack.data, "older")}
             expanded={olderOpen}
             onToggle={() => {
               setOlderRead(true);
               setOlderOpen((open) => !open);
             }}
           >
-            <p className="text-xs text-muted-foreground">{definitions.older}</p>
             {/* Not read before its first expand: nothing to wait for yet. */}
             {!olderRead ? null : older.data === undefined ? (
               emptyRead(older, () => older.refetch())
             ) : (
               <>
                 {staleLine(older, older.data.generatedAt)}
-                {olderHits.map((row) => renderRow(row, "to-pack", olderOpen))}
+                {olderHits.map((row) => renderRow(row, "older", olderOpen))}
                 {olderRows.length === 0 && note("Nothing older to pack")}
               </>
             )}
@@ -445,7 +666,7 @@ export function ToPackList({
 
   return (
     <div className="space-y-2">
-      {/* The header, the search and Show all sit above the list and never scroll. */}
+      {/* The header, the search and Find any order sit above the list and never scroll. */}
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
           {header && (
@@ -462,7 +683,7 @@ export function ToPackList({
           aria-pressed={showAll}
           onClick={() => setShowAll((on) => !on)}
         >
-          {showAll ? "Back to To pack" : "Show all orders"}
+          {showAll ? BACK_TO_TO_PACK : FIND_ANY_ORDER}
         </Button>
       </div>
 
@@ -510,19 +731,26 @@ export function ToPackList({
 /** "N to pack", with the server's definition as its help text (the definitions pass through). */
 function headerFor(reply: QueueListReply | undefined): { title: string; help: string } | null {
   if (!reply || reply.counts === null) return null;
-  return { title: `${reply.counts.toPack} to pack`, help: reply.definitions.toPack };
+  return { title: `${reply.counts.toPack} to pack`, help: definitionOf(reply, "toPack") };
 }
 
-/** A collapsed group: `aria-expanded` on its button, its rows `hidden` while closed. */
+/**
+ * A collapsed group: `aria-expanded` on its button, its rows `hidden` while
+ * closed. F3 S1R-a (plan F8): its definition sits between the button and the
+ * hidden region, so it shows without expanding and is not part of the
+ * button's accessible name.
+ */
 function Fold({
   id,
   label,
+  definition,
   expanded,
   onToggle,
   children,
 }: {
   id: string;
-  label: string;
+  label: ReactNode;
+  definition: string;
   expanded: boolean;
   onToggle: () => void;
   children: ReactNode;
@@ -539,6 +767,7 @@ function Fold({
         <span>{label}</span>
         <ChevronDown aria-hidden="true" className={cn("h-4 w-4 transition-transform", expanded && "rotate-180")} />
       </button>
+      <p className="px-1 pb-1 text-xs text-muted-foreground">{definition}</p>
       <div id={id} hidden={!expanded} className="space-y-1">
         {children}
       </div>

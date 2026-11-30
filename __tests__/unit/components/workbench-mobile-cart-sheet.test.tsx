@@ -146,7 +146,8 @@ describe("F0-1 — the sheet renders the skipped lines", () => {
     renderSheet();
 
     const header = screen.getByTestId("skipped-lines-header");
-    expect(header).toHaveTextContent("1 unmapped line + 1 out-of-stock line will not be deducted");
+    // F3 S1R-a (plan F9): the header counts the items; the groups say why.
+    expect(header).toHaveTextContent("2 items won't come out of stock:");
 
     const region = header.closest(".overflow-y-auto") as HTMLElement;
     expect(region).not.toBeNull();
@@ -166,7 +167,7 @@ describe("F0-1 — the sheet renders the skipped lines", () => {
     renderSheet();
 
     expect(screen.getByTestId("skipped-lines-header")).toBeInTheDocument();
-    expect(screen.queryByText("Mystery Peptide")).toBeNull();
+    expect(screen.queryByText(/Mystery Peptide/)).toBeNull();
     expect(screen.queryByText("Empty Here")).toBeNull();
   });
 
@@ -176,7 +177,10 @@ describe("F0-1 — the sheet renders the skipped lines", () => {
     renderSheet();
 
     await user.click(screen.getByTestId("skipped-lines-header"));
-    expect(screen.getByText("Mystery Peptide")).toBeInTheDocument();
+    // F3 S1R-a (plan F9): an item not set up is one sentence, "[name] ×[qty] " plus its tail.
+    expect(screen.getByTestId("skipped-line-sentence")).toHaveTextContent(
+      "Mystery Peptide ×1 isn't set up in this app, so its stock won't go down. Pack it as normal and tell an admin."
+    );
     expect(screen.getByText("Empty Here")).toBeInTheDocument();
     expect(screen.getByText("none in stock here — not deducted")).toBeInTheDocument();
   });
@@ -187,7 +191,8 @@ describe("F0-1 — the sheet renders the skipped lines", () => {
     const { onItemMapped } = renderSheet();
 
     await user.click(screen.getByTestId("skipped-lines-header"));
-    await user.click(screen.getByRole("button", { name: /^map$/i }));
+    // F3 S1R-a (plan A6): the Map button reads "Set up".
+    await user.click(screen.getByRole("button", { name: "Set up" }));
     const finish = screen.getByRole("button", { name: "Finish mapping" });
     expect(finish).toHaveAttribute("data-integration", "int-1");
 

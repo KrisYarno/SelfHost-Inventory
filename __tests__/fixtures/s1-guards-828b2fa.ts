@@ -19,7 +19,7 @@
  */
 
 import type { DeductionReason, DeductionState } from "@/lib/reconciliation/order-deduction-state";
-import type { QueueBucket, QueueOrderReply } from "@/types/workbench-queue";
+import type { QueueAllReply, QueueBucket, QueueListReply, QueueOrderReply } from "@/types/workbench-queue";
 
 // ===========================================================================
 // 1. The order-guard half: VERBATIM from 828b2fa:types/workbench-queue.ts:75-179
@@ -133,5 +133,56 @@ export function isQueueOrderReply(x: unknown): x is QueueOrderReply {
 
 // ===========================================================================
 // 2. The list-guard half: VERBATIM from 828b2fa:hooks/use-workbench-queue.ts:46-89
-//    (M2 adds it here; until then, this half is intentionally empty.)
+//    (added by M2). Between the two marker lines, not one byte is this file's
+//    own; the export below them is.
 // ===========================================================================
+
+// ---- BEGIN VERBATIM 828b2fa:hooks/use-workbench-queue.ts:46-89 ----
+function isRecord(x: unknown): x is Record<string, unknown> {
+  return typeof x === "object" && x !== null && !Array.isArray(x);
+}
+
+/** Enough of a row to render it: the fields the list reads without a fallback. */
+function isRenderableRow(x: unknown): boolean {
+  return (
+    isRecord(x) &&
+    typeof x.id === "string" &&
+    typeof x.orderNumber === "string" &&
+    isRecord(x.store) &&
+    typeof x.createdAt === "string" &&
+    typeof x.lineCount === "number" &&
+    typeof x.unitCount === "number" &&
+    typeof x.undeductibleLineCount === "number" &&
+    isRecord(x.deduction) &&
+    Array.isArray(x.deduction.reasons)
+  );
+}
+
+function isListReply(x: unknown): x is QueueListReply {
+  return (
+    isRecord(x) &&
+    (x.scope === "ok" || x.scope === "no-memberships") &&
+    typeof x.generatedAt === "string" &&
+    (x.counts === null || isRecord(x.counts)) &&
+    isRecord(x.definitions) &&
+    typeof x.truncated === "boolean" &&
+    Array.isArray(x.orders) &&
+    x.orders.every(isRenderableRow)
+  );
+}
+
+function isAllReply(x: unknown): x is QueueAllReply {
+  return (
+    isRecord(x) &&
+    (x.scope === "ok" || x.scope === "no-memberships") &&
+    typeof x.generatedAt === "string" &&
+    typeof x.hasMore === "boolean" &&
+    (x.nextCursor === null || typeof x.nextCursor === "string") &&
+    Array.isArray(x.orders) &&
+    x.orders.every(isRenderableRow)
+  );
+}
+// ---- END VERBATIM ----
+
+/** The S1 list and Show all guards, exported for the skew pins (their bodies above are S1's, untouched). */
+export { isListReply, isAllReply };

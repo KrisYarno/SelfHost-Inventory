@@ -35,12 +35,11 @@ describe("the constants", () => {
     expect(CANCELLED_NATIVE).toEqual(["cancelled", "refunded", "failed", "trash", "trashed"]);
     expect(UNPAID_NATIVE).toEqual(["pending", "on-hold", "checkout-draft", "awaiting-payment", "ldsp-queued"]);
     expect(ORDER_LINKING_FROM).toBe("2026-08-14");
-    expect(CANCELLED_SENTENCE).toBe("This order was cancelled in Woo: nothing to deduct.");
+    // F3 S1R-a: spec §15.2 "Cancelled refusal", verbatim.
+    expect(CANCELLED_SENTENCE).toBe("This order was cancelled. There's nothing to take out.");
     expect(UNPAID_ACK).toBe("This order isn't paid yet.");
-    // FR4 (QA-3), verbatim.
-    expect(unknownStatusAck("Shipped")).toBe(
-      'Woo shows this order as "Shipped", which isn\'t a status the workbench knows. Check the order in Woo before packing.',
-    );
+    // FR4 (QA-3); F3 S1R-a: spec §15.2 "Unknown status acknowledgement", verbatim.
+    expect(unknownStatusAck("Shipped")).toBe('Woo shows this order as "Shipped". Check it in Woo before packing.');
   });
 });
 
@@ -223,7 +222,7 @@ describe("FR4 (QA-3) — a native status with no rule is not called unpaid", () 
     expect(orderGate(pair("pending", native))).toBe("unknown-status");
     expect(statusWord(pair("pending", native))).toBe(word);
     expect(unknownStatusAck(statusWord(pair("pending", native)))).toBe(
-      `Woo shows this order as "${word}", which isn't a status the workbench knows. Check the order in Woo before packing.`,
+      `Woo shows this order as "${word}". Check it in Woo before packing.`,
     );
     // isEligibleStatus is unchanged: never in To pack, only in Show all.
     expect(isEligibleStatus(pair("pending", native))).toBe(false);

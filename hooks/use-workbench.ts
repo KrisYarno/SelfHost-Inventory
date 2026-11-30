@@ -237,6 +237,26 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
             // is recorded rather than left for a downstream heuristic to infer.
             class: 'bundle',
           });
+        } else if (
+          item.isMapped !== false &&
+          item.productLink &&
+          !item.productLink.isBundle &&
+          item.productLink.internalProductId == null
+        ) {
+          // F3 S1R-a (plan A6, F5; BV-2): a link that names no internal
+          // product. After the bundle branch and before the unmapped
+          // fallthrough, in `lib/reconciliation/items.ts`'s order. Mapping it
+          // again cannot help (the link exists), so it is its own class: an
+          // admin removes the link and sets the product up again.
+          unmappedItems.push({
+            name: item.name,
+            sku: item.sku ?? undefined,
+            quantity: remainingQty,
+            externalItemId: item.id,
+            externalProductId: item.externalProductId ?? undefined,
+            externalVariantId: item.externalVariantId ?? undefined,
+            class: 'link-without-product',
+          });
         } else if (item.isMapped && item.productLink?.internalProduct) {
           // Find matching product in the loaded products array
           const matchingProduct = products.find(
