@@ -9,7 +9,9 @@
 //   - `partlyLine`, by the plan's precedence (F8), with the A3 table's rows;
 //   - `cartRowNote`, the opened order's row note (F3: "lower this to M" only
 //     while the cart holds more than M, and M = 0 reads "remove it");
-//   - the plurals (F8).
+//   - the plurals (F8);
+//   - FR1 (OC-2): `stripText`, the strip's per-reason "what happened + what to
+//     do", never the fold's definition or the row's line; `stripAriaLabel`.
 
 import * as fs from "fs";
 import * as path from "path";
@@ -28,11 +30,14 @@ import {
   SOME_ALREADY_TAKEN_OUT,
   SOME_TAKEN_OUT,
   STRIP_LABEL,
+  STRIP_TEXT,
   cartRowNote,
   describePartly,
   itemsNotSetUp,
   owedOf,
   partlyLine,
+  stripAriaLabel,
+  stripText,
   unitsText,
 } from "@/lib/workbench/to-pack-copy";
 
@@ -79,6 +84,7 @@ describe("the fixed words, verbatim (§15.1 to §15.3; plan A4, F8)", () => {
       ...Object.values(ANSWER_WORDS),
       ...Object.values(ANSWER_WORD_FOR_GATE),
       ...Object.values(QUEUE_DEFINITIONS),
+      ...Object.values(STRIP_TEXT),
     ].join(" | ");
     expect(text).not.toMatch(/deduct|bundle parts counted|fulfill via Order Details|\bline\b/i);
   });
@@ -192,6 +198,60 @@ describe("cartRowNote — the opened order's row note (plan F3, §15.2)", () => 
 
   it("'lower this to 0' is unreachable: M = 0 always reads 'remove it'", () => {
     for (let cart = 1; cart <= 5; cart += 1) expect(cartRowNote(2, 0, cart)).not.toContain("lower this to 0");
+  });
+});
+
+describe("stripText — what 'Why is this here?' expands to (FR1, OC-2; new strings, Kris reviews on dev)", () => {
+  const OWED =
+    "Stock was taken out for part of this order. Open it to pack the rest: the cart shows what's already covered.";
+  const UNTRACKED =
+    "An item in this order isn't set up in this app, so the app can't tell if it was packed. Check the order in Woo, and ask an admin to set the item up.";
+  const NO_FIGURE = "Stock was taken out for part of this order. Open it to see what's left.";
+  const UNKNOWN =
+    "The app couldn't read this order's stock records. Open it and check each item before packing, and tell an admin.";
+
+  const row = (bucket: string, over: Record<string, unknown> = {}) =>
+    ({ bucket, deduction: { reasons: ["owed"], untrackedLines: 0, owedUnits: 2, ...over } }) as Parameters<typeof stripText>[0];
+
+  it.each<[string, Parameters<typeof stripText>[0], string]>([
+    ["partly, owed only", row("partly"), OWED],
+    ["partly, untracked only", row("partly", { reasons: ["untracked-lines"], owedUnits: 0, untrackedLines: 1 }), UNTRACKED],
+    ["partly, owed and untracked", row("partly", { reasons: ["owed", "untracked-lines"], untrackedLines: 2 }), `${OWED} ${UNTRACKED}`],
+    ["partly, owedUnits absent (an S1 server)", { bucket: "partly", deduction: { reasons: ["owed", "untracked-lines"], untrackedLines: 1 } }, NO_FIGURE],
+    ["partly, owedUnits null (no figure: as describePartly)", row("partly", { owedUnits: null }), NO_FIGURE],
+    ["partly with neither reason (not the owner's shape): always true of partly", row("partly", { reasons: [] }), NO_FIGURE],
+    ["unknown", row("unknown", { reasons: ["match-error"], owedUnits: null, untrackedLines: 2 }), UNKNOWN],
+  ])("%s", (_label, input, text) => {
+    expect(stripText(input)).toBe(text);
+  });
+
+  it("the strings, verbatim", () => {
+    expect(STRIP_TEXT).toEqual({ owed: OWED, untracked: UNTRACKED, noFigure: NO_FIGURE, unknown: UNKNOWN });
+  });
+
+  it("no strip text for a row with no strip (To pack, Older, Done)", () => {
+    for (const bucket of ["to-pack", "older", "done"]) expect(stripText(row(bucket))).toBeNull();
+  });
+
+  it("never the fold's definition, never the row's line (OC-2: the strip says something new)", () => {
+    const cases = [
+      row("partly"),
+      row("partly", { reasons: ["untracked-lines"], owedUnits: 0, untrackedLines: 1 }),
+      row("partly", { reasons: ["owed", "untracked-lines"], untrackedLines: 2 }),
+      { bucket: "partly", deduction: { reasons: ["owed"], untrackedLines: 0 } },
+      row("unknown", { reasons: ["match-error"], owedUnits: null }),
+    ];
+    for (const input of cases) {
+      const text = stripText(input)!;
+      for (const definition of Object.values(QUEUE_DEFINITIONS)) expect(text).not.toContain(definition);
+      if (input.bucket === "partly") expect(text).not.toContain(partlyLine(input.deduction));
+    }
+  });
+
+  it("the strip's accessible name carries the order number", () => {
+    expect(stripAriaLabel("2001")).toBe("Why is this here? Order #2001");
+    // WCAG 2.5.3: the accessible name contains the visible label.
+    expect(stripAriaLabel("2001").startsWith("Why is this here?")).toBe(true);
   });
 });
 

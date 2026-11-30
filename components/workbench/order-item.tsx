@@ -113,8 +113,10 @@ export function OrderItemComponent({
             {`${neededQuantity} needed · ${item.product.currentQuantity} in stock here · ${neededQuantity - item.quantity} not in this cart`}
           </p>
         )}
+        {/* F3 S1R-a FR1 (OC-6): the shortfall line's amber, not the bare
+            text-warning-foreground (near-black in light mode). */}
         {note !== undefined && note.covered > 0 && (
-          <p className="text-xs text-warning-foreground" data-testid="cart-row-note">
+          <p className="text-xs text-amber-700 dark:text-amber-400" data-testid="cart-row-note">
             {cartRowNote(note.covered, target, item.quantity)}
           </p>
         )}

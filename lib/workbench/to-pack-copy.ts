@@ -57,7 +57,10 @@ export const BACK_TO_TO_PACK = 'Back to To pack';
 /** §15.3 line 1: the row's action word (it said "Select"). */
 export const OPEN_WORD = 'Open';
 
-/** §15.2 "Strip": the sibling control on Partly done and Couldn't check rows. */
+/**
+ * §15.2 "Strip": the sibling control on Partly done and Couldn't check rows
+ * (its visible label; its accessible name is `stripAriaLabel`, FR1 OC-2).
+ */
 export const STRIP_LABEL = 'Why is this here?';
 
 /** The list pill for an unknown row, and the banner pill for an unknown deduction. */
@@ -175,6 +178,60 @@ export function describePartly(deduction: PartlyLineInput): { line: string; name
 /** The partly row's line (plan A3): `describePartly`'s text. */
 export function partlyLine(deduction: PartlyLineInput): string {
   return describePartly(deduction).line;
+}
+
+// ---------------------------------------------------------------------------
+// The strip's answer (F3 S1R-a FR1, OC-2)
+// ---------------------------------------------------------------------------
+
+/**
+ * What "Why is this here?" expands to, per reason (OC-2: it used to repeat the
+ * fold's definition and the row's line, both already on screen). Each says
+ * what happened and what to do. New strings: Kris reviews them on dev.
+ */
+export const STRIP_TEXT = Object.freeze({
+  owed: "Stock was taken out for part of this order. Open it to pack the rest: the cart shows what's already covered.",
+  untracked:
+    "An item in this order isn't set up in this app, so the app can't tell if it was packed. Check the order in Woo, and ask an admin to set the item up.",
+  /** A partly row with no owed figure (an S1 server, rollback skew), or with neither reason. */
+  noFigure: "Stock was taken out for part of this order. Open it to see what's left.",
+  unknown:
+    "The app couldn't read this order's stock records. Open it and check each item before packing, and tell an admin.",
+});
+
+/** What the strip reads: the row's bucket and its deduction (`owedOf` reads the owed figure). */
+type StripInput = { bucket: string; deduction: PartlyLineInput };
+
+/**
+ * The strip's text for a row, or null for a row that has no strip (only
+ * Partly done and Couldn't check rows carry one). A partly row follows
+ * `describePartly`'s precedence, so the strip and the row's line never
+ * disagree about the reason:
+ *   1. no owed figure (`owedOf` undefined, an S1 server; or null): `noFigure`;
+ *   2. owed with untracked lines: `owed`, a space, then `untracked`;
+ *   3. owed: `owed`;
+ *   4. untracked only: `untracked`;
+ *   5. neither (not a shape the owner makes): `noFigure`, always true of partly.
+ */
+export function stripText(row: StripInput): string | null {
+  if (row.bucket === 'unknown') return STRIP_TEXT.unknown;
+  if (row.bucket !== 'partly') return null;
+  const { deduction } = row;
+  const owed = owedOf(deduction);
+  if (owed === undefined || owed === null) return STRIP_TEXT.noFigure;
+  const owing = deduction.reasons.includes('owed');
+  const untracked = deduction.untrackedLines;
+  if (owing && untracked > 0) return `${STRIP_TEXT.owed} ${STRIP_TEXT.untracked}`;
+  if (owing) return STRIP_TEXT.owed;
+  if (deduction.reasons.includes('untracked-lines') && untracked > 0) return STRIP_TEXT.untracked;
+  return STRIP_TEXT.noFigure;
+}
+
+/** The strip button's accessible name (OC-2): one per row, so N strips are not N identical buttons. */
+export function stripAriaLabel(orderNumber: string): string {
+  // Orchestrator (FR1, WCAG 2.5.3 label-in-name): the accessible name STARTS
+  // with the visible label, then names the order.
+  return `Why is this here? Order #${orderNumber}`;
 }
 
 // ---------------------------------------------------------------------------

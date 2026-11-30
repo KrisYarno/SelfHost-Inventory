@@ -517,10 +517,14 @@ describe("M3-4 (G1-8) — units deducted elsewhere: the band, the row note and t
       useWorkbench.getState().addItem(ROWS[0] as unknown as ProductWithQuantity, 1, "manual");
     });
     renderPage();
-    // The hand-added line is not a store-order line: still ONE note, and the
-    // product's ONE store-order line keeps its target.
+    // The hand-added line is not a store-order line: still ONE note.
+    // [F3 S1R-a FR1 CR-2, REVERSED] the product's store-order line no longer
+    // keeps its target (it read "lower this to 1" before FR1): following the
+    // instruction beside a hand-added line of the product could over-deduct,
+    // so the note is the plain one.
     expect(screen.getAllByText(ANY_ROW_NOTE)).toHaveLength(1);
-    expect(screen.getByText("1 already covered for this order · lower this to 1")).toBeInTheDocument();
+    expect(screen.getByText("1 already covered for this order")).toBeInTheDocument();
+    expect(screen.queryByText(/lower this|remove it/)).toBeNull();
   });
 
   it("the dialog, with ZERO skipped lines: the block renders, and Complete enables after the tap", async () => {

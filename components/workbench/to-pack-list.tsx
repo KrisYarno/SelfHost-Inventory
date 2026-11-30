@@ -8,9 +8,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { toneClasses } from "@/components/ui/tone-classes";
 import { StoreBadge } from "@/components/orders/store-badge";
 import { useDebounce } from "@/hooks/use-debounce";
+import { useWorkbench } from "@/hooks/use-workbench";
 import { SESSION_ENDED_SENTENCE, useWorkbenchQueue, useWorkbenchQueueAll } from "@/hooks/use-workbench-queue";
 import { noLocationSentence, type LocationListState } from "@/lib/locations/no-location-sentence";
 import { orderGate, statusWord } from "@/lib/workbench/order-status";
+import { classifySkippedLine } from "@/lib/workbench/skipped-lines";
 import {
   ANSWER_WORDS,
   ANSWER_WORD_FOR_GATE,
@@ -26,11 +28,13 @@ import {
   STRIP_LABEL,
   describePartly,
   itemsNotSetUp,
+  stripAriaLabel,
+  stripText,
   unitsText,
 } from "@/lib/workbench/to-pack-copy";
 import { orderGates } from "@/components/workbench/order-list";
 import { cn } from "@/lib/utils";
-import type { SelectedExternalOrder } from "@/types/workbench";
+import type { SelectedExternalOrder, UnmappedExternalItem } from "@/types/workbench";
 import type { DeductionWord, QueueListReply, QueueRow } from "@/types/workbench-queue";
 
 /**
@@ -57,7 +61,8 @@ import type { DeductionWord, QueueListReply, QueueRow } from "@/types/workbench-
  *   - Partly done and Couldn't check rows carry a sibling "Why is this here?"
  *     strip, never nested in the row's button, so one tap still opens any row;
  *   - "Show all orders" is "Find any order", one answer word per row;
- *   - the open-order banner carries one pill from the stamped deduction.
+ *   - the open-order banner carries one pill, from the stamped deduction and
+ *     (its "N items not set up", FR1 CR-6) the build's open skipped lines.
  * Every figure has one field that shows it, and a null or absent field never
  * shows its string (the gating table pins it). An S1 server's reply (rollback
  * skew: no `counts.unknown`, no `definitions.unknown`, no `owedUnits`) renders
@@ -163,12 +168,14 @@ type RowVariant = "to-pack" | "older" | "partly" | "unknown" | "all";
  * is news only where it is not the ordinary one: To pack, Partly done and
  * Couldn't check hide "Processing" and "Completed in Woo"; Older hides only
  * "Processing" (there "Completed in Woo" is evidence); Find any order prints
- * it unless the answer word already came from the status (no "Cancelled ·
- * Cancelled"). "Ready for pickup" and "Out for delivery" always show.
+ * it unless it would REPEAT the row's answer word (F3 S1R-a FR1, OC-4: no
+ * "Cancelled · Cancelled", but "Check in Woo · Shipped" and "Cancelled ·
+ * Refunded" keep the word Woo shows). "Ready for pickup" and "Out for
+ * delivery" always show.
  */
-function showsStatusWord(variant: RowVariant, word: string, answerFromStatus: boolean): boolean {
+function showsStatusWord(variant: RowVariant, word: string, answerText: string | null): boolean {
   if (word === "") return false;
-  if (variant === "all") return !answerFromStatus;
+  if (variant === "all") return word !== answerText;
   if (word === "Processing") return false;
   return variant === "older" || word !== "Completed in Woo";
 }
@@ -201,18 +208,33 @@ function foldCounts(
 }
 
 /**
- * The open-order banner's one pill (plan A4, F8), from the deduction the open
- * stamped: "Couldn't check" > "Some already taken out" > "N items not set up".
- * None on a refused order (fully taken out, or cancelled: its notice says
- * why), and none without a deduction (an older selection shape).
+ * How many of the opened order's skipped lines are not set up (F3 S1R-a FR1,
+ * CR-6 = OC-3): the `unmapped` and `link-without-product` lines of the cart
+ * build, the same list the page alert renders. The build skips a line with
+ * nothing left to pack, so every line here is open; `deduction.untrackedLines`
+ * also counts lines already fulfilled, which the alert never lists.
  */
-function bannerPill(order: SelectedExternalOrder): string | null {
+function notSetUpCount(skippedLines: readonly UnmappedExternalItem[]): number {
+  return skippedLines.filter((line) => {
+    const lineClass = classifySkippedLine(line);
+    return lineClass === "unmapped" || lineClass === "link-without-product";
+  }).length;
+}
+
+/**
+ * The open-order banner's one pill (plan A4, F8): "Couldn't check" > "Some
+ * already taken out" (both from the deduction the open stamped) > "N items not
+ * set up" (the build's open skipped lines, `notSetUpCount`; FR1 CR-6). None on
+ * a refused order (fully taken out, or cancelled: its notice says why), and
+ * none without a deduction (an older selection shape).
+ */
+function bannerPill(order: SelectedExternalOrder, notSetUp: number): string | null {
   const deduction = order.deduction;
   if (!deduction) return null;
   if (orderGates(order).refusal !== null) return null;
   if (deduction.state === "unknown") return COULDNT_CHECK;
   if ((deduction.elsewhereUnits ?? 0) > 0) return SOME_ALREADY_TAKEN_OUT;
-  if (deduction.untrackedLines > 0) return itemsNotSetUp(deduction.untrackedLines);
+  if (notSetUp > 0) return itemsNotSetUp(notSetUp);
   return null;
 }
 
@@ -250,6 +272,8 @@ export function ToPackList({
   const partlyId = useId();
   const olderId = useId();
   const stripBaseId = useId();
+  // FR1 CR-6: the opened order's skipped lines, for the banner's "not set up" count.
+  const skippedLines = useWorkbench((s) => s.unmappedExternalItems);
 
   // No reads behind the banner: the list is not on screen while an order is.
   const listing = selectedOrder === null;
@@ -312,7 +336,7 @@ export function ToPackList({
 
   // -- The selected order's banner replaces the list --
   if (selectedOrder) {
-    const pill = bannerPill(selectedOrder);
+    const pill = bannerPill(selectedOrder, notSetUpCount(skippedLines));
     return (
       <div className="rounded-xl border border-primary/30 bg-primary/5 p-3">
         <div className="flex items-start justify-between gap-2">
@@ -387,15 +411,17 @@ export function ToPackList({
               tone: ANSWER_WORD_TONE[deductionWord],
             };
     const word = statusWord(statuses);
-    const showStatus = showsStatusWord(variant, word, deductionWord === "not-eligible" && answer !== null);
+    const showStatus = showsStatusWord(variant, word, answer?.text ?? null);
 
     // Line 2's "N units" is the owner's `orderedUnits` (plan F8 amendment 2),
     // and only while every item is set up (FV-2): with one that isn't, the
     // figure would undercount, and the pill speaks instead. A figure that is
-    // not a count says nothing (never "undefined units").
+    // not a count says nothing (never "undefined units"), and neither does a
+    // zero (F3 S1R-a FR1, CR-5: never "0 units").
     const showUnits =
       deduction.untrackedLines === 0 &&
       isCount(deduction.orderedUnits) &&
+      deduction.orderedUnits > 0 &&
       (variant === "to-pack" || variant === "older" || (variant === "all" && deduction.state === "none"));
     // A Partly done row's line (plan A3); it may already name the items not set up.
     const partly = variant === "partly" ? describePartly(deduction) : null;
@@ -411,15 +437,14 @@ export function ToPackList({
 
     // The strip (plan A4, F8): Partly done and Couldn't check rows only. A
     // sibling of the row's button, never inside it, so one tap still opens
-    // the row; it expands to the fold's definition (and a partly row's line),
-    // from facts already on screen, with no new read.
+    // the row. F3 S1R-a FR1 (OC-2): it expands to what happened and what to
+    // do, per reason (`stripText`), never the fold's definition or the row's
+    // line again; read from the row, with no new read. Its accessible name
+    // carries the order number, so N strips are not N identical buttons.
+    const stripWords = variant === "partly" || variant === "unknown" ? stripText(row) : null;
     const strip =
-      reply !== undefined && (variant === "partly" || variant === "unknown")
-        ? {
-            open: openStrips.has(row.id),
-            id: `${stripBaseId}-why-${row.id}`,
-            definition: definitionOf(reply, variant === "partly" ? "partly" : "unknown"),
-          }
+      stripWords !== null
+        ? { open: openStrips.has(row.id), id: `${stripBaseId}-why-${row.id}`, text: stripWords }
         : null;
 
     return (
@@ -437,14 +462,22 @@ export function ToPackList({
           )}
         >
           <div className="min-w-0 flex-1 space-y-0.5">
-            {/* Line 1: the number, the customer (cut to fit), and the words. */}
-            <div className="flex min-w-0 items-center gap-x-2">
+            {/* Line 1: the number, the customer (cut to fit), and the words.
+                F3 S1R-a FR1 (OC-5): it wraps, so a long answer word ("Nothing
+                taken out (before order linking)") goes to the next line at
+                390 px instead of running under "Open"; the answer word may
+                wrap inside itself too (no nowrap, no shrink-0). */}
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
               <span className="shrink-0 font-mono text-sm font-medium">#{row.orderNumber}</span>
               {row.customerName && (
                 <span className="min-w-0 truncate text-xs text-muted-foreground">{row.customerName}</span>
               )}
               {showStatus && <span className="shrink-0 text-xs text-muted-foreground">{word}</span>}
-              {answer && <span className={cn("shrink-0 rounded px-1.5 text-xs", answer.tone)}>{answer.text}</span>}
+              {answer && (
+                <span data-testid="to-pack-answer-word" className={cn("rounded px-1.5 text-xs", answer.tone)}>
+                  {answer.text}
+                </span>
+              )}
             </div>
             {/* Line 2: the store, "N units", the age. */}
             <div className="flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
@@ -472,7 +505,8 @@ export function ToPackList({
               </p>
             )}
           </div>
-          <span className="shrink-0 text-xs text-muted-foreground">
+          {/* OC-5: on the first line, at the right, however many lines the row grows to. */}
+          <span data-testid="to-pack-row-action" className="shrink-0 self-start text-xs leading-5 text-muted-foreground">
             {gateLabel ?? (isOpening ? "Opening…" : OPEN_WORD)}
           </span>
         </button>
@@ -480,6 +514,7 @@ export function ToPackList({
           <>
             <button
               type="button"
+              aria-label={stripAriaLabel(row.orderNumber)}
               aria-expanded={strip.open}
               aria-controls={strip.id}
               onClick={() => toggleStrip(row.id)}
@@ -491,9 +526,8 @@ export function ToPackList({
                 className={cn("h-3.5 w-3.5 shrink-0 transition-transform", strip.open && "rotate-180")}
               />
             </button>
-            <div id={strip.id} hidden={!strip.open} className="space-y-1 px-3 pb-1 text-xs text-muted-foreground">
-              <p>{strip.definition}</p>
-              {partly && <p>{partly.line}</p>}
+            <div id={strip.id} hidden={!strip.open} className="px-3 pb-1 text-xs text-muted-foreground">
+              <p>{strip.text}</p>
             </div>
           </>
         )}
@@ -600,14 +634,16 @@ export function ToPackList({
       <>
         {mainHits.map((row) => renderRow(row, "to-pack"))}
         {!searching && mainRows.length === 0 && note(EMPTY_TO_PACK)}
-        {/* Spec §15.1: Couldn't check, only when it has rows, its count in a warning tone. */}
+        {/* Spec §15.1: Couldn't check, only when it has rows, its count in a warning
+            tone: the cart's amber (F3 S1R-a FR1, OC-6; the bare
+            text-warning-foreground is near-black in light mode). */}
         {(searching ? unknownHits.length > 0 : unknownRows.length > 0) && (
           <Fold
             id={unknownId}
             label={
               <>
                 {`${FOLD_LABELS.unknown} `}
-                <span data-testid="unknown-fold-count" className="font-semibold text-warning-foreground">
+                <span data-testid="unknown-fold-count" className="font-semibold text-amber-700 dark:text-amber-400">
                   {`(${counts.unknown})`}
                 </span>
               </>

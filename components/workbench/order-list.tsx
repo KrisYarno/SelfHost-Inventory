@@ -116,13 +116,25 @@ interface OrderListProps {
  *
  *   - The note goes on the FIRST store-order cart line of each product only
  *     (PX-3), when `elsewhereByProduct[p] > 0` (the units already covered).
- *   - Its target M is defined only when (a) the product has exactly one
- *     store-order cart line, (b) the order has NO `bundle`-class skipped line
- *     (the kit-sum shape, G2-4; FV-7 (a): conservative on WPC orders too), and
- *     the line carries `neededQuantity` (F2; a line without it gets the plain
- *     note). Then M = max(0, neededQuantity − covered). The instruction shows
- *     when the cart holds more than M (the row decides, `cartRowNote`), and
- *     the row's shortfall line is measured against M (FV-4).
+ *   - Its target M is defined only when ALL of these hold:
+ *       (a) the product has exactly one store-order cart line;
+ *       (b) the order has NO `bundle`-class skipped line (the kit-sum shape,
+ *           G2-4; FV-7 (a): conservative on WPC orders too);
+ *       - the line carries `neededQuantity` (F2; a line without it gets the
+ *         plain note);
+ *       - FR1 CR-1 (= OC-1): the cart still holds EVERY store line the build
+ *         put there (`builtCartCount`). `covered` is per ORDER, so once a
+ *         store line is binned, (a) read from the live cart can single out a
+ *         line whose sibling was the one the covered units stood for, and
+ *         "remove it" or "lower this to M" would under-deduct. Conservative:
+ *         a binned line of ANY product turns every instruction off;
+ *       - FR1 CR-2: no hand-added (`manual`) line of the same product is in
+ *         the cart: following the instruction beside one could over-deduct.
+ *     Then M = max(0, neededQuantity − covered). The instruction shows when
+ *     the cart holds more than M (the row decides, `cartRowNote`), and the
+ *     row's shortfall line is measured against M (FV-4). When M is not
+ *     defined, the note is the plain "N already covered for this order" and
+ *     the shortfall line is measured as before S1R.
  *
  * `neededQuantity` is the build's, `elsewhereByProduct` the latest stamp's
  * (F2 mixed ages): a re-stamp that raises the covered units moves the note
@@ -131,7 +143,8 @@ interface OrderListProps {
 export function cartRowNotes(
   orderItems: readonly OrderItem[],
   elsewhereByProduct: Record<number, number> | null,
-  skippedLines: readonly UnmappedExternalItem[]
+  skippedLines: readonly UnmappedExternalItem[],
+  builtCartCount: number | null
 ): Map<string, CartRowNote> {
   const notes = new Map<string, CartRowNote>();
   if (!elsewhereByProduct) return notes;
@@ -139,6 +152,12 @@ export function cartRowNotes(
   const linesOf = new Map<number, number>();
   for (const item of storeLines) linesOf.set(item.product.id, (linesOf.get(item.product.id) ?? 0) + 1);
   const bundlePresent = skippedLines.some((line) => classifySkippedLine(line) === "bundle");
+  // CR-1: every line the build put in the cart is still there.
+  const cartWhole = orderItems.filter((item) => item.source === "wc-order").length === builtCartCount;
+  // CR-2: the products a hand-added line also holds (an absent source is manual, as `addItem` reads it).
+  const handAdded = new Set(
+    orderItems.filter((item) => (item.source ?? "manual") === "manual").map((item) => item.product.id)
+  );
   const noted = new Set<number>();
   for (const item of storeLines) {
     const productId = item.product.id;
@@ -146,7 +165,12 @@ export function cartRowNotes(
     noted.add(productId);
     const covered = elsewhereByProduct[productId] ?? 0;
     if (!(covered > 0)) continue;
-    const targetDefined = linesOf.get(productId) === 1 && !bundlePresent && item.neededQuantity !== undefined;
+    const targetDefined =
+      linesOf.get(productId) === 1 &&
+      !bundlePresent &&
+      item.neededQuantity !== undefined &&
+      cartWhole &&
+      !handAdded.has(productId);
     notes.set(item.fulfillmentItemId as string, {
       covered,
       target: targetDefined ? Math.max(0, (item.neededQuantity as number) - covered) : null,
@@ -163,7 +187,12 @@ export function OrderList({ readOnly = false }: OrderListProps = {}) {
   // its lines, for the store-order rows' own note (none on a refused order,
   // FR4). F3 S1R-a: the note's rule is `cartRowNotes`.
   const { band, rowNotes: elsewhereByProduct } = orderGates(selectedExternalOrder);
-  const notes = cartRowNotes(orderItems, elsewhereByProduct, unmappedExternalItems);
+  const notes = cartRowNotes(
+    orderItems,
+    elsewhereByProduct,
+    unmappedExternalItems,
+    selectedExternalOrder?.builtCartCount ?? null
+  );
   const bandLine = band ? (
     <p data-testid="order-deduction-band" className={cn("mx-4 mt-3 rounded-lg px-3 py-2 text-xs", toneClasses.warning)}>
       {band}

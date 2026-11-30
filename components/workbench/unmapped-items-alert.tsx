@@ -45,8 +45,14 @@ import {
 // no control. The other classes keep their layout and copy until S3.
 // ---------------------------------------------------------------------------
 
-/** VERBATIM (plan F9): the header, by the count of items listed. */
-function headerSentence(count: number): string {
+/**
+ * VERBATIM (plan F9): the header, by the count of NON-bundle items listed (F3
+ * S1R-a FR1, OC-7: a bundle does come out of stock, from Order Details, so it
+ * is never counted here). With none, there is no header sentence: the Bundles
+ * group label below says what the lines are.
+ */
+function headerSentence(count: number): string | null {
+  if (count === 0) return null;
   return `${count} ${count === 1 ? "item" : "items"} won't come out of stock:`;
 }
 
@@ -130,6 +136,10 @@ export function UnmappedItemsAlert({
 
   if (items.length === 0) return null;
 
+  // OC-7: the header counts what won't come out of stock: every line but the bundles.
+  const bundleLines = grouped.find((group) => group.lineClass === "bundle")?.lines.length ?? 0;
+  const header = headerSentence(items.length - bundleLines);
+
   const handleMapClick = (item: MapDialogItem) => {
     // P2: only allow mapping when we actually have an external reference,
     // otherwise the POST would create a broken ProductLink with empty ids.
@@ -156,9 +166,12 @@ export function UnmappedItemsAlert({
       >
         {/* Header — F3 S1R-a (plan F9): how many items won't come out of
             stock; the groups below say why, per class, so a bundle is still
-            never called "not set up". */}
+            never called "not set up". FR1 (OC-7): bundles are not counted;
+            with only bundles there is no sentence, and the toggle is named
+            by the Bundles group label (its only group). */}
         <button
           data-testid="skipped-lines-header"
+          aria-label={header === null ? `${SKIPPED_LINE_LABEL.bundle} (${bundleLines})` : undefined}
           onClick={() => setIsExpanded(!isExpanded)}
           className={cn(
             "flex w-full items-center justify-between gap-2 px-3 py-2.5",
@@ -167,9 +180,11 @@ export function UnmappedItemsAlert({
         >
           <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" />
-            <span className="font-medium text-amber-700 dark:text-amber-400">
-              {headerSentence(items.length)}
-            </span>
+            {header !== null && (
+              <span className="font-medium text-amber-700 dark:text-amber-400">
+                {header}
+              </span>
+            )}
           </div>
           <ChevronDown
             className={cn(
@@ -279,7 +294,8 @@ export function UnmappedItemsAlert({
                       {/* F3 S1R-a (plan A6): a link with no product. An admin
                           goes to the product-mappings screen to remove the
                           link; a member gets no control (the sentence already
-                          says to tell an admin). */}
+                          says to tell an admin). FR1 (OC-9): in a new tab, so
+                          the cart on this page survives. */}
                       {lineClass === "link-without-product" && isAdmin && (
                         <Button
                           asChild
@@ -287,7 +303,9 @@ export function UnmappedItemsAlert({
                           size="sm"
                           className="shrink-0 h-auto min-h-7 whitespace-normal text-xs border-amber-500/40 hover:border-amber-500/60"
                         >
-                          <Link href={PRODUCT_MAPPINGS_HREF}>{REMOVE_LINK_LABEL}</Link>
+                          <Link href={PRODUCT_MAPPINGS_HREF} target="_blank" rel="noopener noreferrer">
+                            {REMOVE_LINK_LABEL}
+                          </Link>
                         </Button>
                       )}
                     </li>

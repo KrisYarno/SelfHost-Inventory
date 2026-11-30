@@ -14,7 +14,10 @@
 //     while the cart holds MORE than M (F3 (c)); never "lower this to 0";
 //   - the shortfall line is measured against M when M is defined, and hidden
 //     once the cart holds M or more (FV-4); otherwise as before;
-//   - the note follows a re-stamp that raises the covered units (F2, mixed ages).
+//   - the note follows a re-stamp that raises the covered units (F2, mixed ages);
+//   - FR1 CR-1 (= OC-1): once ANY store line the build put in the cart is
+//     binned, no instruction shows anywhere (the covered units are per order);
+//   - FR1 CR-2: a hand-added line of the product turns its instruction off.
 // Display only: the cart's quantities never change (S3).
 
 import * as React from "react";
@@ -147,6 +150,14 @@ describe("F3 S1R-a (F3) — the instruction: one store-order line, no bundle, th
     expect(screen.queryByText(SHORTFALL)).toBeNull();
   });
 
+  it("[FR1 OC-6] the note is in the shortfall line's amber, not the bare text-warning-foreground", () => {
+    seed([line("l-1", 501, 3)], { 501: 10 }, { 501: 1 });
+    render(<OrderList />);
+    const note = screen.getByTestId("cart-row-note");
+    expect(note).toHaveClass("text-xs", "text-amber-700", "dark:text-amber-400");
+    expect(note).not.toHaveClass("text-warning-foreground");
+  });
+
   it("the cart's quantity never changes (S3): the note only says it", () => {
     seed([line("l-1", 501, 3)], { 501: 10 }, { 501: 1 });
     render(<OrderList />);
@@ -225,10 +236,22 @@ describe("F3 S1R-a (F2) — the note's target and its ages", () => {
     expect(notes()).toEqual(["3 already covered for this order · remove it from this cart"]);
   });
 
-  it("a hand-added line of the product is not a store-order line: no note, and it does not count toward (a)", () => {
+  it("[FR1 CR-2, REVERSED] a hand-added line of the product: no note on it, and the store line's note is plain (no instruction)", () => {
+    // Before FR1 this pinned "lower this to 2": the instruction ignored the
+    // hand-added unit, so following it could over-deduct (CR-2).
     seed([line("l-1", 501, 3)], { 501: 10 }, { 501: 1 });
     act(() => {
       useWorkbench.getState().addItem({ id: 501, name: "Product 501", currentQuantity: 10 } as unknown as ProductWithQuantity, 1, "manual");
+    });
+    render(<OrderList />);
+    expect(notes()).toEqual(["1 already covered for this order"]);
+    expect(document.body).not.toHaveTextContent(/lower this|remove it/);
+  });
+
+  it("[FR1 CR-2] control: a hand-added line of ANOTHER product leaves the instruction", () => {
+    seed([line("l-1", 501, 3)], { 501: 10, 502: 10 }, { 501: 1 });
+    act(() => {
+      useWorkbench.getState().addItem({ id: 502, name: "Product 502", currentQuantity: 10 } as unknown as ProductWithQuantity, 1, "manual");
     });
     render(<OrderList />);
     expect(notes()).toEqual(["1 already covered for this order · lower this to 2"]);
@@ -242,6 +265,61 @@ describe("F3 S1R-a (F2) — the note's target and its ages", () => {
       expect(note).not.toMatch(/deduct|elsewhere/i);
     }
     expect(notes()).toHaveLength(2);
+  });
+});
+
+describe("F3 S1R-a FR1 (CR-1 = OC-1) — a binned store line: no instruction while the cart is not the build's", () => {
+  const INSTRUCTION = /lower this|remove it/;
+
+  it("two store lines of one product, the FIRST binned: the remaining line's note is plain, never 'remove' or 'lower'", () => {
+    // Needs 2 and 4, 1 covered. Alone, the second line would read M = 3 and "lower this to 3".
+    seed([line("l-1", 501, 2, { name: "First" }), line("l-2", 501, 4, { name: "Second" })], { 501: 10 }, { 501: 1 });
+    act(() => {
+      useWorkbench.getState().removeItem(501, "l-1");
+    });
+    render(<OrderList />);
+    expect(useWorkbench.getState().orderItems.map((item) => item.fulfillmentItemId)).toEqual(["l-2"]);
+    expect(notes()).toEqual(["1 already covered for this order"]);
+    expect(document.body).not.toHaveTextContent(INSTRUCTION);
+    // M undefined: the shortfall line is as before S1R (the cart holds the line's need: none).
+    expect(screen.queryByText(SHORTFALL)).toBeNull();
+  });
+
+  it("the same with the SECOND line binned", () => {
+    // Alone, the first line would read M = 1 and "lower this to 1".
+    seed([line("l-1", 501, 2, { name: "First" }), line("l-2", 501, 4, { name: "Second" })], { 501: 10 }, { 501: 1 });
+    act(() => {
+      useWorkbench.getState().removeItem(501, "l-2");
+    });
+    render(<OrderList />);
+    expect(useWorkbench.getState().orderItems.map((item) => item.fulfillmentItemId)).toEqual(["l-1"]);
+    expect(notes()).toEqual(["1 already covered for this order"]);
+    expect(document.body).not.toHaveTextContent(INSTRUCTION);
+  });
+
+  it("binning a DIFFERENT product's store line also turns every instruction off (conservative, accepted)", () => {
+    seed([line("l-1", 501, 3), line("l-2", 502, 2)], { 501: 10, 502: 10 }, { 501: 1 });
+    const { unmount } = render(<OrderList />);
+    expect(notes()).toEqual(["1 already covered for this order · lower this to 2"]);
+    unmount();
+
+    act(() => {
+      useWorkbench.getState().removeItem(502, "l-2");
+    });
+    render(<OrderList />);
+    expect(notes()).toEqual(["1 already covered for this order"]);
+    expect(document.body).not.toHaveTextContent(INSTRUCTION);
+  });
+
+  it("a binned line's shortfall: measured against the line's need again (M undefined), as before S1R", () => {
+    // l-2 needs 5, 3 in stock: the cart holds 3. With l-1 binned, M is undefined.
+    seed([line("l-1", 502, 1), line("l-2", 501, 5)], { 501: 3, 502: 10 }, { 501: 1 });
+    act(() => {
+      useWorkbench.getState().removeItem(502, "l-1");
+    });
+    render(<OrderList />);
+    expect(notes()).toEqual(["1 already covered for this order"]);
+    expect(screen.getByText("5 needed · 3 in stock here · 2 not in this cart")).toBeInTheDocument();
   });
 });
 
@@ -261,22 +339,43 @@ describe("cartRowNotes (pure) — keyed by the line's fulfillmentItemId", () => 
   const bundle: UnmappedExternalItem = { name: "Kit", quantity: 1, class: "bundle" };
 
   it("null elsewhereByProduct (a refused or unknown order): no notes", () => {
-    expect(cartRowNotes([wc("a", 1, 2, 2)], null, []).size).toBe(0);
+    expect(cartRowNotes([wc("a", 1, 2, 2)], null, [], 1).size).toBe(0);
   });
 
   it("first line only; the target per the rule; a product with nothing covered gets none", () => {
-    const notesOf = cartRowNotes([wc("a", 1, 2, 2), wc("b", 1, 1, 1), wc("c", 2, 4, 4), wc("d", 3, 1, 1), manual(2)], { 1: 1, 2: 1, 3: 0 }, []);
+    const notesOf = cartRowNotes([wc("a", 1, 2, 2), wc("b", 1, 1, 1), wc("c", 2, 4, 4), wc("d", 3, 1, 1)], { 1: 1, 2: 1, 3: 0 }, [], 4);
     expect(Object.fromEntries(notesOf)).toEqual({
       a: { covered: 1, target: null },
       c: { covered: 1, target: 3 },
     });
   });
 
+  it("[FR1 CR-2, REVERSED] a manual line of the product turns its target off (it used to keep target 3)", () => {
+    const notesOf = cartRowNotes([wc("a", 1, 2, 2), wc("b", 1, 1, 1), wc("c", 2, 4, 4), wc("d", 3, 1, 1), manual(2)], { 1: 1, 2: 1, 3: 0 }, [], 4);
+    expect(Object.fromEntries(notesOf)).toEqual({
+      a: { covered: 1, target: null },
+      c: { covered: 1, target: null },
+    });
+    // A manual line of another product leaves it.
+    expect(Object.fromEntries(cartRowNotes([wc("c", 2, 4, 4), manual(9)], { 2: 1 }, [], 1))).toEqual({ c: { covered: 1, target: 3 } });
+  });
+
+  it("[FR1 CR-1] the target only while the cart holds every store line the build put there", () => {
+    const cart = [wc("c", 2, 4, 4), wc("e", 5, 1, 1)];
+    expect(Object.fromEntries(cartRowNotes(cart, { 2: 1 }, [], 2))).toEqual({ c: { covered: 1, target: 3 } });
+    // One store line fewer than the build made (a bin): every target off.
+    expect(Object.fromEntries(cartRowNotes(cart, { 2: 1 }, [], 3))).toEqual({ c: { covered: 1, target: null } });
+    // No build count (no selected order): off.
+    expect(Object.fromEntries(cartRowNotes(cart, { 2: 1 }, [], null))).toEqual({ c: { covered: 1, target: null } });
+    // Manual lines are not the build's: they do not count toward it.
+    expect(Object.fromEntries(cartRowNotes([...cart, manual(9)], { 2: 1 }, [], 2))).toEqual({ c: { covered: 1, target: 3 } });
+  });
+
   it("a bundle-class skipped line turns every target off", () => {
-    expect(Object.fromEntries(cartRowNotes([wc("c", 2, 4, 4)], { 2: 1 }, [bundle]))).toEqual({ c: { covered: 1, target: null } });
+    expect(Object.fromEntries(cartRowNotes([wc("c", 2, 4, 4)], { 2: 1 }, [bundle], 1))).toEqual({ c: { covered: 1, target: null } });
   });
 
   it("M never goes below 0", () => {
-    expect(Object.fromEntries(cartRowNotes([wc("c", 2, 1, 1)], { 2: 5 }, []))).toEqual({ c: { covered: 5, target: 0 } });
+    expect(Object.fromEntries(cartRowNotes([wc("c", 2, 1, 1)], { 2: 5 }, [], 1))).toEqual({ c: { covered: 5, target: 0 } });
   });
 });

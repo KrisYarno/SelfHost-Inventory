@@ -21,6 +21,11 @@
 // nothing read as one sentence, "[name] ×[qty] " plus the tail; the Map button
 // is "Set up", on `unmapped` only; a link with no product gets an admin link
 // to the product-mappings screen, and a member no control.
+//
+// F3 S1R-a FR1: the header counts NON-bundle items only (OC-7: a bundle does
+// come out of stock, from Order Details); with only bundles there is no header
+// sentence and the Bundles group label stands. The admin's link opens in a new
+// tab, so the cart survives (OC-9).
 
 import * as React from "react";
 import { render, screen, within } from "@testing-library/react";
@@ -161,13 +166,38 @@ describe("per-class copy", () => {
 // ---------------------------------------------------------------------------
 
 describe("header summary", () => {
-  it("never calls a bundle unmapped or not set up: the header counts it, its group names it", () => {
+  it("[FR1 OC-7] only bundle lines: no header sentence; the Bundles group label stands and names the toggle", () => {
+    // Before FR1 the header read "1 item won't come out of stock:" here: a
+    // bundle does come out of stock (from Order Details), so it is not counted.
     renderAlert([BUNDLE]);
 
     const header = screen.getByTestId("skipped-lines-header");
-    expect(header).toHaveTextContent(/^1 item won't come out of stock:$/);
-    expect(header).not.toHaveTextContent(/unmapped|not set up/i);
+    expect(header).toHaveTextContent(/^$/);
+    expect(header).not.toHaveTextContent(/won't come out of stock|unmapped|not set up/i);
+    expect(header).toHaveAccessibleName("Bundles (1)");
     expect(within(screen.getByTestId("skipped-group-bundle")).getByText("Bundles (1)")).toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent(/won't come out of stock/);
+  });
+
+  it("[FR1 OC-7] several bundle lines, collapsed: still no sentence, the toggle still opens the group", async () => {
+    const user = userEvent.setup();
+    renderAlert([BUNDLE, { ...BUNDLE, name: "Second Kit" }], { defaultExpanded: false });
+
+    const header = screen.getByTestId("skipped-lines-header");
+    expect(header).toHaveTextContent(/^$/);
+    expect(header).toHaveAccessibleName("Bundles (2)");
+    await user.click(header);
+    expect(within(screen.getByTestId("skipped-group-bundle")).getByText("Bundles (2)")).toBeInTheDocument();
+  });
+
+  it("[FR1 OC-7] a bundle beside other lines: the header counts the others only", () => {
+    renderAlert([UNMAPPED, BUNDLE, { ...BUNDLE, name: "Second Kit" }], { defaultExpanded: true });
+
+    const header = screen.getByTestId("skipped-lines-header");
+    expect(header).toHaveTextContent(/^1 item won't come out of stock:$/);
+    // The sentence names it; no aria-label overrides it.
+    expect(header).not.toHaveAttribute("aria-label");
+    expect(within(screen.getByTestId("skipped-group-bundle")).getByText("Bundles (2)")).toBeInTheDocument();
   });
 
   it("never calls a mapped-but-unavailable line unmapped or not set up", () => {
@@ -181,11 +211,12 @@ describe("header summary", () => {
     ).toBeInTheDocument();
   });
 
-  it("counts every item once in the header, and each class in its own group", () => {
+  it("counts every non-bundle item once in the header, and each class in its own group", () => {
     renderAlert([UNMAPPED, UNMAPPED, UNAVAILABLE, BUNDLE], { defaultExpanded: true });
 
     const header = screen.getByTestId("skipped-lines-header");
-    expect(header).toHaveTextContent(/^4 items won't come out of stock:$/);
+    // FR1 OC-7: 3, not 4 (the bundle is not counted).
+    expect(header).toHaveTextContent(/^3 items won't come out of stock:$/);
     expect(within(screen.getByTestId("skipped-group-unmapped")).getByText("Not set up (2)")).toBeInTheDocument();
     expect(within(screen.getByTestId("skipped-group-unavailable")).getByText("Mapped but unavailable (1)")).toBeInTheDocument();
     expect(within(screen.getByTestId("skipped-group-bundle")).getByText("Bundles (1)")).toBeInTheDocument();
@@ -437,6 +468,13 @@ describe("F3 S1R-a — an item not set up and an item linked to nothing, in plai
     expect(screen.queryByRole("button", { name: /^(map|set up)$/i })).not.toBeInTheDocument();
     const link = screen.getByRole("link", { name: "Remove the link, then set it up" });
     expect(link).toHaveAttribute("href", "/admin/product-mappings");
+  });
+
+  it("[FR1 OC-9] the admin's link opens in a new tab, so the cart on this page survives", () => {
+    renderAlert([LINKED_TO_NOTHING]);
+    const link = screen.getByRole("link", { name: "Remove the link, then set it up" });
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
   });
 
   it("a member gets no control on it (the sentence already says to tell an admin)", () => {

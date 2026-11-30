@@ -17,7 +17,7 @@
 import * as React from "react";
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import type { QueueAllReply, QueueListReply, QueueRow } from "@/types/workbench-queue";
-import type { OrderItem, SelectedExternalOrder } from "@/types/workbench";
+import type { OrderItem, SelectedExternalOrder, UnmappedExternalItem } from "@/types/workbench";
 import type { OrderDeduction } from "@/lib/reconciliation/order-deduction-state";
 import type { ProductWithQuantity } from "@/types/product";
 import {
@@ -155,6 +155,17 @@ const selected = (deduction: OrderDeduction | undefined): SelectedExternalOrder 
   nativeStatus: "processing",
   deduction,
 });
+
+/** The opened order's banner, with the build's skipped lines in the store (FR1 CR-6). */
+function banner(deduction: OrderDeduction | undefined, skipped: UnmappedExternalItem[]) {
+  act(() => {
+    useWorkbench.setState({ unmappedExternalItems: skipped });
+  });
+  renderList(selected(deduction));
+}
+const NOT_SET_UP: UnmappedExternalItem = { name: "Mystery 5mg", quantity: 1, externalProductId: "wc-1", class: "unmapped" };
+const LINKED_TO_NOTHING: UnmappedExternalItem = { name: "Orphan 10mg", quantity: 1, externalProductId: "wc-2", class: "link-without-product" };
+const BUNDLE_LINE: UnmappedExternalItem = { name: "Kit", quantity: 1, isBundle: true, class: "bundle" };
 
 /** The opened order's cart: one store-order line of product 501, cart 3 (`null`: no neededQuantity). */
 function cart(deduction: OrderDeduction | undefined, neededQuantity: number | null = 3) {
@@ -326,12 +337,15 @@ const TABLE: GatingRow[] = [
     ],
   },
   {
+    // FR1 CR-6 (= OC-3): no longer `deduction.untrackedLines`, which also counts
+    // lines already fulfilled; the alert lists only the open ones.
     text: "2 items not set up",
-    field: "selectedOrder.deduction.untrackedLines (the banner pill)",
-    shown: () => renderList(selected(orderDeduction({ untrackedLines: 2 }))),
+    field: "the build's open skipped lines of class unmapped or link-without-product (the banner pill)",
+    shown: () => banner(orderDeduction({ untrackedLines: 2 }), [NOT_SET_UP, LINKED_TO_NOTHING]),
     hidden: [
-      ["untrackedLines 0", () => renderList(selected(orderDeduction({ untrackedLines: 0 })))],
-      ["no deduction", () => renderList(selected(undefined))],
+      ["no such open line, though untrackedLines is 2 (fulfilled)", () => banner(orderDeduction({ untrackedLines: 2 }), [])],
+      ["only other classes (a bundle)", () => banner(orderDeduction({ untrackedLines: 0 }), [BUNDLE_LINE, BUNDLE_LINE])],
+      ["no deduction", () => banner(undefined, [NOT_SET_UP, LINKED_TO_NOTHING])],
     ],
   },
   // -- The opened order's cart --

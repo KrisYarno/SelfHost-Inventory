@@ -553,7 +553,9 @@ describe("M3-3 — the folds", () => {
     renderList();
     const toggle = screen.getByRole("button", { name: "Couldn't check (1)" });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(screen.getByTestId("unknown-fold-count")).toHaveClass("text-warning-foreground");
+    // FR1 OC-6: the cart's amber, not the bare text-warning-foreground (near-black in light mode).
+    expect(screen.getByTestId("unknown-fold-count")).toHaveClass("text-amber-700", "dark:text-amber-400");
+    expect(screen.getByTestId("unknown-fold-count")).not.toHaveClass("text-warning-foreground");
     expect(screen.getByTestId("unknown-fold-count")).toHaveTextContent("(1)");
     expect(toggle.nextElementSibling).toHaveTextContent(FIXTURE_DEFINITIONS.unknown);
     expect(toggle.nextElementSibling).toBeVisible();
@@ -884,9 +886,12 @@ describe("M3-3 — Show all (F3 S1R-a: Find any order)", () => {
     expect(orderRow("D1")).not.toHaveTextContent("before order linking");
     expect(orderRow("E1")).toHaveTextContent("Couldn't check");
     // not-eligible: the answer word comes from the status gate (refunded is
-    // cancelled), so the status word does not repeat it.
+    // cancelled). [FR1 OC-4, REVERSED] the status word shows unless it would
+    // REPEAT the answer word: "Refunded" is news beside "Cancelled" (it was
+    // hidden before FR1).
     expect(orderRow("F1")).toHaveTextContent("Cancelled");
-    expect(orderRow("F1")).not.toHaveTextContent("Refunded");
+    expect(orderRow("F1")).toHaveTextContent("Refunded");
+    expect(orderRow("F1").textContent!.match(/Cancelled/g)).toHaveLength(1);
     expect(orderRow("F1")).not.toHaveTextContent(/Done|Nothing taken out|Partly done|Couldn't check/);
     // Every row opens; the gates apply at the cart.
     expect(orderRow("F1")).toBeEnabled();
