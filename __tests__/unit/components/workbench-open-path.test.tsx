@@ -197,7 +197,7 @@ const X_QUEUE_REPLY = makeQueueOrderReply({
   id: "ord-x",
   orderNumber: "9001",
   bucket: "partly",
-  deduction: makeQueueDeduction({ state: "partly", reasons: ["owed"], orderedUnits: 2, takenUnits: 1, elsewhereUnits: 1 }),
+  deduction: makeQueueDeduction({ state: "partly", reasons: ["owed"], orderedUnits: 2, takenUnits: 1, owedUnits: 1, elsewhereUnits: 1 }),
   elsewhereByProduct: { 501: 1 },
 });
 const X_DEDUCTION = {
@@ -205,6 +205,7 @@ const X_DEDUCTION = {
   reasons: ["owed"],
   orderedUnits: 2,
   takenUnits: 1,
+  owedUnits: 1,
   elsewhereUnits: 1,
   untrackedLines: 0,
   elsewhereByProduct: { 501: 1 },

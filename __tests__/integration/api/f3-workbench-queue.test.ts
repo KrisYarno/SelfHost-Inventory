@@ -24,6 +24,12 @@
  *
  * The clock is faked (Date only, unless a case fakes the timers too), so the
  * route's `new Date()` is exactly NOW and the 7/90-day edges are exact.
+ *
+ * F3 S1R-a (plan A2, F6, F10/F11, skew (a)): the wire gains
+ * `deduction.owedUnits`, `counts.unknown` and `definitions.unknown`; an
+ * unknown row is never counted as partly but is still listed; the §15.2
+ * definitions; and the `828b2fa` order guard (frozen in
+ * `__tests__/fixtures/s1-guards-828b2fa.ts`) accepts every S1R order reply.
  */
 
 jest.mock("@/lib/prisma", () => ({
@@ -54,11 +60,11 @@ import {
   QUEUE_ALL_PAGE_SIZE,
   QUEUE_BUDGET_MS,
   QUEUE_CHUNK_SIZE,
-  QUEUE_DEFINITIONS,
   QUEUE_ROW_CEILING,
   WORKBENCH_QUEUE_SELECT,
   readWorkbenchQueue,
 } from "@/lib/workbench/queue";
+import { QUEUE_DEFINITIONS } from "@/lib/workbench/to-pack-copy";
 import { GET } from "@/app/api/workbench/queue/route";
 import { QUEUE_ERROR_CODES, isQueueOrderReply } from "@/types/workbench-queue";
 import {
@@ -73,8 +79,12 @@ import {
   QUEUE_ORDER_ROW_KEYS,
   QUEUE_ROW_KEYS,
   QUEUE_STORE_KEYS,
+  makeQueueListReply,
   makeQueueOrderReply,
+  makeQueueRow,
+  makeS1ListReply,
 } from "../../fixtures/workbench-queue";
+import { isQueueOrderReply as s1IsQueueOrderReply } from "../../fixtures/s1-guards-828b2fa";
 
 // ---------------------------------------------------------------------------
 // The fake database
@@ -621,7 +631,7 @@ describe("the population", () => {
     const res = await get();
     expect(ids(res.body.orders)).toEqual(["pending-processing"]);
     expect(res.body.orders[0].bucket).toBe("to-pack");
-    expect(res.body.counts).toEqual({ toPack: 1, partly: 0, older: 0 });
+    expect(res.body.counts).toEqual({ toPack: 1, partly: 0, older: 0, unknown: 0 });
   });
 
   it("[R4, ruling B] native cancelled with internal processing is read by the database arm, then excluded in memory", async () => {
@@ -636,7 +646,7 @@ describe("the population", () => {
     expect(rowReads()[0].where.id.in.sort()).toEqual(["fulfilled-refunded", "processing-cancelled"]);
     // ...but `isEligibleStatus` drops them from every list and count.
     expect(res.body.orders).toEqual([]);
-    expect(res.body.counts).toEqual({ toPack: 0, partly: 0, older: 0 });
+    expect(res.body.counts).toEqual({ toPack: 0, partly: 0, older: 0, unknown: 0 });
     const older = await get("?view=older");
     expect(older.body.orders).toEqual([]);
   });
@@ -649,7 +659,7 @@ describe("the population", () => {
     expect(list.body.orders.map((o: any) => [o.id, o.bucket, o.deduction.reasons])).toEqual([
       ["override", "partly", ["untracked-lines"]],
     ]);
-    expect(list.body.counts).toEqual({ toPack: 0, partly: 1, older: 0 });
+    expect(list.body.counts).toEqual({ toPack: 0, partly: 1, older: 0, unknown: 0 });
     const all = await get("?view=all");
     expect(all.body.orders[0].deductionWord).toBe("partly");
     const one = await get("?orderId=override");
@@ -679,7 +689,7 @@ describe("the population", () => {
       ],
     });
     expect(ids(toPack.body.orders).sort()).toEqual(["e-7d-plus", "e-recent-old-created", "n-recent"]);
-    expect(toPack.body.counts).toEqual({ toPack: 3, partly: 0, older: 3 });
+    expect(toPack.body.counts).toEqual({ toPack: 3, partly: 0, older: 3, unknown: 0 });
 
     const older = await get("?view=older");
     expect(ids(older.body.orders).sort()).toEqual(["e-7d-exact", "e-90d-plus", "n-10d"]);
@@ -746,7 +756,9 @@ describe("buckets and counts", () => {
     const res = await get();
     expect(res.status).toBe(200);
     expect(res.body.scope).toBe("ok");
-    expect(res.body.counts).toEqual({ toPack: 2, partly: 3, older: 2 });
+    // F3 S1R-a (spec §15.1): the refused row is Couldn't check, never partly,
+    // and it is still listed, in the one date sort.
+    expect(res.body.counts).toEqual({ toPack: 2, partly: 2, older: 2, unknown: 1 });
     expect(ids(res.body.orders)).toEqual(["partly-old", "refused", "pack-mid", "partly-new", "pack-new"]);
     const byId = Object.fromEntries(res.body.orders.map((o: any) => [o.id, o]));
     expect(byId["pack-new"].bucket).toBe("to-pack");
@@ -756,6 +768,7 @@ describe("buckets and counts", () => {
       reasons: ["owed"],
       orderedUnits: 5,
       takenUnits: 2,
+      owedUnits: 3,
       elsewhereUnits: 0,
       untrackedLines: 0,
     });
@@ -767,6 +780,7 @@ describe("buckets and counts", () => {
       reasons: ["match-error"],
       orderedUnits: -1,
       takenUnits: null,
+      owedUnits: null,
       elsewhereUnits: null,
       untrackedLines: 0,
     });
@@ -781,7 +795,7 @@ describe("buckets and counts", () => {
     install(seed(mixedQueue()));
     const res = await get("?view=older");
     expect(ids(res.body.orders)).toEqual(["older-b", "older-a"]);
-    expect(res.body.counts).toEqual({ toPack: 2, partly: 3, older: 2 });
+    expect(res.body.counts).toEqual({ toPack: 2, partly: 2, older: 2, unknown: 1 });
   });
 
   it("done is dropped from every list and count (it is reached through Show all)", async () => {
@@ -794,14 +808,57 @@ describe("buckets and counts", () => {
     expect(all.body.orders.find((o: any) => o.id === "done").deductionWord).toBe("deducted");
   });
 
-  it("the definitions are the plan's exact strings", () => {
+  it("the definitions are the spec's exact strings (F3 S1R-a: §15.2, approved)", () => {
     expect(QUEUE_DEFINITIONS).toEqual({
-      toPack: "Paid orders from the last 7 days with no deduction linked to them in this app.",
+      toPack: "Paid orders from the last 7 days. No stock taken out in this app is linked to them yet.",
       partly:
-        "Orders from the last 90 days where some lines have a deduction linked here and some do not, or a line can't be tracked here.",
-      older: "Paid orders from 8 to 90 days ago with no deduction linked to them in this app.",
+        "Paid orders from the last 90 days with some stock taken out and linked to them, but not all, or with an item that isn't set up, so the app can't tell if they're finished.",
+      older: "Paid orders from 8 to 90 days ago. No stock taken out in this app is linked to them yet.",
+      unknown:
+        "The app couldn't work out what was taken out for these orders. Check each one before packing, and tell an admin.",
     });
     expect(FIXTURE_DEFINITIONS).toEqual(QUEUE_DEFINITIONS);
+    expect(Object.isFrozen(QUEUE_DEFINITIONS)).toBe(true);
+  });
+
+  it("[F3 S1R-a] unknown is never partly: counted on its own at any age, listed in To pack only, never in Older", async () => {
+    install(
+      seed([
+        ...mixedQueue(),
+        // Refused, 40 days old: an unknown row is in the to-pack listing from
+        // the whole 90-day window, like a partly row, and never in Older.
+        { id: "refused-old", orderNumber: "EF-3002", externalCreatedAt: ago(40 * DAY), items: [{ productId: 3, quantity: -2 }] },
+      ]),
+    );
+    const toPack = await get();
+    expect(toPack.body.counts).toEqual({ toPack: 2, partly: 2, older: 2, unknown: 2 });
+    const rows = toPack.body.orders.map((o: any) => [o.id, o.bucket]);
+    expect(rows.filter(([, bucket]: [string, string]) => bucket === "unknown").map(([id]: [string]) => id)).toEqual([
+      "refused-old",
+      "refused",
+    ]);
+    // The partly count is exactly the partly rows: no unknown row in it.
+    expect(rows.filter(([, bucket]: [string, string]) => bucket === "partly")).toHaveLength(toPack.body.counts.partly);
+    const older = await get("?view=older");
+    expect(ids(older.body.orders)).not.toContain("refused-old");
+    expect(older.body.counts).toEqual(toPack.body.counts);
+  });
+
+  it("[F3 S1R-a A2] every list row carries the owner's owedUnits, by state", async () => {
+    install(seed(mixedQueue()));
+    const res = await get();
+    const owed = Object.fromEntries(res.body.orders.map((o: any) => [o.id, [o.deduction.state, o.deduction.owedUnits]]));
+    expect(owed).toEqual({
+      // none: every ordered unit (the seed's default line is 2 of product 1).
+      "pack-new": ["none", 2],
+      "pack-mid": ["none", 2],
+      "partly-new": ["partly", 3],
+      // Everything mapped was taken; its unmapped line is untracked, not owed.
+      "partly-old": ["partly", 0],
+      refused: ["unknown", null],
+    });
+    const done = await get("?orderId=done");
+    expect(done.body.order.deduction.owedUnits).toBe(0);
   });
 
   it("line facts: lines and units still to fulfil, and every undeductible line (unmapped, null product, bundle)", async () => {
@@ -866,7 +923,7 @@ describe("buckets and counts", () => {
       ]),
     );
     const list = await get();
-    expect(list.body.counts).toEqual({ toPack: 0, partly: 0, older: 0 });
+    expect(list.body.counts).toEqual({ toPack: 0, partly: 0, older: 0, unknown: 0 });
     const one = await get("?orderId=wpc");
     expect(one.body.order.bucket).toBe("done");
     expect(one.body.order.deduction).toEqual({
@@ -874,6 +931,7 @@ describe("buckets and counts", () => {
       reasons: [],
       orderedUnits: 3,
       takenUnits: 3,
+      owedUnits: 0,
       elsewhereUnits: 0,
       untrackedLines: 0,
     });
@@ -882,10 +940,10 @@ describe("buckets and counts", () => {
   it("[FR1 A2/A3] an order whose only deduction is a product it never named: partly (not To pack), elsewhere, no row note", async () => {
     install(seed([{ id: "extra-only", items: [{ productId: 1, quantity: 2 }], ledger: [{ productId: 9, out: 1 }] }]));
     const list = await get();
-    expect(list.body.counts).toEqual({ toPack: 0, partly: 1, older: 0 });
+    expect(list.body.counts).toEqual({ toPack: 0, partly: 1, older: 0, unknown: 0 });
     expect(list.body.orders.map((o: any) => [o.id, o.bucket])).toEqual([["extra-only", "partly"]]);
     const one = await get("?orderId=extra-only");
-    expect(one.body.order.deduction).toMatchObject({ state: "partly", reasons: ["owed"], elsewhereUnits: 1 });
+    expect(one.body.order.deduction).toMatchObject({ state: "partly", reasons: ["owed"], elsewhereUnits: 1, owedUnits: 2 });
     expect(one.body.order.elsewhereByProduct).toEqual({});
   });
 
@@ -1172,7 +1230,7 @@ describe("order mode (G1-25)", () => {
       id: "one",
       store: { integrationId: INT_B, name: "Awake Store" },
       bucket: "not-eligible",
-      deduction: { state: "partly", reasons: ["owed"], elsewhereUnits: 2, takenUnits: 2, orderedUnits: 3 },
+      deduction: { state: "partly", reasons: ["owed"], elsewhereUnits: 2, takenUnits: 2, orderedUnits: 3, owedUnits: 1 },
       elsewhereByProduct: { 7: 2 },
     });
     expect(isQueueOrderReply(res.body)).toBe(true);
@@ -1477,6 +1535,23 @@ describe("isQueueOrderReply (R2-2)", () => {
     expect(isQueueOrderReply(makeQueueOrderReply({ elsewhereByProduct: null, bucket: "unknown" }))).toBe(true);
   });
 
+  it("[F3 S1R-a FV-1, FV-6] owedUnits is a count, null, or ABSENT (an S1 server's reply is still an order reply)", () => {
+    const withOwed = (owedUnits: unknown) => {
+      const reply: any = makeQueueOrderReply();
+      reply.order.deduction = { ...reply.order.deduction, owedUnits };
+      return reply;
+    };
+    expect(isQueueOrderReply(withOwed(0))).toBe(true);
+    expect(isQueueOrderReply(withOwed(4))).toBe(true);
+    expect(isQueueOrderReply(withOwed(null))).toBe(true);
+    const s1: any = makeQueueOrderReply();
+    delete s1.order.deduction.owedUnits;
+    expect("owedUnits" in s1.order.deduction).toBe(false);
+    expect(isQueueOrderReply(s1)).toBe(true);
+    // An undefined value reads as absent (JSON never carries one).
+    expect(isQueueOrderReply(withOwed(undefined))).toBe(true);
+  });
+
   it.each([
     ["null", null],
     ["a string", "ok"],
@@ -1507,6 +1582,27 @@ describe("isQueueOrderReply (R2-2)", () => {
         order: { ...makeQueueOrderReply().order, deduction: { ...makeQueueOrderReply().order.deduction, takenUnits: "2" } },
       },
     ],
+    [
+      "an owed string",
+      {
+        ...makeQueueOrderReply(),
+        order: { ...makeQueueOrderReply().order, deduction: { ...makeQueueOrderReply().order.deduction, owedUnits: "2" } },
+      },
+    ],
+    [
+      "a negative owed figure",
+      {
+        ...makeQueueOrderReply(),
+        order: { ...makeQueueOrderReply().order, deduction: { ...makeQueueOrderReply().order.deduction, owedUnits: -1 } },
+      },
+    ],
+    [
+      "a fractional owed figure",
+      {
+        ...makeQueueOrderReply(),
+        order: { ...makeQueueOrderReply().order, deduction: { ...makeQueueOrderReply().order.deduction, owedUnits: 1.5 } },
+      },
+    ],
     ["no elsewhereByProduct", (() => { const r: any = makeQueueOrderReply(); delete r.order.elsewhereByProduct; return r; })()],
     ["a non-numeric elsewhere key", makeQueueOrderReply({ elsewhereByProduct: { abc: 1 } as any })],
     ["a negative elsewhere value", makeQueueOrderReply({ elsewhereByProduct: { 7: -1 } })],
@@ -1516,5 +1612,89 @@ describe("isQueueOrderReply (R2-2)", () => {
     ["a non-boolean beforeLinking", makeQueueOrderReply({ beforeLinking: "no" as any })],
   ])("rejects %s", (_label, value) => {
     expect(isQueueOrderReply(value)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F3 S1R-a: the skew pins, server side (plan Invariants "Skew (a)", F6)
+// ---------------------------------------------------------------------------
+
+describe("[F3 S1R-a skew (a)] the 828b2fa order guard, frozen verbatim, accepts every S1R order reply", () => {
+  it("the real route's reply for every bucket, unknown and not-eligible included", async () => {
+    install(
+      seed([
+        ...mixedQueue(),
+        { id: "cancelled", orderNumber: "AB-6001", internalStatus: "cancelled", nativeStatus: "cancelled" },
+      ]),
+    );
+    const buckets = new Set<string>();
+    for (const order of [...mixedQueue(), { id: "cancelled" }]) {
+      const { status, body } = await get(`?orderId=${order.id}`);
+      expect(status).toBe(200);
+      // The S1R reply carries what S1 never sent...
+      expect(Object.prototype.hasOwnProperty.call(body.order.deduction, "owedUnits")).toBe(true);
+      // ...and an S1 tab still reads it as an order reply.
+      expect(s1IsQueueOrderReply(body)).toBe(true);
+      buckets.add(body.order.bucket);
+    }
+    expect(Array.from(buckets).sort()).toEqual(["done", "not-eligible", "partly", "to-pack", "unknown"]);
+  });
+
+  it("the fixture builder's order reply, with each owedUnits shape the S1R server sends", () => {
+    for (const owedUnits of [0, 3, null]) {
+      const reply = makeQueueOrderReply({ deduction: { ...makeQueueOrderReply().order.deduction, owedUnits } });
+      expect(s1IsQueueOrderReply(reply)).toBe(true);
+    }
+  });
+
+  it("the frozen guard is the real S1 guard: it still rejects what S1 rejected (not vacuous)", () => {
+    expect(s1IsQueueOrderReply(null)).toBe(false);
+    expect(s1IsQueueOrderReply({ ...makeQueueOrderReply(), scope: "no-memberships" })).toBe(false);
+    expect(s1IsQueueOrderReply(makeQueueOrderReply({ bucket: "lost" as any }))).toBe(false);
+    const noTaken: any = makeQueueOrderReply();
+    delete noTaken.order.deduction.takenUnits;
+    expect(s1IsQueueOrderReply(noTaken)).toBe(false);
+  });
+});
+
+describe("[F3 S1R-a F6] makeS1ListReply builds the S1 shape the client's rollback pins stand on", () => {
+  const PARTLY = makeQueueRow({
+    id: "p-1",
+    bucket: "partly",
+    deduction: { ...makeQueueRow().deduction, state: "partly", reasons: ["owed"], takenUnits: 1, owedUnits: 1 },
+  });
+  const UNKNOWN = makeQueueRow({
+    id: "u-1",
+    bucket: "unknown",
+    deduction: { ...makeQueueRow().deduction, state: "unknown", reasons: ["match-error"], takenUnits: null, owedUnits: null, elsewhereUnits: null },
+  });
+
+  it("no counts.unknown (counted in partly, as S1 did), no definitions.unknown, no owedUnits on any row", () => {
+    const orders = [makeQueueRow(), PARTLY, UNKNOWN];
+    const s1r = makeQueueListReply({ orders, counts: { toPack: 1, partly: 1, older: 2, unknown: 1 } });
+    const s1: any = makeS1ListReply({ orders, counts: { toPack: 1, partly: 1, older: 2, unknown: 1 } });
+    expect(s1.counts).toEqual({ toPack: 1, partly: 2, older: 2 });
+    expect(Object.keys(s1.definitions).sort()).toEqual(["older", "partly", "toPack"]);
+    expect(s1.definitions.toPack).toBe("Paid orders from the last 7 days with no deduction linked to them in this app.");
+    for (const row of s1.orders) expect(Object.prototype.hasOwnProperty.call(row.deduction, "owedUnits")).toBe(false);
+    // Nothing else moved: the rows are the S1R rows less that one key.
+    expect(s1.orders.map((row: any) => row.id)).toEqual(["order-1", "p-1", "u-1"]);
+    expect(s1.orders[2].deduction).toEqual({
+      state: "unknown",
+      reasons: ["match-error"],
+      orderedUnits: 2,
+      takenUnits: null,
+      elsewhereUnits: null,
+      untrackedLines: 0,
+    });
+    // The S1R builder it starts from is untouched (no shared object mutated).
+    expect(s1r.orders[1].deduction.owedUnits).toBe(1);
+    expect(PARTLY.deduction.owedUnits).toBe(1);
+  });
+
+  it("counts from the rows by default, and null for no-memberships", () => {
+    const s1: any = makeS1ListReply({ orders: [makeQueueRow(), UNKNOWN] });
+    expect(s1.counts).toEqual({ toPack: 1, partly: 1, older: 0 });
+    expect((makeS1ListReply({ scope: "no-memberships", counts: null, orders: [] }) as any).counts).toBeNull();
   });
 });

@@ -374,7 +374,7 @@ describe("M3-3 — the header: the count and the server's definition", () => {
     queues["to-pack"] = listState({
       data: makeQueueListReply({
         orders: [ROW_9001, makeQueueRow({ id: "ord-2", orderNumber: "9002" })],
-        counts: { toPack: 7, partly: 0, older: 3 },
+        counts: { toPack: 7, partly: 0, older: 3, unknown: 0 },
       }),
     });
     renderList();
@@ -477,7 +477,7 @@ describe("M3-3 — the folds", () => {
     queues["to-pack"] = listState({
       data: makeQueueListReply({
         orders: [ROW_9001, PARTLY_ROW, UNKNOWN_ROW],
-        counts: { toPack: 1, partly: 2, older: 4 },
+        counts: { toPack: 1, partly: 2, older: 4, unknown: 1 },
       }),
     });
   });
@@ -512,7 +512,7 @@ describe("M3-3 — the folds", () => {
       deduction: makeQueueDeduction({ state: "partly", reasons: ["owed"], orderedUnits: 3, takenUnits: 0, elsewhereUnits: 2 }),
     });
     queues["to-pack"] = listState({
-      data: makeQueueListReply({ orders: [ROW_9001, PARTLY_ROW, ELSEWHERE_ROW], counts: { toPack: 1, partly: 2, older: 0 } }),
+      data: makeQueueListReply({ orders: [ROW_9001, PARTLY_ROW, ELSEWHERE_ROW], counts: { toPack: 1, partly: 2, older: 0, unknown: 0 } }),
     });
     renderList();
     await user.click(screen.getByRole("button", { name: "Partly deducted (2)" }));
@@ -565,7 +565,7 @@ describe("M3-3 — the states", () => {
   });
 
   it("empty: 'Nothing to pack in the last 7 days', with Show all above", () => {
-    queues["to-pack"] = listState({ data: makeQueueListReply({ orders: [], counts: { toPack: 0, partly: 0, older: 0 } }) });
+    queues["to-pack"] = listState({ data: makeQueueListReply({ orders: [], counts: { toPack: 0, partly: 0, older: 0, unknown: 0 } }) });
     renderList();
     expect(screen.getByText("Nothing to pack in the last 7 days")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Show all orders" })).toBeInTheDocument();
@@ -653,7 +653,7 @@ describe("F3 S1 FR1 (CR1-6) — a read with nothing to show is never a blank reg
 
   it("the Older fold, opened while offline: waiting, not blank", async () => {
     const user = userEvent.setup();
-    queues["to-pack"] = listState({ data: makeQueueListReply({ orders: [ROW_9001], counts: { toPack: 1, partly: 0, older: 2 } }) });
+    queues["to-pack"] = listState({ data: makeQueueListReply({ orders: [ROW_9001], counts: { toPack: 1, partly: 0, older: 2, unknown: 0 } }) });
     queues.older = listState({ isPending: true, fetchStatus: "paused" });
     renderList();
     await user.click(screen.getByRole("button", { name: "Older than 7 days (2)" }));
@@ -707,7 +707,7 @@ describe("F3 S1 FR1 (OC-5) — the session ended (a 401 or 403 on the list read)
 
   it("Show all and the Older fold say it the same way", async () => {
     const user = userEvent.setup();
-    queues["to-pack"] = listState({ data: makeQueueListReply({ orders: [ROW_9001], counts: { toPack: 1, partly: 0, older: 1 } }) });
+    queues["to-pack"] = listState({ data: makeQueueListReply({ orders: [ROW_9001], counts: { toPack: 1, partly: 0, older: 1, unknown: 0 } }) });
     queues.older = listState({ isError: true, sessionEnded: true });
     renderList();
     await user.click(screen.getByRole("button", { name: "Older than 7 days (1)" }));
@@ -750,7 +750,7 @@ describe("M3-3 (G2s-9) — the search", () => {
     queues["to-pack"] = listState({
       data: makeQueueListReply({
         orders: [ROW_9001, makeQueueRow({ id: "ord-2", orderNumber: "9002" }), PARTLY_ROW],
-        counts: { toPack: 2, partly: 1, older: 0 },
+        counts: { toPack: 2, partly: 1, older: 0, unknown: 0 },
       }),
     });
   });

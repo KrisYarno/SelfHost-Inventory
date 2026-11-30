@@ -8,6 +8,12 @@
  * never by hand, so "kind after tolerance" is the matcher's own answer and a
  * fixture cannot invent a kind the matcher would never return.
  *
+ * F3 S1R-a (plan A1, F1, FV-8): the module also owns `owedUnits`, the units
+ * still to pack. The property wrapper checks the owed rule BY STATE on every
+ * case (partly: > 0 exactly when `owed` is a reason; full: 0; none: every
+ * ordered unit whose kind is non-null; unknown exactly when null), and an
+ * inversion fixture proves that check bites.
+ *
  * Then a parser-based source scan (spec I9; lessons 23 and 28): the module
  * never reads the order's class or its gross deducted total. TypeScript's own
  * parser reads the source, so a comment that names either is not a read, and
@@ -44,14 +50,70 @@ import {
 const notesWithoutBand = (d: OrderDeduction): boolean =>
   d.elsewhereByProduct !== null && Object.keys(d.elsewhereByProduct).length > 0 && !((d.elsewhereUnits ?? 0) > 0);
 
+// ---------------------------------------------------------------------------
+// [F3 S1R-a F1] THE OWED RULE, by state, checked on every case
+// ---------------------------------------------------------------------------
+
+/**
+ * ordered(p), spelled again from the module's doc (not imported): per product,
+ * the direct lines' sum d and the bundle expansion's sum b; d < b is two
+ * purchases (the sum), otherwise the WPC shape (the max).
+ */
+function orderedByProduct(items: OrderItems): Map<number, number> {
+  const direct = new Map<number, number>();
+  const bundled = new Map<number, number>();
+  for (const l of items.lines) {
+    const side = l.fromBundle ? bundled : direct;
+    side.set(l.productId, (side.get(l.productId) ?? 0) + l.quantity);
+  }
+  const ordered = new Map<number, number>();
+  for (const productId of Array.from(new Set([...Array.from(direct.keys()), ...Array.from(bundled.keys())]))) {
+    const d = direct.get(productId) ?? 0;
+    const b = bundled.get(productId) ?? 0;
+    ordered.set(productId, d < b ? d + b : Math.max(d, b));
+  }
+  return ordered;
+}
+
+/**
+ * What `none` owes (plan F1): Σ ordered(p) over the ordered products whose
+ * kind after tolerance is non-null (an ordered product the matcher did not
+ * report reads `missing`, the module's fail-closed belt).
+ */
+function noneOwedOf(match: OrderMatch | undefined, items: OrderItems): number {
+  const kinds = new Map((match?.perProduct ?? []).map((p) => [p.productId, p.kind] as const));
+  let owed = 0;
+  orderedByProduct(items).forEach((ordered, productId) => {
+    const kind = kinds.has(productId) ? (kinds.get(productId) ?? null) : "missing";
+    if (ordered > 0 && kind !== null) owed += ordered;
+  });
+  return owed;
+}
+
+/** The owed rule a result breaks, or null (plan F1, superseding REV 1's one biconditional). */
+function owedRuleBroken(d: OrderDeduction, noneOwed: number): string | null {
+  if ((d.owedUnits === null) !== (d.state === "unknown")) return "owedUnits is null exactly when unknown";
+  switch (d.state) {
+    case "partly":
+      return ((d.owedUnits ?? 0) > 0) === d.reasons.includes("owed") ? null : "partly: owedUnits > 0 iff reasons has owed";
+    case "full":
+      return d.owedUnits === 0 ? null : "full: owedUnits is 0";
+    case "none":
+      return d.owedUnits === noneOwed ? null : "none: owedUnits is the ordered units with a non-null kind";
+    case "unknown":
+      return null;
+  }
+}
+
 /**
  * Every case in this suite calls the module through here, so each one checks
- * the property on its own result (a filtered run included). The inversion
- * case at the end proves the check bites.
+ * both properties on its own result (a filtered run included). The inversion
+ * cases at the end prove each check bites.
  */
 function orderDeductionState(...args: Parameters<typeof realOrderDeductionState>): OrderDeduction {
   const result = realOrderDeductionState(...args);
   expect(notesWithoutBand(result)).toBe(false);
+  expect(owedRuleBroken(result, noneOwedOf(args[0], args[1]))).toBeNull();
   return result;
 }
 
@@ -136,6 +198,8 @@ describe("orderDeductionState — the plan's cases", () => {
       reasons: [],
       orderedUnits: 3,
       takenUnits: 0,
+      // [F3 S1R-a F1] every kind is `missing`, so none owes all of orderedUnits.
+      owedUnits: 3,
       elsewhereUnits: 0,
       elsewhereByProduct: {},
       untrackedLines: 0,
@@ -149,6 +213,7 @@ describe("orderDeductionState — the plan's cases", () => {
     expect(result.reasons).toEqual(["owed"]);
     expect(result.takenUnits).toBe(2);
     expect(result.orderedUnits).toBe(5);
+    expect(result.owedUnits).toBe(3);
     expect(result.elsewhereUnits).toBe(0);
   });
 
@@ -159,6 +224,7 @@ describe("orderDeductionState — the plan's cases", () => {
       reasons: [],
       orderedUnits: 4,
       takenUnits: 4,
+      owedUnits: 0,
       elsewhereUnits: 0,
       elsewhereByProduct: {},
       untrackedLines: 0,
@@ -174,6 +240,8 @@ describe("orderDeductionState — the plan's cases", () => {
     const result = orderDeductionState(match, items, factsOf(3));
     expect(result.state).toBe("full");
     expect(result.takenUnits).toBe(3);
+    // [F3 S1R-a A1] owed reads max(ledger, fulfilled): the fulfil alone covers it.
+    expect(result.owedUnits).toBe(0);
     expect(result.elsewhereUnits).toBe(0);
   });
 
@@ -189,6 +257,8 @@ describe("orderDeductionState — the plan's cases", () => {
     expect(result.reasons).toEqual([]);
     // takenUnits counts ordered products only: the 5 mg line's own units were never taken.
     expect(result.takenUnits).toBe(1);
+    // [F3 S1R-a F1] the tolerance substitute, balanced: the 5 mg's kind is null, so it owes nothing.
+    expect(result.owedUnits).toBe(0);
     // [FR1 A3] The substitute is a deduction outside the order's lines: its unit
     // counts, and the 5 mg it stood in for is credited (full is view-only, so
     // no band shows; the queue still says it). [FR3 FD2-1] elsewhereUnits is
@@ -209,6 +279,9 @@ describe("orderDeductionState — the plan's cases", () => {
       orderedUnits: 2,
       // Ordered products only: the 5 mg's own units were never taken.
       takenUnits: 0,
+      // [F3 S1R-a F1] balanced by the matcher's tolerance (kind null): nothing owed,
+      // although takenUnits is 0. Owed is not orderedUnits - takenUnits.
+      owedUnits: 0,
       // [FR1 A3] the substitute's unit, and the 5 mg line it stood in for.
       // [FR3 FD2-1] a physical count: the one 10 mg (FR2's floor made it 2).
       elsewhereUnits: 1,
@@ -305,6 +378,7 @@ describe("orderDeductionState — the plan's cases", () => {
       reasons: ["untracked-lines"],
       orderedUnits: 2,
       takenUnits: 2,
+      owedUnits: 0,
       elsewhereUnits: 0,
       elsewhereByProduct: {},
       untrackedLines: 1,
@@ -334,6 +408,7 @@ describe("orderDeductionState — the plan's cases", () => {
       reasons: [],
       orderedUnits: 0,
       takenUnits: 0,
+      owedUnits: 0,
       elsewhereUnits: 0,
       elsewhereByProduct: {},
       untrackedLines: 2,
@@ -352,6 +427,7 @@ describe("orderDeductionState — the plan's cases", () => {
       reasons: ["untracked-lines"],
       orderedUnits: 0,
       takenUnits: 0,
+      owedUnits: 0,
       // [FR1 A3] the stamped product was not ordered: its units are elsewhere.
       elsewhereUnits: 2,
       elsewhereByProduct: {},
@@ -420,6 +496,8 @@ describe("orderDeductionState — the plan's cases", () => {
       reasons: [],
       orderedUnits: 3,
       takenUnits: 3,
+      // [F3 S1R-a F1] the WPC shape fully taken owes nothing.
+      owedUnits: 0,
       elsewhereUnits: 0,
       elsewhereByProduct: {},
       untrackedLines: 0,
@@ -434,6 +512,8 @@ describe("orderDeductionState — the plan's cases", () => {
     const result = stateOf(items, [], { raw: 0 });
     expect(result.state).toBe("none");
     expect(result.orderedUnits).toBe(3);
+    // [F3 S1R-a] the max shape: the parts are owed once, not twice.
+    expect(result.owedUnits).toBe(3);
   });
 
   it("[FR1 A1] a WPC order plus a standalone unit of a part: the max picks the direct total", () => {
@@ -458,6 +538,8 @@ describe("orderDeductionState — the plan's cases", () => {
     expect(result.reasons).toEqual(["owed"]);
     expect(result.takenUnits).toBe(3);
     expect(result.orderedUnits).toBe(4);
+    // [F3 S1R-a F1, FV-8] the max shape (direct X 2 >= bundled X 1): the standalone X alone is owed.
+    expect(result.owedUnits).toBe(1);
   });
 
   it("[FR1 A1, FR4 QA-1] the accepted residual: a non-WPC bundle plus a separate line of AT LEAST its units of a part reads the max, not the sum", () => {
@@ -485,6 +567,8 @@ describe("orderDeductionState — the plan's cases", () => {
     expect(result.reasons).toEqual(["owed"]);
     expect(result.orderedUnits).toBe(3);
     expect(result.takenUnits).toBe(1);
+    // The residual carries into owed the same way: it reads 2 still to pack.
+    expect(result.owedUnits).toBe(2);
   });
 
   describe("[FR4 QA-1] an admin-made bundle mapping (a kit, no child lines) plus a separate part line", () => {
@@ -505,6 +589,8 @@ describe("orderDeductionState — the plan's cases", () => {
         reasons: ["owed"],
         orderedUnits: 4,
         takenUnits: 3,
+        // [F3 S1R-a F1, FV-8] the sum shape, the kit fully taken: the separate part's unit.
+        owedUnits: 1,
         elsewhereUnits: 0,
         elsewhereByProduct: {},
         untrackedLines: 0,
@@ -518,6 +604,7 @@ describe("orderDeductionState — the plan's cases", () => {
         reasons: [],
         orderedUnits: 4,
         takenUnits: 4,
+        owedUnits: 0,
         elsewhereUnits: 0,
         elsewhereByProduct: {},
         untrackedLines: 0,
@@ -528,6 +615,8 @@ describe("orderDeductionState — the plan's cases", () => {
       const result = stateOf(owed, [out(A, 4)], { raw: 2 });
       expect(result.state).toBe("partly");
       expect(result.reasons).toEqual(["owed"]);
+      // Only B: the kit and the separate A are both taken.
+      expect(result.owedUnits).toBe(1);
       expect(result.elsewhereUnits).toBe(0);
       expect(result.elsewhereByProduct).toEqual({});
     });
@@ -537,6 +626,7 @@ describe("orderDeductionState — the plan's cases", () => {
       const result = stateOf(items, [], { raw: 0 });
       expect(result.state).toBe("none");
       expect(result.orderedUnits).toBe(4);
+      expect(result.owedUnits).toBe(4);
     });
 
     it("the mirror, pinned as the ACCEPTED residual: the kit NOT fulfilled, a separate A x3 fulfilled reads full", () => {
@@ -549,6 +639,8 @@ describe("orderDeductionState — the plan's cases", () => {
       expect(result.state).toBe("full");
       expect(result.orderedUnits).toBe(3);
       expect(result.takenUnits).toBe(3);
+      // The residual is accepted for owed too (FV-8: not the sum shape, so the max).
+      expect(result.owedUnits).toBe(0);
     });
   });
 
@@ -626,6 +718,10 @@ describe("orderDeductionState — the plan's cases", () => {
     expect(result.elsewhereByProduct).toEqual({ [MG5]: 4 });
     expect(result.elsewhereUnits).toBe(2);
     expect(notesWithoutBand(result)).toBe(false);
+    // [F3 S1R-a F1] the cut 10 mg line owes nothing (fulfilled 3 >= 1), the
+    // credited 5 mg is balanced (kind null): only the other line's unit.
+    expect(result.owedUnits).toBe(1);
+    expect(owedRuleBroken(result, noneOwedOf(match, items))).toBeNull();
   });
 
   it("[FR3 FD2-1] a hand-added extra of an ORDERED product past its ordered units, outside any family: partly, elsewhere 1, no row note", () => {
@@ -649,6 +745,8 @@ describe("orderDeductionState — the plan's cases", () => {
       reasons: ["owed"],
       orderedUnits: 3,
       takenUnits: 2,
+      // The Gadget; the Widget's extra unit is not a credit against it.
+      owedUnits: 1,
       elsewhereUnits: 1,
       // The Widget line lacks nothing, so it has no row note; the Gadget had
       // nothing deducted for it.
@@ -672,6 +770,8 @@ describe("orderDeductionState — the plan's cases", () => {
       reasons: ["match-error"],
       orderedUnits: 5,
       takenUnits: null,
+      // [F3 S1R-a A1] unknown is never a count: "nothing owed" would be a claim.
+      owedUnits: null,
       elsewhereUnits: null,
       elsewhereByProduct: null,
       // The items read succeeded, so this one is known.
@@ -687,6 +787,56 @@ describe("orderDeductionState — the plan's cases", () => {
     expect(result.takenUnits).toBe(2);
     expect(result.elsewhereUnits).toBe(0);
     expect(result.state).toBe("partly");
+    // And owed follows the same max: 3 still to pack, where 4 really left.
+    expect(result.owedUnits).toBe(3);
+  });
+});
+
+describe("[F3 S1R-a A1, F1, FV-8] owedUnits: the measured shapes", () => {
+  it("a put-back after a FULFIL owes 0: fulfilledQty still holds what was taken (FV-8, S1's accepted cost of the max)", () => {
+    // 3 fulfilled (its SALE of 3), then all 3 corrected back. The ledger nets
+    // to 0, but the line's fulfilledQty is 3, so max(ledger, fulfilled) is 3.
+    const items = itemsOf([line(1, 3, 3)]);
+    const result = stateOf(items, [out(1, 3, 3)]);
+    expect(result.state).toBe("full");
+    expect(result.takenUnits).toBe(3);
+    expect(result.owedUnits).toBe(0);
+  });
+
+  it("a ledger-only put-back (a cart, then a CORRECTION) raises owed by the units put back", () => {
+    // A cart stamped to the order deducts all 3 (no fulfilledQty): nothing owed.
+    const items = itemsOf([line(1, 3)]);
+    const before = stateOf(items, [out(1, 3)]);
+    expect(before.state).toBe("full");
+    expect(before.owedUnits).toBe(0);
+    // One unit put back: owed rises by 1.
+    const one = stateOf(items, [out(1, 3, 1)]);
+    expect(one.state).toBe("partly");
+    expect(one.reasons).toEqual(["owed"]);
+    expect(one.owedUnits).toBe(1);
+    // All three put back: nothing is left against the order, so it is none
+    // again, and owes all 3.
+    const all = stateOf(items, [out(1, 3, 3)]);
+    expect(all.state).toBe("none");
+    expect(all.owedUnits).toBe(3);
+  });
+
+  it("a store-side quantity cut after a fulfil owes 0: fulfilled (3) is past what the line now asks (1)", () => {
+    // The store sync rewrote quantity 3 -> 1 and never fulfilledQty.
+    const items = itemsOf([line(1, 1, 3)]);
+    const result = stateOf(items, [out(1, 3)]);
+    expect(result.state).toBe("full");
+    expect(result.owedUnits).toBe(0);
+    // Never negative: the max(0, ...) floor holds the cut, not a credit.
+    expect(result.takenUnits).toBe(1);
+  });
+
+  it("a tolerance substitute that does NOT balance owes the ordered product's units in full", () => {
+    // Outside the family, so the 5 mg's kind stays `missing`: both units owed.
+    const items = itemsOf([line(MG5, 2)]);
+    const result = orderDeductionState(matched(items, [out(OTHER, 1)], FAMILY), items, factsOf(0));
+    expect(result.state).toBe("partly");
+    expect(result.owedUnits).toBe(2);
   });
 });
 
@@ -698,6 +848,8 @@ describe("orderDeductionState — fail closed on an unreported ordered product (
     const result = orderDeductionState(trimmed, items, factsOf(0));
     expect(result.state).toBe("partly");
     expect(result.reasons).toContain("owed");
+    // [F3 S1R-a] and owed counts it: the same fail-closed reading.
+    expect(result.owedUnits).toBe(3);
   });
 });
 
@@ -708,6 +860,7 @@ describe("UNKNOWN_DEDUCTION", () => {
       reasons: ["read-failed"],
       orderedUnits: 0,
       takenUnits: null,
+      owedUnits: null,
       elsewhereUnits: null,
       elsewhereByProduct: null,
       untrackedLines: 0,
@@ -717,6 +870,7 @@ describe("UNKNOWN_DEDUCTION", () => {
   it("match-error carries the ordered units it was given, and every call is a fresh object", () => {
     const a = UNKNOWN_DEDUCTION("match-error", 7);
     expect(a.orderedUnits).toBe(7);
+    expect(a.owedUnits).toBeNull();
     expect(a.reasons).toEqual(["match-error"]);
     a.reasons.push("owed");
     expect(UNKNOWN_DEDUCTION("match-error", 7).reasons).toEqual(["match-error"]);
@@ -730,6 +884,7 @@ describe("[FR2 FD1-1] the property's check bites (an inversion fixture)", () => 
       reasons: ["owed"],
       orderedUnits: 4,
       takenUnits: 1,
+      owedUnits: 3,
       elsewhereUnits: 0,
       elsewhereByProduct: { [MG5]: 2 },
       untrackedLines: 0,
@@ -739,6 +894,45 @@ describe("[FR2 FD1-1] the property's check bites (an inversion fixture)", () => 
     expect(notesWithoutBand({ ...base, elsewhereUnits: 2 })).toBe(false);
     expect(notesWithoutBand({ ...base, elsewhereByProduct: {} })).toBe(false);
     expect(notesWithoutBand(UNKNOWN_DEDUCTION("read-failed"))).toBe(false);
+  });
+});
+
+describe("[F3 S1R-a F1] the owed rule's check bites, state by state (an inversion fixture, as FD1-1)", () => {
+  const partly: OrderDeduction = {
+    state: "partly",
+    reasons: ["owed"],
+    orderedUnits: 4,
+    takenUnits: 1,
+    owedUnits: 3,
+    elsewhereUnits: 0,
+    elsewhereByProduct: {},
+    untrackedLines: 0,
+  };
+  const full: OrderDeduction = { ...partly, state: "full", reasons: [], takenUnits: 4, owedUnits: 0 };
+  const none: OrderDeduction = { ...partly, state: "none", reasons: [], takenUnits: 0, owedUnits: 4 };
+
+  it.each<[string, OrderDeduction, number]>([
+    ["partly, owed as a reason, owes 0", { ...partly, owedUnits: 0 }, 4],
+    ["partly, untracked only, owes 2", { ...partly, reasons: ["untracked-lines"], owedUnits: 2, untrackedLines: 1 }, 4],
+    ["partly with a null figure", { ...partly, owedUnits: null }, 4],
+    ["full owes 1", { ...full, owedUnits: 1 }, 4],
+    ["full with a null figure", { ...full, owedUnits: null }, 4],
+    ["none owes less than its ordered units with a non-null kind", { ...none, owedUnits: 3 }, 4],
+    ["none owes 0 (the REV 1 biconditional's reading)", { ...none, owedUnits: 0 }, 4],
+    ["unknown with a count", { ...UNKNOWN_DEDUCTION("match-error", 4), owedUnits: 0 }, 4],
+  ])("caught: %s", (_label, deduction, noneOwed) => {
+    expect(owedRuleBroken(deduction, noneOwed)).not.toBeNull();
+  });
+
+  it.each<[string, OrderDeduction, number]>([
+    ["partly, owed, owes 3", partly, 4],
+    ["partly, untracked only, owes 0", { ...partly, reasons: ["untracked-lines"], owedUnits: 0, untrackedLines: 1 }, 4],
+    ["full owes 0", full, 4],
+    ["none owes its ordered units", none, 4],
+    ["none, a balanced product's units left out", { ...none, owedUnits: 2 }, 2],
+    ["unknown, null", UNKNOWN_DEDUCTION("read-failed"), 0],
+  ])("passes: %s", (_label, deduction, noneOwed) => {
+    expect(owedRuleBroken(deduction, noneOwed)).toBeNull();
   });
 });
 

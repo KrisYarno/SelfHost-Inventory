@@ -203,13 +203,14 @@ const deduction = (over: Partial<OrderDeduction> = {}): OrderDeduction => ({
   reasons: [],
   orderedUnits: 3,
   takenUnits: 0,
+  owedUnits: 3,
   elsewhereUnits: 0,
   elsewhereByProduct: {},
   untrackedLines: 0,
   ...over,
 });
-const ELSEWHERE = deduction({ state: "partly", reasons: ["owed"], takenUnits: 1, elsewhereUnits: 1, elsewhereByProduct: { 501: 1 } });
-const FULL = deduction({ state: "full", takenUnits: 3 });
+const ELSEWHERE = deduction({ state: "partly", reasons: ["owed"], takenUnits: 1, owedUnits: 2, elsewhereUnits: 1, elsewhereByProduct: { 501: 1 } });
+const FULL = deduction({ state: "full", takenUnits: 3, owedUnits: 0 });
 
 function seed(internalStatus: string, nativeStatus: string | undefined, d?: OrderDeduction) {
   act(() => {

@@ -15,7 +15,10 @@
  * its components) and a foreign company's order whose id is refused as a
  * cursor (SEC-4). F3 S1 FR4 adds QA-1's kit: an admin-made bundle link (no
  * WPC child lines) fulfilled through its frozen snapshot, beside a separate
- * line for its part.
+ * line for its part. F3 S1R-a (plan F10, REV 2.1 FV-3) adds an order the
+ * matcher REFUSES (a mapped line of quantity -1): it is Couldn't check, counted
+ * in `counts.unknown` and never in `counts.partly`, and still listed; and the
+ * owner's `owedUnits` rides every row (none 2, partly 3, WPC 0, tolerance 0).
  *
  * NOTHING HERE WRITES THROUGH THE APP. `readWorkbenchQueue` is read-only; the
  * fixture goes in by direct `createMany` on this file's own client (no route,
@@ -31,9 +34,10 @@
  * single row is written. It fails closed otherwise (the `concurrency-3.test.ts`
  * ritual).
  *
- * ISOLATION (plan REV 3, R2-14): users 9301-9303, products 9301-9315 (FR1 adds
- * 9313-9314, the WPC bundle's parts, and FR4 adds 9315, QA-1's kit part; no
- * other gate file names any of them), and
+ * ISOLATION (plan REV 3, R2-14): users 9301-9303, products 9301-9316 (FR1 adds
+ * 9313-9314, the WPC bundle's parts, FR4 adds 9315, QA-1's kit part, and
+ * S1R-a adds 9316, the refused order's product; no other gate file names any
+ * of them, re-grepped 2026-11-30), and
  * every company, integration, link, bundle component's link, order and item id
  * prefixed `f3q-`. The ledger rows carry the gate's location and this file's
  * products only, and are deleted by product id. No table-wide count another gate file pins
@@ -100,6 +104,7 @@ const P = {
   wpcA: 9313,
   wpcB: 9314,
   qa1Part: 9315,
+  refused: 9316,
 } as const;
 const PRODUCT_IDS: number[] = Object.values(P);
 
@@ -251,6 +256,19 @@ const ORDERS: OrderSpec[] = [
       { productId: P.wpcA, delta: -1, logType: "SALE" },
       { productId: P.wpcB, delta: -2, logType: "SALE" },
     ],
+  },
+  // F3 S1R-a (plan F10, FV-3): an order the matcher REFUSES. Its one line is
+  // MAPPED to a real, non-bundle product (an unmapped line never reaches the
+  // matcher's unit check, `match.ts:243-245`), with quantity -1, so
+  // `MatcherRefusal` leaves it out and it reads `match-error`: unknown. Ten
+  // days old ON PURPOSE: an unknown row from the 8-to-90-day window is listed
+  // in To pack like a partly one, never in Older, and counted only as
+  // Couldn't check. F3Q-1017 does not contain the search pins' "F3Q-100".
+  {
+    id: "f3q-refused",
+    orderNumber: "F3Q-1017",
+    age: 10 * DAY,
+    lines: [{ productId: P.refused, quantity: -1 }],
   },
   // FR1 (SEC-4): another company's order. The member never sees it; its id
   // offered as a Show all cursor is a 400, the same as a missing one.
@@ -597,14 +615,16 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
     expect(reply.countsAreLowerBounds).toBe(false);
     // to-pack: none, out-delivery. partly: partly (short fulfil), elsewhere
     // (Adjust), untracked (unmapped line), override (an override-fulfilled
-    // unmapped line). older: the 8-day order. done (full, pre-stamping, both
+    // unmapped line). older: the 8-day order. unknown (S1R-a): the refused
+    // order, never in partly. done (full, pre-stamping, both
     // tolerance forms, and the WPC bundle order: FR1 A1), the two cancelled
     // ones, the 91-day one, the unpaid fillers and the other company's order
     // are in no count. To pack also holds internal pending / native
     // processing (ruling B).
-    expect(reply.counts).toEqual({ toPack: 3, partly: 4, older: 1 });
-    // Oldest first.
+    expect(reply.counts).toEqual({ toPack: 3, partly: 4, older: 1, unknown: 1 });
+    // Oldest first; the 10-day refused row is listed here, in the one date sort.
     expect(ids(reply.orders)).toEqual([
+      "f3q-refused",
       "f3q-override",
       "f3q-untracked",
       "f3q-elsewhere",
@@ -621,6 +641,7 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
       reasons: [],
       orderedUnits: 2,
       takenUnits: 0,
+      owedUnits: 2,
       elsewhereUnits: 0,
       untrackedLines: 0,
     });
@@ -628,7 +649,13 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
     expect(byId["f3q-out-delivery"].internalStatus).toBe("pending");
 
     expect(byId["f3q-partly"].bucket).toBe("partly");
-    expect(byId["f3q-partly"].deduction).toMatchObject({ state: "partly", reasons: ["owed"], takenUnits: 2, orderedUnits: 5 });
+    expect(byId["f3q-partly"].deduction).toMatchObject({
+      state: "partly",
+      reasons: ["owed"],
+      takenUnits: 2,
+      orderedUnits: 5,
+      owedUnits: 3,
+    });
     expect(byId["f3q-partly"].store).toEqual({ integrationId: INT_B, name: "F3Q Store B" });
     expect(byId["f3q-partly"].lineCount).toBe(1);
     expect(byId["f3q-partly"].unitCount).toBe(3);
@@ -648,6 +675,7 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
       reasons: ["untracked-lines"],
       orderedUnits: 0,
       takenUnits: 0,
+      owedUnits: 0,
       // FR1 A3: the override product was not an ordered product of this order.
       elsewhereUnits: 1,
       untrackedLines: 1,
@@ -656,6 +684,21 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
     // has nothing it cannot deduct; the tracking fact above still counts it.
     expect(byId["f3q-override"].undeductibleLineCount).toBe(0);
     expect(byId["f3q-override"].lineCount).toBe(0);
+
+    // F3 S1R-a (F10): the refused order, on real rows. Unknown, every ledger
+    // figure null, owed included; its line asks for nothing the cart can do.
+    expect(byId["f3q-refused"].bucket).toBe("unknown");
+    expect(byId["f3q-refused"].deduction).toEqual({
+      state: "unknown",
+      reasons: ["match-error"],
+      orderedUnits: -1,
+      takenUnits: null,
+      owedUnits: null,
+      elsewhereUnits: null,
+      untrackedLines: 0,
+    });
+    expect(byId["f3q-refused"].lineCount).toBe(0);
+    expect(byId["f3q-refused"].unitCount).toBe(0);
 
     expect(byId["f3q-pend-proc"].bucket).toBe("to-pack");
     expect(byId["f3q-pend-proc"].internalStatus).toBe("pending");
@@ -676,14 +719,15 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
 
   test("older: the 8-to-90-day to-pack row only; the 91-day order is outside the window", async () => {
     const reply = wire(await read(MEMBER, { mode: "older" }));
+    // The 10-day refused (unknown) row is To pack's, never Older's.
     expect(ids(reply.orders)).toEqual(["f3q-old8"]);
-    expect(reply.counts).toEqual({ toPack: 3, partly: 4, older: 1 });
+    expect(reply.counts).toEqual({ toPack: 3, partly: 4, older: 1, unknown: 1 });
   });
 
   test("the search filters in memory and leaves the counts alone", async () => {
     const reply = wire(await read(MEMBER, { mode: "to-pack", search: " f3q-100 " }));
-    expect(reply.counts).toEqual({ toPack: 3, partly: 4, older: 1 });
-    // F3Q-1015 (override) and F3Q-1012 (pend-proc) do not contain "F3Q-100".
+    expect(reply.counts).toEqual({ toPack: 3, partly: 4, older: 1, unknown: 1 });
+    // F3Q-1015 (override), F3Q-1012 (pend-proc) and F3Q-1017 (refused) do not contain "F3Q-100".
     expect(ids(reply.orders)).toEqual([
       "f3q-untracked",
       "f3q-elsewhere",
@@ -693,6 +737,9 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
     ]);
     const narrow = wire(await read(MEMBER, { mode: "to-pack", search: "1005" }));
     expect(ids(narrow.orders)).toEqual(["f3q-elsewhere"]);
+    // The unknown row is searchable in To pack like any other.
+    const refused = wire(await read(MEMBER, { mode: "to-pack", search: "1017" }));
+    expect(ids(refused.orders)).toEqual(["f3q-refused"]);
   });
 
   test("all: every status and age, newest first, each with its word; the real cursor walks to the end", async () => {
@@ -719,7 +766,8 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
       "f3q-untracked",
       "f3q-override",
       "f3q-old8",
-      "f3q-old91",
+      // F3 S1R-a: ten days old, between the 8-day and the 91-day orders.
+      "f3q-refused",
     ]);
     expect(words).toMatchObject({
       "f3q-pend-proc": "not-deducted",
@@ -741,6 +789,8 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
       "f3q-prestamp": "deducted",
       "f3q-untracked": "partly",
       "f3q-old8": "not-deducted",
+      "f3q-refused": "unknown",
+      // Now 17th, still on page 1.
       "f3q-old91": "not-deducted",
       "f3q-fill-00": "not-eligible",
     });
@@ -749,12 +799,12 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
     expect(page1.nextCursor).toBe(page1.orders[19].id);
     expect(page2.hasMore).toBe(false);
     expect(page2.nextCursor).toBeNull();
-    // 16 + 12 fillers = 28 (the other company's order is never here): eight
+    // 17 + 12 fillers = 29 (the other company's order is never here): nine
     // left, the oldest fillers, no repeats.
     expect(ids(page2.orders)).toEqual(
-      Array.from({ length: 8 }, (_, i) => `f3q-fill-${String(i + 4).padStart(2, "0")}`),
+      Array.from({ length: 9 }, (_, i) => `f3q-fill-${String(i + 3).padStart(2, "0")}`),
     );
-    expect(new Set([...ids(page1.orders), ...ids(page2.orders)]).size).toBe(28);
+    expect(new Set([...ids(page1.orders), ...ids(page2.orders)]).size).toBe(29);
     expect([...ids(page1.orders), ...ids(page2.orders)]).not.toContain("f3q-foreign");
 
     const searched = wire(await read(MEMBER, { mode: "all", search: "F3Q-900" }));
@@ -777,6 +827,8 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
       reasons: [],
       orderedUnits: 3,
       takenUnits: 1,
+      // F3 S1R-a (F10): balanced by the matcher's tolerance on real facts: nothing owed.
+      owedUnits: 0,
       // FR1 A3: the 10 mg substitute, and the 5 mg line it stood in for.
       elsewhereUnits: 1, // FR3 FD2-1: a physical count, the one 10 mg (the 5 mg row note still credits 2)
       untrackedLines: 0,
@@ -795,6 +847,7 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
       reasons: [],
       orderedUnits: 2,
       takenUnits: 0,
+      owedUnits: 0,
       elsewhereUnits: 1, // FR3 FD2-1: a physical count, the one 10 mg (the 5 mg row note still credits 2)
       untrackedLines: 0,
     });
@@ -820,6 +873,8 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
       reasons: [],
       orderedUnits: 3,
       takenUnits: 3,
+      // F3 S1R-a (F10): the WPC parts counted once, all taken.
+      owedUnits: 0,
       elsewhereUnits: 0,
       untrackedLines: 0,
     });
@@ -884,6 +939,8 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
       // WPC shape, so two purchases, summed.
       orderedUnits: 4,
       takenUnits: 3,
+      // F3 S1R-a: the sum shape, the kit taken: the separate part's one unit.
+      owedUnits: 1,
       elsewhereUnits: 0,
       untrackedLines: 0,
     });
@@ -894,6 +951,30 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
     expect(reply.order.undeductibleLineCount).toBe(0);
     // And the member, outside that company, cannot read it.
     await expect(read(MEMBER, { mode: "order", orderId: QA1_ORDER })).rejects.toMatchObject({ statusCode: 404 });
+  });
+
+  test("F3 S1R-a (F10): on real MySQL, unknown is never partly, and owedUnits is the owner's figure by state", async () => {
+    const list = wire(await read(MEMBER, { mode: "to-pack" }));
+    expect(list.counts.partly).toBe(4);
+    expect(list.counts.unknown).toBe(1);
+    const buckets = Object.fromEntries(list.orders.map((o: any) => [o.id, o.bucket]));
+    // Listed, and the partly count is exactly the partly rows.
+    expect(buckets["f3q-refused"]).toBe("unknown");
+    expect(Object.values(buckets).filter((b) => b === "partly")).toHaveLength(list.counts.partly);
+    expect(Object.values(buckets).filter((b) => b === "unknown")).toHaveLength(list.counts.unknown);
+    expect(sorted(Object.keys(list.definitions))).toEqual(["older", "partly", "toPack", "unknown"]);
+
+    const owed = async (orderId: string) => wire(await read(MEMBER, { mode: "order", orderId })).order.deduction.owedUnits;
+    expect(await owed("f3q-partly")).toBe(3);
+    expect(await owed("f3q-wpc")).toBe(0);
+    expect(await owed("f3q-tolerance")).toBe(0);
+    expect(await owed("f3q-none")).toBe(2);
+    expect(await owed("f3q-refused")).toBeNull();
+    // The list rows carry the same figure as order mode (one classifier).
+    const listed = Object.fromEntries(list.orders.map((o: any) => [o.id, o.deduction.owedUnits]));
+    expect(listed["f3q-partly"]).toBe(3);
+    expect(listed["f3q-none"]).toBe(2);
+    expect(listed["f3q-refused"]).toBeNull();
   });
 
   test("the fixture leaves nothing behind (no table-wide count another file pins can move)", async () => {

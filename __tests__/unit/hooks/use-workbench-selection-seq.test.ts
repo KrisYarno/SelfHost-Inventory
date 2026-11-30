@@ -156,6 +156,7 @@ describe("F3 S1 FR1 (B1) — restampOrderFacts: the order's facts, re-read as th
     reasons: [],
     orderedUnits: 2,
     takenUnits: 2,
+    owedUnits: 0,
     elsewhereUnits: 0,
     elsewhereByProduct: {},
     untrackedLines: 0,
