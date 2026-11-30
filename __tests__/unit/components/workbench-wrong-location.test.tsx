@@ -86,10 +86,9 @@ jest.mock("@/components/workbench/complete-order-dialog", () => ({
     return null;
   },
 }));
-jest.mock("@/components/workbench/wc-order-selector", () => ({
+jest.mock("@/components/workbench/to-pack-list", () => ({
   // Facelift F1-15: the page's grid reads the REAL location ladder.
-  noLocationSentence: jest.requireActual("@/components/workbench/wc-order-selector").noLocationSentence,
-  WCOrderSelector: () => null,
+  ToPackList: () => null,
 }));
 jest.mock("@/components/workbench/order-queue", () => ({ OrderQueue: () => null }));
 

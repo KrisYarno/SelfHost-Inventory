@@ -975,8 +975,9 @@ export function useMoveBatch(batchId: string) {
             // that waits forever leaves the operator staring at a spinner with
             // no way back. The server's own transaction budget is 30 s
             // (`STOCK_TX_OPTIONS`), so 60 s is past every answer it can give.
-            // GUARDED — a browser without `AbortSignal.timeout` runs on its own
-            // clock rather than throwing before the fetch.
+            // GUARDED — a browser without `AbortSignal.timeout` gets the module's
+            // AbortController fallback at the same 60 s (F3 S1 FR1 E5) rather
+            // than throwing before the fetch.
             signal: moveAbortSignal(),
           },
         );

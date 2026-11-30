@@ -130,7 +130,9 @@ let confirmSpy: jest.SpyInstance;
 beforeEach(() => {
   act(() => {
     useWorkbench.getState().clearOrder();
+    useWorkbench.setState({ orderSource: "manual" });
   });
+  localStorage.clear();
   confirmSpy = jest.spyOn(window, "confirm").mockReturnValue(true);
 });
 

@@ -18,6 +18,12 @@ interface OrderItemProps {
    * disabled — the cart is about to be replaced and an edit would be lost.
    */
   readOnly?: boolean;
+  /**
+   * Facelift F3 S1 (plan M3-4): on a store-order row, the units of this product
+   * already deducted for the order outside its lines (a manual cart, Adjust, a
+   * hand-added line). The row says so; the dialog asks for the acknowledgement.
+   */
+  elsewhereUnits?: number;
   className?: string;
 }
 
@@ -26,6 +32,7 @@ export function OrderItemComponent({
   onUpdateQuantity,
   onRemove,
   readOnly = false,
+  elsewhereUnits,
   className,
 }: OrderItemProps) {
   const [isEditing, setIsEditing] = useState(false);
@@ -90,6 +97,11 @@ export function OrderItemComponent({
         {isShortOfNeeded && (
           <p className="text-xs text-amber-700 dark:text-amber-400">
             {`${neededQuantity} needed · ${item.product.currentQuantity} in stock here · ${neededQuantity - item.quantity} not in this cart`}
+          </p>
+        )}
+        {elsewhereUnits !== undefined && elsewhereUnits > 0 && (
+          <p className="text-xs text-warning-foreground">
+            {`${elsewhereUnits} already deducted for this order elsewhere`}
           </p>
         )}
         <div className="mt-1 flex flex-wrap items-center gap-2">

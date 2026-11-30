@@ -34,7 +34,7 @@ import {
 import { useInventoryProducts } from "@/hooks/use-inventory-products";
 import { invalidateInventoryCaches } from "@/hooks/use-inventory-mutations";
 import { useLocation } from "@/contexts/location-context";
-import { noLocationSentence } from "@/components/workbench/wc-order-selector";
+import { noLocationSentence } from "@/lib/locations/no-location-sentence";
 import { effectiveLowStockThreshold, isLowStock } from "@/lib/stock-threshold";
 import { useLowStockDefault } from "@/hooks/use-low-stock-default";
 import { apiErrorMessage, readApiError } from "@/lib/api-error";

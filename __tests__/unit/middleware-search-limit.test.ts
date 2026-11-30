@@ -27,6 +27,10 @@
  * refused first read blocks every stock write until a read succeeds. The "every
  * other path keeps 30" examples use `/api/stocker/minimums`, which is in no list.
  *
+ * Facelift F3 S1: the WORKBENCH QUEUE, `/api/workbench/queue`, 240 — every
+ * packer's To pack list polls it, and every order open reads it, from behind
+ * one office IP.
+ *
  * The REAL limiter runs (its in-process store); each test uses its own IP so no
  * bucket bleeds into another. `getToken` answers an approved member, so a request
  * that passes the limiter reaches `NextResponse.next()`.
@@ -174,6 +178,40 @@ describe("the middleware's per-IP limit for the LOCATIONS list (facelift F1, Kri
   it("its bucket is its own: 120 location reads leave another path's 30 untouched", async () => {
     const ip = freshIp();
     await send("/api/locations", ip, 120);
+    const other = await send("/api/stocker/minimums", ip, 30);
+    expect(other.filter((status) => status === 429)).toEqual([]);
+  });
+});
+
+describe("the middleware's per-IP limit for the WORKBENCH QUEUE (facelift F3 S1)", () => {
+  const QUEUE = "/api/workbench/queue";
+
+  it("the 240th request from one IP passes and the 241st is a 429 carrying the 240 limit", async () => {
+    const ip = freshIp();
+    const statuses = await send(QUEUE, ip, 240);
+    expect(statuses.filter((status) => status === 429)).toEqual([]);
+
+    const limited = await request(QUEUE, ip);
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("X-RateLimit-Limit")).toBe("240");
+  });
+
+  it.each([
+    ["a deeper path under it (exact match, not a prefix)", `${QUEUE}/x`],
+    ["a sibling under /api/workbench", "/api/workbench"],
+  ])("%s keeps the default 30", async (_label, pathname) => {
+    const ip = freshIp();
+    const statuses = await send(pathname, ip, 30);
+    expect(statuses.filter((status) => status === 429)).toEqual([]);
+
+    const limited = await request(pathname, ip);
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("X-RateLimit-Limit")).toBe("30");
+  });
+
+  it("its bucket is its own: 240 queue reads leave another path's 30 untouched", async () => {
+    const ip = freshIp();
+    await send(QUEUE, ip, 240);
     const other = await send("/api/stocker/minimums", ip, 30);
     expect(other.filter((status) => status === 429)).toEqual([]);
   });

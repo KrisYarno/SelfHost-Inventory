@@ -197,7 +197,9 @@ async function pollForNewRequest(
   const until = Date.now() + 20_000;
   for (;;) {
     const rows = await oracleQuery<{ id: number; threadId: string }>(
-      "SELECT id, threadId FROM assistant_requests WHERE id > ? AND userId = ? ORDER BY id LIMIT 1",
+      // `kind = 'chat'`: a previous turn's detached title row can land above `afterId`
+      // first (the race spike-b's poll had; N0 REV 23).
+      "SELECT id, threadId FROM assistant_requests WHERE id > ? AND userId = ? AND kind = 'chat' ORDER BY id LIMIT 1",
       [afterId, userId],
     );
     if (rows.length === 1) return { id: Number(rows[0].id), threadId: String(rows[0].threadId) };

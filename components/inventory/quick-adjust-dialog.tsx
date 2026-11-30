@@ -23,7 +23,7 @@ import { ContextTag } from "@/components/ui/context-tag";
 import { ReceivingRedirectPrompt } from "@/components/inventory/receiving-redirect-prompt";
 import { IntentChip } from "@/components/inventory/intent-chip";
 import { OrderNumberField, type OrderCapture } from "@/components/inventory/order-number-field";
-import { noLocationSentence } from "@/components/workbench/wc-order-selector";
+import { noLocationSentence } from "@/lib/locations/no-location-sentence";
 import type { DeductionIntent } from "@/lib/inventory/intent";
 import { apiErrorMessage } from "@/lib/api-error";
 import { SELECTED_ORDER_REJECTED_SENTENCE } from "@/lib/orders/order-capture-sentences";

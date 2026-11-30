@@ -16,6 +16,7 @@ import {
   isMoveRefusal,
   moveAbortSignal,
   moveUnanswered,
+  timeoutSignal,
   MOVE_TIMEOUT_MS,
   MOVE_UNANSWERED_SENTENCE,
 } from '@/lib/reconciliation/move-timeout';
@@ -64,9 +65,73 @@ describe('moveAbortSignal — the clock, GUARDED', () => {
     spy.mockRestore();
   });
 
-  it('returns undefined — never throws — where AbortSignal.timeout is absent', () => {
-    delete (AbortSignal as unknown as { timeout?: typeof original }).timeout;
-    expect(moveAbortSignal()).toBeUndefined();
+  it('where AbortSignal.timeout is absent: never throws, and inherits the fallback clock (FR1, OC-6)', () => {
+    jest.useFakeTimers();
+    try {
+      delete (AbortSignal as unknown as { timeout?: typeof original }).timeout;
+      const signal = moveAbortSignal();
+      expect(signal).toBeInstanceOf(AbortSignal);
+      jest.advanceTimersByTime(MOVE_TIMEOUT_MS - 1);
+      expect(signal!.aborted).toBe(false);
+      jest.advanceTimersByTime(1);
+      expect(signal!.aborted).toBe(true);
+      expect(isTimeoutAbort(signal!.reason)).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe('timeoutSignal — the same guard at a caller-chosen clock (F3 S1 M2, ruling D1)', () => {
+  const original = AbortSignal.timeout;
+  afterEach(() => {
+    (AbortSignal as unknown as { timeout?: typeof original }).timeout = original;
+  });
+  it('asks AbortSignal.timeout for exactly the given ms', () => {
+    const spy = jest.spyOn(AbortSignal, 'timeout');
+    timeoutSignal(15_000);
+    expect(spy).toHaveBeenCalledWith(15_000);
+    spy.mockRestore();
+  });
+  describe('where AbortSignal.timeout is absent: a working signal from the fallback clock, never undefined (FR1, OC-6)', () => {
+    beforeEach(() => {
+      jest.useFakeTimers();
+      delete (AbortSignal as unknown as { timeout?: typeof original }).timeout;
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it('never throws, and hands back a live signal', () => {
+      const signal = timeoutSignal(15_000);
+      expect(signal).toBeInstanceOf(AbortSignal);
+      expect(signal!.aborted).toBe(false);
+    });
+
+    it('aborts at exactly the given ms, with a reason NAMED TimeoutError (so isTimeoutAbort still reads it)', () => {
+      const signal = timeoutSignal(15_000)!;
+      jest.advanceTimersByTime(14_999);
+      expect(signal.aborted).toBe(false);
+      jest.advanceTimersByTime(1);
+      expect(signal.aborted).toBe(true);
+      expect((signal.reason as { name?: unknown }).name).toBe('TimeoutError');
+      expect(isTimeoutAbort(signal.reason)).toBe(true);
+    });
+
+    it('a fetch on that signal rejects as a timeout, not as a plain abort', async () => {
+      const signal = timeoutSignal(1_000)!;
+      const hung = new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason));
+      });
+      jest.advanceTimersByTime(1_000);
+      await expect(hung).rejects.toMatchObject({ name: 'TimeoutError' });
+      expect(moveUnanswered(signal.reason).code).toBe('TIMEOUT');
+    });
+  });
+  it('the workbench page reads orders at 15 s through it', () => {
+    const src = readFileSync(join(process.cwd(), 'app/(app)/workbench/page.tsx'), 'utf8');
+    expect(src).toMatch(/timeoutSignal\(ORDER_READ_TIMEOUT_MS\)/);
+    expect(src).toMatch(/const ORDER_READ_TIMEOUT_MS = 15_000;/);
   });
 });
 

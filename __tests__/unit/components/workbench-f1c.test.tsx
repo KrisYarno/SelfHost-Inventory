@@ -69,9 +69,8 @@ type SelectorProps = {
   locationList?: { isLoading: boolean; loadFailed: boolean; count: number };
 };
 let selectorProps: SelectorProps | null;
-jest.mock("@/components/workbench/wc-order-selector", () => ({
-  noLocationSentence: jest.requireActual("@/components/workbench/wc-order-selector").noLocationSentence,
-  WCOrderSelector: (props: SelectorProps) => {
+jest.mock("@/components/workbench/to-pack-list", () => ({
+  ToPackList: (props: SelectorProps) => {
     selectorProps = props;
     return null;
   },
@@ -91,6 +90,7 @@ import WorkbenchPage from "@/app/(app)/workbench/page";
 import { useWorkbench } from "@/hooks/use-workbench";
 import type { ExternalOrder } from "@/types/external-orders";
 import type { ProductWithQuantity } from "@/types/product";
+import { makeQueueOrderReply } from "../../fixtures/workbench-queue";
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -206,12 +206,17 @@ beforeEach(() => {
     if (url.pathname === "/api/inventory/current-fast") {
       return stockReply[Number(url.searchParams.get("locationId"))]();
     }
+    if (url.pathname === "/api/workbench/queue") {
+      return ok(makeQueueOrderReply({ id: url.searchParams.get("orderId") ?? "" }));
+    }
     return ok({});
   });
   global.fetch = fetchMock as unknown as typeof fetch;
   act(() => {
     useWorkbench.getState().clearOrder();
+    useWorkbench.setState({ orderSource: "manual" });
   });
+  localStorage.clear();
 });
 
 afterAll(() => setWidth(1024));

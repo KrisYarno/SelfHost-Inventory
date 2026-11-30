@@ -88,7 +88,9 @@ beforeEach(() => {
   global.fetch = fetchMock as unknown as typeof fetch;
   act(() => {
     useWorkbench.getState().clearOrder();
+    useWorkbench.setState({ orderSource: "manual" });
   });
+  localStorage.clear();
 });
 
 /**

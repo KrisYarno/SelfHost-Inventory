@@ -77,8 +77,8 @@ jest.mock("@/components/workbench/complete-order-dialog", () => ({
     return null;
   },
 }));
-jest.mock("@/components/workbench/wc-order-selector", () => ({
-  WCOrderSelector: () => null,
+jest.mock("@/components/workbench/to-pack-list", () => ({
+  ToPackList: () => null,
 }));
 jest.mock("@/components/workbench/order-queue", () => ({ OrderQueue: () => null }));
 

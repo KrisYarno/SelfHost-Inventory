@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { WorkbenchState, OrderItem, UnmappedExternalItem } from "@/types/workbench";
 import { ProductWithQuantity } from "@/types/product";
 import type { ExternalOrder } from "@/types/external-orders";
+import type { OrderDeduction } from "@/lib/reconciliation/order-deduction-state";
 import { toast } from "sonner";
 
 export const useWorkbench = create<WorkbenchState>((set, get) => ({
@@ -92,13 +93,15 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
     set({ orderReference: reference });
   },
 
-  // Amendment 6: clearOrder also resets WC state
+  // Amendment 6: clearOrder also resets WC state.
+  // Facelift F3 S1 (plan M2-1; G1-11, OC-10): but not the mode. Clearing a
+  // store order (or completing one) leaves the workbench on To pack; only the
+  // tabs, and a manual completion's queue advance, change it.
   clearOrder: () => {
     set((state) => ({
       orderItems: [],
       orderReference: "",
       isProcessing: false,
-      orderSource: 'manual',
       selectedExternalOrder: null,
       unmappedExternalItems: [],
       selectionSeq: state.selectionSeq + 1,
@@ -197,10 +200,14 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
   // F0 FR1-1 (a): `locationId` is the location whose stock `products` holds;
   // every caller passes it, and the order records it with the count of lines
   // this build could deduct.
+  // Facelift F3 S1 (plan M2-1): the order's statuses and store name are
+  // stamped from the order itself, and `deduction` (the queue's answer, read
+  // beside the order) from the caller.
   selectExternalOrder: (
     order: ExternalOrder,
     products: ProductWithQuantity[],
-    locationId: number | null
+    locationId: number | null,
+    deduction?: OrderDeduction
   ) => {
     const cartItems: OrderItem[] = [];
     const unmappedItems: UnmappedExternalItem[] = [];
@@ -311,6 +318,10 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
         integrationId: order.integrationId, // P1-10: thread through for Map button
         builtAtLocationId: locationId,
         builtCartCount: cartItems.length,
+        status: order.internalStatus,
+        nativeStatus: order.nativeStatus ?? null,
+        storeName: order.integration?.name,
+        deduction,
       },
       orderReference: order.orderNumber,
       orderItems: cartItems,
@@ -321,13 +332,14 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
     }));
   },
 
+  // Facelift F3 S1 (plan M2-1; G1-11, OC-10): the mode stays. Clearing the
+  // selected store order goes back to the store-order list, not to Manual.
   clearExternalOrder: () => {
     set((state) => ({
       selectedExternalOrder: null,
       unmappedExternalItems: [],
       orderItems: [],
       orderReference: "",
-      orderSource: 'manual',
       selectionSeq: state.selectionSeq + 1,
     }));
   },
@@ -337,6 +349,35 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
   // location returned to the one the cart was built at mid-rebuild).
   invalidateInFlightReads: () => {
     set((state) => ({ selectionSeq: state.selectionSeq + 1 }));
+  },
+
+  // Facelift F3 S1 (plan M2-1): an open is a new selection from the tap, so
+  // any read still in flight (a rebuild, an earlier open, an after-mapping
+  // refetch) is stale at once. The cart stays until the open's build replaces
+  // it; the page scopes the open's own reads to the generation returned here.
+  beginOpen: () => {
+    set((state) => ({ orderSource: 'wc-order', selectionSeq: state.selectionSeq + 1 }));
+    return get().selectionSeq;
+  },
+
+  // Facelift F3 S1 FR1 (B1): the facts the gates read, re-stamped from a read
+  // issued when the completion dialog opened. Only while the selection is
+  // still the one the read was issued under, and only onto that order. The
+  // generation stays (this is the same selection, its facts re-read) and the
+  // cart, its skipped lines and the reference are untouched.
+  restampOrderFacts: (seq, orderId, facts) => {
+    const state = get();
+    const current = state.selectedExternalOrder;
+    if (state.selectionSeq !== seq || current === null || current.id !== orderId) return false;
+    set({
+      selectedExternalOrder: {
+        ...current,
+        ...(facts.status !== undefined ? { status: facts.status } : {}),
+        ...(facts.nativeStatus !== undefined ? { nativeStatus: facts.nativeStatus } : {}),
+        deduction: facts.deduction,
+      },
+    });
+    return true;
   },
 
   // Computed values

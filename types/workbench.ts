@@ -1,6 +1,7 @@
 import { ProductWithQuantity } from "./product";
 import type { ExternalOrder } from "./external-orders";
 import type { SkippedLineClass } from "@/lib/workbench/skipped-lines";
+import type { OrderDeduction } from "@/lib/reconciliation/order-deduction-state";
 
 // Order item represents a product in the current order
 export interface OrderItem {
@@ -33,6 +34,22 @@ export interface SelectedExternalOrder {
   // were not known to be any one location's.
   builtAtLocationId: number | null;
   builtCartCount: number;
+  // Facelift F3 S1 (plan M2-1): what the build read about the order, captured
+  // at the open and again at every rebuild, and re-read when the completion
+  // dialog opens (FR1 B1, `restampOrderFacts`), for the status gates and the
+  // dialog's acknowledgements. `status` is the internal status and `storeName`
+  // the integration's name, both from the detail read; `deduction` is the
+  // queue's answer for this order, or the unknown deduction when that read
+  // failed (never "nothing deducted"). Optional, and an ABSENT status or
+  // deduction means NO GATE (FR1 CR1-5): `orderGates` reads a missing status
+  // as ok and a missing deduction as nothing to acknowledge. Only selections
+  // seeded before F3 S1 lack them; both production callers
+  // (`selectExternalOrder` from the open and from the rebuild) always pass
+  // them, the unknown deduction included.
+  status?: string;
+  nativeStatus?: string | null;
+  storeName?: string;
+  deduction?: OrderDeduction;
 }
 
 // Unmapped item from a WC order that couldn't be added to the cart.
@@ -111,11 +128,28 @@ export interface WorkbenchState {
   selectExternalOrder: (
     order: ExternalOrder,
     products: ProductWithQuantity[],
-    locationId: number | null
+    locationId: number | null,
+    deduction?: OrderDeduction
   ) => void;
   clearExternalOrder: () => void;
   // FR2-1: bumps `selectionSeq` alone, so every order read in flight is stale.
   invalidateInFlightReads: () => void;
+  // Facelift F3 S1 (plan M2-1): a store order's open begins. Bumps
+  // `selectionSeq` (every read in flight is stale), puts the cart in store
+  // mode, and returns the new generation the open's reads are scoped to. The
+  // cart is NOT cleared: the build that lands replaces it.
+  beginOpen: () => number;
+  // Facelift F3 S1 FR1 (B1; SEC-2 = OC-4): the order's facts, re-read when the
+  // completion dialog opens, stamped onto the selected order. Guarded by the
+  // generation the read was issued under (`seq`) and the order's id: a stale
+  // answer does nothing and returns false. It is NOT a new selection (the
+  // generation stays) and it never rebuilds the cart. A fact left out keeps
+  // its value (a failed read re-stamps only the unknown deduction).
+  restampOrderFacts: (
+    seq: number,
+    orderId: string,
+    facts: { status?: string; nativeStatus?: string | null; deduction: OrderDeduction }
+  ) => boolean;
 
   // Computed values
   getTotalItems: () => number;
