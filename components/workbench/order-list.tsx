@@ -95,7 +95,9 @@ function changedSinceBuild(order: SelectedExternalOrder): boolean {
   return (
     now.takenUnits !== built.takenUnits ||
     now.elsewhereUnits !== built.elsewhereUnits ||
-    now.owedUnits !== built.owedUnits
+    // FR3 (QA2-4, FD2-5): an S1 server sends no owedUnits. Across a deploy or
+    // rollback boundary one side may lack it; that is not a change in stock.
+    (typeof now.owedUnits === "number" && typeof built.owedUnits === "number" && now.owedUnits !== built.owedUnits)
   );
 }
 

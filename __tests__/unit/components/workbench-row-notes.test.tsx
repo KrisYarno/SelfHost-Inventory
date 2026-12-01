@@ -218,9 +218,15 @@ describe("F3 S1R-a (F2) — the note's target and its ages", () => {
           builtAtLocationId: 1,
           builtCartCount: 1,
           // F3 S1R-a FR2 (mechanical): the build's one line of 501, so only
-          // the missing neededQuantity keeps the note plain.
+          // the missing neededQuantity keeps the note plain. FR3 (QA2-1): the
+          // built facts are the deduction's own, so the orchestrator's
+          // "no built facts, no instruction" rule is NOT what keeps it plain.
           builtLinesByProduct: { 501: 1 },
-          builtFacts: null,
+          builtFacts: {
+            takenUnits: partly({ 501: 1 }).takenUnits,
+            elsewhereUnits: partly({ 501: 1 }).elsewhereUnits,
+            owedUnits: partly({ 501: 1 }).owedUnits,
+          },
           status: "processing",
           nativeStatus: "processing",
           deduction: partly({ 501: 1 }),

@@ -225,7 +225,8 @@ function notSetUpCount(skippedLines: readonly UnmappedExternalItem[]): number {
  * The open-order banner's one pill (plan A4, F8): "Couldn't check" > "Some
  * already taken out" (both from the deduction the open stamped) > "N items not
  * set up" (the build's open skipped lines, `notSetUpCount`; FR1 CR-6). None on
- * a refused order (fully taken out, or cancelled: its notice says why), and
+ * a refused order (fully taken out, cancelled, or its stock changed since it was
+ * opened: its notice says why), and
  * none without a deduction (an older selection shape).
  */
 function bannerPill(order: SelectedExternalOrder, notSetUp: number): string | null {

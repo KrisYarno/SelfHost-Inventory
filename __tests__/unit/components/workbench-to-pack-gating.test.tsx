@@ -152,9 +152,14 @@ const selected = (deduction: OrderDeduction | undefined): SelectedExternalOrder 
   builtAtLocationId: 1,
   builtCartCount: 1,
   // F3 S1R-a FR2: the build's stamps (mechanical). `cart()` holds the build's
-  // one line of product 501; no built facts, so no changed-since-open refusal.
+  // one line of product 501. FR3 (QA2-1): the built facts are the deduction's,
+  // as `selectExternalOrder` stamps them, so the same facts are never
+  // "changed" and an order with known facts keeps its instruction.
   builtLinesByProduct: { 501: 1 },
-  builtFacts: null,
+  builtFacts:
+    deduction && deduction.state !== "unknown"
+      ? { takenUnits: deduction.takenUnits, elsewhereUnits: deduction.elsewhereUnits, owedUnits: deduction.owedUnits }
+      : null,
   status: "processing",
   nativeStatus: "processing",
   deduction,
