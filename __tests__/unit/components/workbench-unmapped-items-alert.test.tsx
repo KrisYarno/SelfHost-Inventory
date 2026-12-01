@@ -166,28 +166,37 @@ describe("per-class copy", () => {
 // ---------------------------------------------------------------------------
 
 describe("header summary", () => {
-  it("[FR1 OC-7] only bundle lines: no header sentence; the Bundles group label stands and names the toggle", () => {
+  it("[FR2 FD1-1, REVERSED] only bundle lines: the header SHOWS 'Bundles (N)', no sentence, no aria-label", () => {
     // Before FR1 the header read "1 item won't come out of stock:" here: a
-    // bundle does come out of stock (from Order Details), so it is not counted.
+    // bundle does come out of stock (from Order Details), so it is not counted
+    // (OC-7). FR1 left the header wordless, named only by an aria-label
+    // (pinned here as an empty text); FD1-1: a collapsed header (the phone's
+    // sheet always starts collapsed) said nothing on screen.
     renderAlert([BUNDLE]);
 
     const header = screen.getByTestId("skipped-lines-header");
-    expect(header).toHaveTextContent(/^$/);
+    expect(header).toHaveTextContent(/^Bundles \(1\)$/);
     expect(header).not.toHaveTextContent(/won't come out of stock|unmapped|not set up/i);
+    expect(header).not.toHaveAttribute("aria-label");
     expect(header).toHaveAccessibleName("Bundles (1)");
     expect(within(screen.getByTestId("skipped-group-bundle")).getByText("Bundles (1)")).toBeInTheDocument();
     expect(document.body).not.toHaveTextContent(/won't come out of stock/);
   });
 
-  it("[FR1 OC-7] several bundle lines, collapsed: still no sentence, the toggle still opens the group", async () => {
+  it("[FR2 FD1-1, REVERSED] several bundle lines, collapsed: 'Bundles (2)' visible on the header, and the header still opens the group", async () => {
     const user = userEvent.setup();
     renderAlert([BUNDLE, { ...BUNDLE, name: "Second Kit" }], { defaultExpanded: false });
 
     const header = screen.getByTestId("skipped-lines-header");
-    expect(header).toHaveTextContent(/^$/);
+    expect(screen.queryByTestId("skipped-group-bundle")).toBeNull();
+    expect(header).toHaveTextContent(/^Bundles \(2\)$/);
+    expect(header).not.toHaveAttribute("aria-label");
     expect(header).toHaveAccessibleName("Bundles (2)");
     await user.click(header);
     expect(within(screen.getByTestId("skipped-group-bundle")).getByText("Bundles (2)")).toBeInTheDocument();
+    // And closes it again.
+    await user.click(header);
+    expect(screen.queryByTestId("skipped-group-bundle")).toBeNull();
   });
 
   it("[FR1 OC-7] a bundle beside other lines: the header counts the others only", () => {

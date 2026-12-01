@@ -202,21 +202,34 @@ describe("cartRowNote — the opened order's row note (plan F3, §15.2)", () => 
 });
 
 describe("stripText — what 'Why is this here?' expands to (FR1, OC-2; new strings, Kris reviews on dev)", () => {
+  // FR2 (QA-3 + FD1-3), REVERSED: it read "Stock was taken out for part of
+  // this order. Open it to pack the rest: the cart shows what's already
+  // covered." The cart can re-offer lines a store fulfil already took, so the
+  // strip no longer vouches for it.
   const OWED =
-    "Stock was taken out for part of this order. Open it to pack the rest: the cart shows what's already covered.";
+    "Stock was taken out for part of this order, so some items may already be off the shelf. Open it and check each item before packing the rest.";
   const UNTRACKED =
     "An item in this order isn't set up in this app, so the app can't tell if it was packed. Check the order in Woo, and ask an admin to set the item up.";
+  // FR2 (Q/A Info): the plural, for 2 or more items.
+  const UNTRACKED_MANY =
+    "Some items in this order aren't set up in this app, so the app can't tell if they were packed. Check the order in Woo, and ask an admin to set them up.";
   const NO_FIGURE = "Stock was taken out for part of this order. Open it to see what's left.";
+  // FR2 (FD1-2), REVERSED: it read "The app couldn't read this order's stock
+  // records. ..." (a read failure); a list-level unknown is a match error.
   const UNKNOWN =
-    "The app couldn't read this order's stock records. Open it and check each item before packing, and tell an admin.";
+    "The app couldn't work out what was taken out for this order. Open it and check each item before packing, and tell an admin.";
 
   const row = (bucket: string, over: Record<string, unknown> = {}) =>
     ({ bucket, deduction: { reasons: ["owed"], untrackedLines: 0, owedUnits: 2, ...over } }) as Parameters<typeof stripText>[0];
 
   it.each<[string, Parameters<typeof stripText>[0], string]>([
     ["partly, owed only", row("partly"), OWED],
-    ["partly, untracked only", row("partly", { reasons: ["untracked-lines"], owedUnits: 0, untrackedLines: 1 }), UNTRACKED],
-    ["partly, owed and untracked", row("partly", { reasons: ["owed", "untracked-lines"], untrackedLines: 2 }), `${OWED} ${UNTRACKED}`],
+    ["partly, untracked only (1 item)", row("partly", { reasons: ["untracked-lines"], owedUnits: 0, untrackedLines: 1 }), UNTRACKED],
+    ["[FR2] partly, untracked only (2 items): the plural", row("partly", { reasons: ["untracked-lines"], owedUnits: 0, untrackedLines: 2 }), UNTRACKED_MANY],
+    ["[FR2] partly, untracked only (5 items): the plural", row("partly", { reasons: ["untracked-lines"], owedUnits: 0, untrackedLines: 5 }), UNTRACKED_MANY],
+    ["partly, owed and untracked (1 item)", row("partly", { reasons: ["owed", "untracked-lines"], untrackedLines: 1 }), `${OWED} ${UNTRACKED}`],
+    // FR2 (Q/A Info), REVERSED: two items read the singular sentence.
+    ["[FR2] partly, owed and untracked (2 items): the owed strip, then the plural", row("partly", { reasons: ["owed", "untracked-lines"], untrackedLines: 2 }), `${OWED} ${UNTRACKED_MANY}`],
     ["partly, owedUnits absent (an S1 server)", { bucket: "partly", deduction: { reasons: ["owed", "untracked-lines"], untrackedLines: 1 } }, NO_FIGURE],
     ["partly, owedUnits null (no figure: as describePartly)", row("partly", { owedUnits: null }), NO_FIGURE],
     ["partly with neither reason (not the owner's shape): always true of partly", row("partly", { reasons: [] }), NO_FIGURE],
@@ -226,7 +239,7 @@ describe("stripText — what 'Why is this here?' expands to (FR1, OC-2; new stri
   });
 
   it("the strings, verbatim", () => {
-    expect(STRIP_TEXT).toEqual({ owed: OWED, untracked: UNTRACKED, noFigure: NO_FIGURE, unknown: UNKNOWN });
+    expect(STRIP_TEXT).toEqual({ owed: OWED, untracked: UNTRACKED, untrackedMany: UNTRACKED_MANY, noFigure: NO_FIGURE, unknown: UNKNOWN });
   });
 
   it("no strip text for a row with no strip (To pack, Older, Done)", () => {
@@ -238,6 +251,7 @@ describe("stripText — what 'Why is this here?' expands to (FR1, OC-2; new stri
       row("partly"),
       row("partly", { reasons: ["untracked-lines"], owedUnits: 0, untrackedLines: 1 }),
       row("partly", { reasons: ["owed", "untracked-lines"], untrackedLines: 2 }),
+      row("partly", { reasons: ["untracked-lines"], owedUnits: 0, untrackedLines: 2 }),
       { bucket: "partly", deduction: { reasons: ["owed"], untrackedLines: 0 } },
       row("unknown", { reasons: ["match-error"], owedUnits: null }),
     ];

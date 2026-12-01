@@ -151,6 +151,10 @@ const selected = (deduction: OrderDeduction | undefined): SelectedExternalOrder 
   orderNumber: "9001",
   builtAtLocationId: 1,
   builtCartCount: 1,
+  // F3 S1R-a FR2: the build's stamps (mechanical). `cart()` holds the build's
+  // one line of product 501; no built facts, so no changed-since-open refusal.
+  builtLinesByProduct: { 501: 1 },
+  builtFacts: null,
   status: "processing",
   nativeStatus: "processing",
   deduction,

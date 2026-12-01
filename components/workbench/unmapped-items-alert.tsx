@@ -48,8 +48,8 @@ import {
 /**
  * VERBATIM (plan F9): the header, by the count of NON-bundle items listed (F3
  * S1R-a FR1, OC-7: a bundle does come out of stock, from Order Details, so it
- * is never counted here). With none, there is no header sentence: the Bundles
- * group label below says what the lines are.
+ * is never counted here). With none, there is no header sentence, and the
+ * header shows the Bundles group label instead (FR2, FD1-1).
  */
 function headerSentence(count: number): string | null {
   if (count === 0) return null;
@@ -136,9 +136,13 @@ export function UnmappedItemsAlert({
 
   if (items.length === 0) return null;
 
-  // OC-7: the header counts what won't come out of stock: every line but the bundles.
+  // OC-7: the header counts what won't come out of stock: every line but the
+  // bundles. FR2 (FD1-1): with only bundles it says "Bundles (N)", visibly, so
+  // a collapsed header (the phone's sheet always starts collapsed) is never
+  // wordless.
   const bundleLines = grouped.find((group) => group.lineClass === "bundle")?.lines.length ?? 0;
-  const header = headerSentence(items.length - bundleLines);
+  const header =
+    headerSentence(items.length - bundleLines) ?? `${SKIPPED_LINE_LABEL.bundle} (${bundleLines})`;
 
   const handleMapClick = (item: MapDialogItem) => {
     // P2: only allow mapping when we actually have an external reference,
@@ -166,12 +170,11 @@ export function UnmappedItemsAlert({
       >
         {/* Header — F3 S1R-a (plan F9): how many items won't come out of
             stock; the groups below say why, per class, so a bundle is still
-            never called "not set up". FR1 (OC-7): bundles are not counted;
-            with only bundles there is no sentence, and the toggle is named
-            by the Bundles group label (its only group). */}
+            never called "not set up". FR1 (OC-7): bundles are not counted.
+            FR2 (FD1-1): with only bundles, the header SHOWS the Bundles group
+            label, so its text names the toggle (no aria-label). */}
         <button
           data-testid="skipped-lines-header"
-          aria-label={header === null ? `${SKIPPED_LINE_LABEL.bundle} (${bundleLines})` : undefined}
           onClick={() => setIsExpanded(!isExpanded)}
           className={cn(
             "flex w-full items-center justify-between gap-2 px-3 py-2.5",
@@ -180,11 +183,9 @@ export function UnmappedItemsAlert({
         >
           <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" />
-            {header !== null && (
-              <span className="font-medium text-amber-700 dark:text-amber-400">
-                {header}
-              </span>
-            )}
+            <span className="font-medium text-amber-700 dark:text-amber-400">
+              {header}
+            </span>
           </div>
           <ChevronDown
             className={cn(

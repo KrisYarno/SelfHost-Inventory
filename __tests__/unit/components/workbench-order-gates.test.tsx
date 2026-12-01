@@ -13,6 +13,8 @@
 //   |   failed, ...)          |   says CANCELLED_SENTENCE         |   Complete disabled                    |
 //   | fully deducted          | Complete disabled, "Done:         | refuses, the same way                  |
 //   |                         |   everything ... View only."      |                                        |
+//   | stock facts changed     | Complete disabled, the notice     | refuses, the same way (S1R-a FR2,      |
+//   |   since the build       |   says CHANGED_SINCE_OPEN         |   QA-2)                                |
 //   | unpaid                  | unchanged                         | acknowledgement UNPAID_ACK             |
 //   | a native status with no | unchanged                         | acknowledgement naming the status      |
 //   |   rule (FR4, QA-3)      |                                   |   (never UNPAID_ACK)                   |
@@ -20,8 +22,17 @@
 //   |   elsewhere             |   the product's store-order row   |                                        |
 //   | deduction unknown       | the cart's band                   | acknowledgement                        |
 //
-// A refused order (cancelled, fully deducted) shows no band and no row notes
-// either (FR4, QA-4): it is view-only, and its notice says why.
+// A refused order (cancelled, fully deducted, or changed since the build)
+// shows no band and no row notes either (FR4, QA-4): it is view-only, and its
+// notice says why.
+//
+// F3 S1R-a FR2 (QA-2): the build stamps its deduction's taken, elsewhere and
+// owed units (`builtFacts`, null when unknown). A re-stamp whose known facts
+// differ (another operator's fulfil, an Adjust) refuses the order: the cart
+// and its row-note instructions describe the order as it was, and the fulfil
+// clamp and the units-short gate never see ledger-only units (CR-4's
+// "stock-safe" premise was false). The dialog's Complete and its handler read
+// any refusal (`gates.refusal`).
 //
 // The order's acknowledgements are their own block, with their own counter and
 // their own gate on Complete, rendered even with zero skipped lines; they reset
@@ -159,6 +170,9 @@ const ELSEWHERE_ACK = "I checked the cart: it only holds what still needs to com
 const ELSEWHERE_BAND =
   "Some stock was already taken out for this order. The cart may still list it. Check each item before packing.";
 const UNKNOWN_ACK = "Couldn't check what was already taken out for this order.";
+// F3 S1R-a FR2 (QA-2), verbatim.
+const CHANGED_SINCE_OPEN =
+  "Stock for this order changed since you opened it. Clear it and open it again so the cart is current.";
 // F3 S1 FR4 (QA-3), verbatim: a native status with no rule, by its word.
 const UNKNOWN_STATUS_ACK = (word: string) => `Woo shows this order as "${word}". Check it in Woo before packing.`;
 /** F3 S1R-a: every row note starts so (spec §15.2 "Cart row note"). */
@@ -896,6 +910,9 @@ describe("M3-4 — an older selection with none of the fields changes nothing", 
     integrationId: "int-1",
     builtAtLocationId: 1,
     builtCartCount: 1,
+    // F3 S1R-a FR2: the build's stamps, required on the type (mechanical).
+    builtLinesByProduct: {},
+    builtFacts: null,
   };
 
   beforeEach(() => {
@@ -1041,8 +1058,9 @@ describe("FR1 (B1) — opening the dialog from the page re-reads the order's fac
     expect(fulfilCalls()).toHaveLength(0);
   });
 
-  it("a deduction that appeared since the open: the elsewhere acknowledgement, and the band in the cart", async () => {
-    const user = userEvent.setup();
+  it("[S1R-a FR2 QA-2, REVERSED] a deduction that appeared since the open: refused, changed since it was opened", async () => {
+    // Before FR2 this asked for the elsewhere acknowledgement (and showed the
+    // band): a tap let a cart built before the deduction go out (QA-2).
     seed("processing", "processing", deduction());
     openFromPage();
     await answer(
@@ -1052,6 +1070,22 @@ describe("FR1 (B1) — opening the dialog from the page re-reads the order's fac
         elsewhereByProduct: { 501: 1 },
       })
     );
+    expect(inDialog().getByRole("alert")).toHaveTextContent(CHANGED_SINCE_OPEN);
+    expect(inDialog().queryByRole("checkbox")).toBeNull();
+    expect(inDialog().queryByText(/Confirm each before completing/)).toBeNull();
+    expect(screen.queryByTestId("order-deduction-band")).toBeNull();
+    expect(dialogAction()).toBeDisabled();
+    await clickPastDisabled(dialogAction());
+    expect(fulfilCalls()).toHaveLength(0);
+  });
+
+  it("[S1R-a FR2 QA-2] control: the same deduction at the open and at the re-check asks for the elsewhere acknowledgement, with the band", async () => {
+    const user = userEvent.setup();
+    seed("processing", "processing", ELSEWHERE);
+    openFromPage();
+    const { elsewhereByProduct, ...rowDeduction } = ELSEWHERE;
+    await answer(replyWith({ bucket: "partly", deduction: rowDeduction, elsewhereByProduct }));
+    expect(inDialog().queryByRole("alert")).toBeNull();
     expect(inDialog().getByText(COUNTER(0, 1))).toBeInTheDocument();
     expect(dialogAction()).toBeDisabled();
     expect(screen.getByTestId("order-deduction-band")).toHaveTextContent(ELSEWHERE_BAND);
@@ -1123,6 +1157,8 @@ describe("FR1 (B1) — opening the dialog from the page re-reads the order's fac
     expect(fulfilCalls()).toHaveLength(0);
 
     // What the re-check found gates the completion: a deduction since.
+    // S1R-a FR2 (QA-2), REVERSED: it asked for the elsewhere acknowledgement;
+    // a deduction since the build now refuses the order.
     await answer(
       replyWith({
         bucket: "partly",
@@ -1131,7 +1167,8 @@ describe("FR1 (B1) — opening the dialog from the page re-reads the order's fac
       })
     );
     expect(inDialog().queryByText("Checking #9001…")).toBeNull();
-    expect(inDialog().getByRole("checkbox", { name: ELSEWHERE_ACK })).toBeInTheDocument();
+    expect(inDialog().getByRole("alert")).toHaveTextContent(CHANGED_SINCE_OPEN);
+    expect(inDialog().queryByRole("checkbox", { name: ELSEWHERE_ACK })).toBeNull();
     expect(dialogAction()).toBeDisabled();
   });
 
@@ -1274,6 +1311,25 @@ describe("FR1 (B1) — opening the dialog from the page re-reads the order's fac
   });
 
   it("a tap given before an answer that CHANGES the facts is void; under the same facts it stands", async () => {
+    // S1R-a FR2 (QA-2): the facts changed here are the statuses (pending to
+    // on-hold, unpaid both ways); a changed deduction refuses (next pin).
+    const user = userEvent.setup();
+    seed("pending", "pending", deduction());
+    openFromPage();
+    await user.click(inDialog().getByRole("checkbox", { name: UNPAID_ACK }));
+    const same = deduction();
+    const { elsewhereByProduct, ...rowDeduction } = same;
+    await answer(
+      replyWith({ internalStatus: "pending", nativeStatus: "on-hold", bucket: "not-eligible", deduction: rowDeduction, elsewhereByProduct })
+    );
+    expect(inDialog().queryByRole("alert")).toBeNull();
+    expect(inDialog().getByText(COUNTER(0, 1))).toBeInTheDocument();
+    expect(inDialog().getByRole("checkbox", { name: UNPAID_ACK })).toHaveAttribute("aria-checked", "false");
+    expect(dialogAction()).toBeDisabled();
+  });
+
+  it("[S1R-a FR2 QA-2, REVERSED] a tap given before an answer whose DEDUCTION changed: refused, no acknowledgement left to tap", async () => {
+    // Before FR2: the tap was void and the dialog asked for both ("0 of 2").
     const user = userEvent.setup();
     seed("pending", "pending", deduction());
     openFromPage();
@@ -1287,9 +1343,11 @@ describe("FR1 (B1) — opening the dialog from the page re-reads the order's fac
         elsewhereByProduct: { 501: 1 },
       })
     );
-    expect(inDialog().getByText(COUNTER(0, 2))).toBeInTheDocument();
-    expect(inDialog().getByRole("checkbox", { name: UNPAID_ACK })).toHaveAttribute("aria-checked", "false");
+    expect(inDialog().getByRole("alert")).toHaveTextContent(CHANGED_SINCE_OPEN);
+    expect(inDialog().queryByRole("checkbox")).toBeNull();
     expect(dialogAction()).toBeDisabled();
+    await clickPastDisabled(dialogAction());
+    expect(fulfilCalls()).toHaveLength(0);
   });
 
   it("control: the same facts re-stamped keep the tap", async () => {
@@ -1306,6 +1364,139 @@ describe("FR1 (B1) — opening the dialog from the page re-reads the order's fac
     expect(dialogAction()).toBeEnabled();
   });
 
+  // -------------------------------------------------------------------------
+  // F3 S1R-a FR2 (QA-2): the order's stock changed since it was opened
+  // -------------------------------------------------------------------------
+
+  describe("S1R-a FR2 (QA-2) — refused when the re-stamped facts differ from the build's (REAL classifier)", () => {
+    // One line, 5 x Widget 10mg (501). Two units were taken out for the order
+    // outside it (a manual cart naming the order): ledger-only, covered 2, so
+    // the row says "lower this to 3". Then another operator fulfils one unit
+    // in Order Details (the Q/A's cr4 probe, q=5, L0=2, df=1).
+    const CR4_ORDER = { ...orderWith("processing", "processing"), items: [line("l-1", 501, 5, "Widget 10mg")] } as ExternalOrder;
+    const FACTS: ProductFacts[] = [{ productId: 501, productName: "Widget 10mg", baseName: null, unit: null, hundredths: null }];
+    const stateAt = (fulfilled: number, ledgerOut: number): OrderDeduction => {
+      const items: OrderItems = {
+        lines: [{ productId: 501, quantity: 5, fulfilledQty: fulfilled, fromBundle: false, itemId: "l-1" }],
+        unmappedLines: 0,
+        unmappedUnits: 0,
+        bundleLines: 0,
+        unresolvableBundleLines: 0,
+      };
+      const deducted: DeductedProduct[] = ledgerOut > 0 ? [{ productId: 501, out: ledgerOut, corrected: 0 }] : [];
+      return orderDeductionState(matchOrder({ items, deducted, products: FACTS }), items, { rawFulfilledUnits: fulfilled });
+    };
+    const AT_OPEN = stateAt(0, 2);
+    const AFTER_FULFIL = stateAt(1, 3);
+    const replyOf = (d: OrderDeduction, bucket: "partly" | "done" = "partly") => {
+      const { elsewhereByProduct, ...rowDeduction } = d;
+      return replyWith({ bucket, deduction: rowDeduction, elsewhereByProduct: elsewhereByProduct ?? {} });
+    };
+    const openCr4 = (d: OrderDeduction | undefined) => {
+      act(() => {
+        useWorkbench.getState().selectExternalOrder(CR4_ORDER, ROWS as unknown as ProductWithQuantity[], 1, d);
+      });
+    };
+
+    it("the real classifier's two states: the fulfil moves the taken and owed units (the elsewhere ones stay)", () => {
+      expect(AT_OPEN).toMatchObject({ state: "partly", takenUnits: 2, elsewhereUnits: 2, owedUnits: 3, elsewhereByProduct: { 501: 2 } });
+      expect(AFTER_FULFIL).toMatchObject({ state: "partly", takenUnits: 3, elsewhereUnits: 2, owedUnits: 2 });
+    });
+
+    it("open with 2 covered -> lower as told -> another operator's fulfil re-stamped: the sentence, Complete disabled, nothing sent past it", async () => {
+      openCr4(AT_OPEN);
+      expect(useWorkbench.getState().selectedExternalOrder?.builtFacts).toEqual({ takenUnits: 2, elsewhereUnits: 2, owedUnits: 3 });
+      dialogStub = false;
+      renderPage();
+      expect(screen.getByText("2 already covered for this order · lower this to 3")).toBeInTheDocument();
+      act(() => {
+        useWorkbench.getState().updateItemQuantity(501, 3, "l-1");
+      });
+      expect(screen.getByText("2 already covered for this order")).toBeInTheDocument();
+
+      fireEvent.click(pageComplete());
+      await answer(replyOf(AFTER_FULFIL));
+      expect(inDialog().getByRole("alert")).toHaveTextContent(CHANGED_SINCE_OPEN);
+      // No acknowledgements, no band, no row notes: refused like the others.
+      expect(inDialog().queryByRole("checkbox")).toBeNull();
+      expect(screen.queryByTestId("order-deduction-band")).toBeNull();
+      expect(screen.queryByText(ANY_ROW_NOTE)).toBeNull();
+      expect(dialogAction()).toBeDisabled();
+      // The handler refuses when invoked directly.
+      await clickPastDisabled(dialogAction());
+      expect(fulfilCalls()).toHaveLength(0);
+      // Nothing at all went out but the re-check.
+      expect(fetchMock.mock.calls.filter(([u]) => !String(u).startsWith("/api/workbench/queue"))).toHaveLength(0);
+
+      // Back on the page: Complete disabled, and the notice says why.
+      fireEvent.click(inDialog().getByRole("button", { name: "Cancel" }));
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(pageComplete()).toBeDisabled();
+      expect(screen.getByText(CHANGED_SINCE_OPEN)).toBeInTheDocument();
+    });
+
+    it("no refusal when the re-stamp is unchanged: the elsewhere acknowledgement, and Complete after the tap", async () => {
+      const user = userEvent.setup();
+      openCr4(AT_OPEN);
+      act(() => {
+        useWorkbench.getState().updateItemQuantity(501, 3, "l-1");
+      });
+      openFromPage();
+      await answer(replyOf(AT_OPEN));
+      expect(inDialog().queryByRole("alert")).toBeNull();
+      expect(dialogAction()).toBeDisabled();
+      await user.click(inDialog().getByRole("checkbox", { name: ELSEWHERE_ACK }));
+      expect(dialogAction()).toBeEnabled();
+    });
+
+    it("no refusal when the order was opened unknown (builtFacts null): the re-stamp's own acknowledgement instead", async () => {
+      const user = userEvent.setup();
+      openCr4(UNKNOWN_DEDUCTION("read-failed"));
+      expect(useWorkbench.getState().selectedExternalOrder?.builtFacts).toBeNull();
+      openFromPage();
+      await answer(replyOf(AFTER_FULFIL));
+      expect(inDialog().queryByRole("alert")).toBeNull();
+      expect(inDialog().queryByText(CHANGED_SINCE_OPEN)).toBeNull();
+      await user.click(inDialog().getByRole("checkbox", { name: ELSEWHERE_ACK }));
+      expect(dialogAction()).toBeEnabled();
+      // Orchestrator (FR2 gap): opened without known facts, the cart gives the
+      // plain note only, never an instruction built on facts of a different age.
+      expect(screen.getAllByText(/already covered for this order/).length).toBeGreaterThan(0);
+      expect(screen.queryByText(/lower this to|remove it from this cart/)).toBeNull();
+    });
+
+    it("no refusal when the re-stamp is unknown (a failed read): the 'couldn't check' acknowledgement", async () => {
+      openCr4(AT_OPEN);
+      openFromPage();
+      await act(async () => queueAnswer.reject(new TypeError("Failed to fetch")));
+      await act(async () => {});
+      expect(useWorkbench.getState().selectedExternalOrder?.deduction).toEqual(UNKNOWN_DEDUCTION("read-failed"));
+      expect(inDialog().queryByRole("alert")).toBeNull();
+      expect(inDialog().getByRole("checkbox", { name: UNKNOWN_ACK })).toBeInTheDocument();
+    });
+
+    it("precedence: a re-stamp to fully taken out shows the full refusal, not the changed one", async () => {
+      openCr4(AT_OPEN);
+      openFromPage();
+      await answer(replyOf(stateAt(5, 7), "done"));
+      expect(useWorkbench.getState().selectedExternalOrder?.deduction?.state).toBe("full");
+      expect(inDialog().getByRole("alert")).toHaveTextContent(ALREADY_DEDUCTED);
+      expect(inDialog().getByRole("alert")).not.toHaveTextContent(CHANGED_SINCE_OPEN);
+      expect(dialogAction()).toBeDisabled();
+    });
+
+    it("precedence: a cancellation with changed facts shows the cancelled sentence", async () => {
+      openCr4(AT_OPEN);
+      openFromPage();
+      const { elsewhereByProduct, ...rowDeduction } = AFTER_FULFIL;
+      await answer(
+        replyWith({ internalStatus: "cancelled", nativeStatus: "cancelled", bucket: "not-eligible", deduction: rowDeduction, elsewhereByProduct: elsewhereByProduct ?? {} })
+      );
+      expect(inDialog().getByRole("alert")).toHaveTextContent(CANCELLED_SENTENCE);
+      expect(inDialog().getByRole("alert")).not.toHaveTextContent(CHANGED_SINCE_OPEN);
+    });
+  });
+
   it("a manual cart (no store order) opens the dialog with no read", () => {
     act(() => {
       useWorkbench.getState().setOrderReference("manual-1");
@@ -1316,6 +1507,45 @@ describe("FR1 (B1) — opening the dialog from the page re-reads the order's fac
     fireEvent.click(screen.getByRole("button", { name: "Complete & Deduct" }));
     expect(queueCalls()).toHaveLength(0);
     expect(within(screen.getByRole("alertdialog")).queryByText(/^Checking #/)).toBeNull();
+  });
+});
+
+describe("S1R-a FR2 (QA-2) — the dialog alone: Complete and its handler read ANY gates.refusal", () => {
+  // A refusal that is neither cancelled nor fully taken out: the dialog's own
+  // `gate` and `deduction` checks pass, and the acknowledgements are empty, so
+  // only `gates.refusal` holds Complete and the handler.
+  function seedChanged() {
+    seed("processing", "processing", deduction());
+    const { selectionSeq } = useWorkbench.getState();
+    act(() => {
+      useWorkbench
+        .getState()
+        .restampOrderFacts(selectionSeq, "ord-1", { deduction: deduction({ state: "partly", reasons: ["owed"], takenUnits: 1, owedUnits: 2 }) });
+    });
+  }
+
+  it("a changed-since-open refusal: the sentence as an alert, Complete disabled, nothing sent past it", async () => {
+    seedChanged();
+    renderDialog();
+    expect(screen.getByRole("alert")).toHaveTextContent(CHANGED_SINCE_OPEN);
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(dialogComplete()).toBeDisabled();
+    await clickPastDisabled(dialogComplete());
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("control: the same order re-stamped with the build's own facts completes", async () => {
+    seed("processing", "processing", deduction());
+    const { selectionSeq } = useWorkbench.getState();
+    act(() => {
+      useWorkbench.getState().restampOrderFacts(selectionSeq, "ord-1", { deduction: deduction() });
+    });
+    renderDialog();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(dialogComplete()).toBeEnabled();
+    fireEvent.click(dialogComplete());
+    await act(async () => {});
+    expect(fulfilCalls()).toHaveLength(1);
   });
 });
 

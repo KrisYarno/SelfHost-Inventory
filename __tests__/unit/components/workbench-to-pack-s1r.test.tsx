@@ -287,7 +287,9 @@ describe("F3 S1R-a (A4, F8) — the strip: 'Why is this here?'", () => {
     const expected: Record<string, string> = {
       "2001": STRIP_TEXT.owed,
       "2101": STRIP_TEXT.untracked,
-      "2201": `${STRIP_TEXT.owed} ${STRIP_TEXT.untracked}`,
+      // FR2 (Q/A Info), REVERSED: 2 items not set up read the singular
+      // `STRIP_TEXT.untracked` here; now the owed strip and the plural.
+      "2201": `${STRIP_TEXT.owed} ${STRIP_TEXT.untrackedMany}`,
       "3001": STRIP_TEXT.unknown,
     };
     const rows: Record<string, QueueRow> = { "2001": PARTLY, "2101": UNTRACKED_ONLY, "2201": BOTH, "3001": UNKNOWN };
@@ -558,6 +560,25 @@ describe("F3 S1R-a (A4, F8) — Find any order: one answer word, the status word
     expect(orderRow("D1")).toHaveTextContent("Refunded");
   });
 
+  it("[FR2 QA-5] a deductionWord this client does not know prints no answer word: never 'undefined', never an inherited member", async () => {
+    // Before FR2, "corrected-later" printed "undefined" and "constructor" the
+    // Object constructor's source text (forward skew: a newer server's word).
+    await showAll([
+      makeQueueAllRow({ id: "a", orderNumber: "A1", deductionWord: "corrected-later" as never }),
+      makeQueueAllRow({ id: "b", orderNumber: "B1", deductionWord: "undefined" as never }),
+      makeQueueAllRow({ id: "c", orderNumber: "C1", deductionWord: "constructor" as never }),
+      makeQueueAllRow({ id: "d", orderNumber: "D1", deductionWord: "toString" as never }),
+      makeQueueAllRow({ id: "e", orderNumber: "E1", deductionWord: "deducted", bucket: "done" }),
+    ]);
+    for (const n of ["A1", "B1", "C1", "D1"]) {
+      const row = orderRow(n);
+      expect(within(row).queryByTestId("to-pack-answer-word")).toBeNull();
+      expect(row).not.toHaveTextContent(/undefined|function|native code|\[object/i);
+    }
+    // Control: a known word still prints.
+    expect(within(orderRow("E1")).getByTestId("to-pack-answer-word")).toHaveTextContent(/^Done$/);
+  });
+
   it("[FR1 OC-5] line 1 wraps; a long before-linking answer word has no nowrap; 'Open' stays at the right, on the first line", async () => {
     await showAll([
       makeQueueAllRow({
@@ -635,6 +656,9 @@ describe("F3 S1R-a (A4, F8) — the open-order banner: one pill, from the stampe
     customerName: "Ada L",
     builtAtLocationId: 1,
     builtCartCount: 1,
+    // F3 S1R-a FR2: the build's stamps (mechanical).
+    builtLinesByProduct: {},
+    builtFacts: null,
     storeName: "Awake",
     status: "processing",
     nativeStatus: "processing",

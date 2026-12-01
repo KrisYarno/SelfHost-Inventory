@@ -224,3 +224,67 @@ describe("F3 S1 FR1 (B1) — restampOrderFacts: the order's facts, re-read as th
     expect(store().selectedExternalOrder).toBe(before);
   });
 });
+
+describe("F3 S1R-a FR2 (QA-1, QA-2) — the build's stamps: lines per product and the unit facts, kept by a re-stamp", () => {
+  const LINE_B = { ...LINE, id: "x-2", externalProductId: "wc-x-2", productLinkId: "pl-x-2", quantity: 1 } as unknown as ExternalItem;
+  const LINE_C = {
+    ...LINE,
+    id: "x-3",
+    externalProductId: "wc-x-3",
+    productLinkId: "pl-x-3",
+    productLink: { internalProductId: 502, internalProduct: { id: 502 } },
+  } as unknown as ExternalItem;
+  const ROWS_2 = [...ROWS, { id: 502, name: "Gadget 5mg", currentQuantity: 4 }] as unknown as ProductWithQuantity[];
+  const PARTLY = {
+    state: "partly" as const,
+    reasons: ["owed" as const],
+    orderedUnits: 5,
+    takenUnits: 1,
+    owedUnits: 4,
+    elsewhereUnits: 1,
+    elsewhereByProduct: { 501: 1 },
+    untrackedLines: 0,
+  };
+
+  it("builtLinesByProduct counts the store-order lines the build put in the cart, per product", () => {
+    store().selectExternalOrder({ ...ORDER, items: [LINE, LINE_B, LINE_C] } as ExternalOrder, ROWS_2, 1);
+    expect(store().orderItems.map((item) => item.fulfillmentItemId)).toEqual(["x-1", "x-2", "x-3"]);
+    expect(store().selectedExternalOrder?.builtLinesByProduct).toEqual({ 501: 2, 502: 1 });
+    // A line the build skipped (nothing in stock here) is not the cart's.
+    store().selectExternalOrder({ ...ORDER, items: [LINE, LINE_C] } as ExternalOrder, [ROWS_2[0], { ...ROWS_2[1], currentQuantity: 0 }], 1);
+    expect(store().selectedExternalOrder?.builtLinesByProduct).toEqual({ 501: 1 });
+  });
+
+  it("builtFacts carries the build's taken, elsewhere and owed units as they are", () => {
+    store().selectExternalOrder(ORDER, ROWS, 1, PARTLY);
+    expect(store().selectedExternalOrder?.builtFacts).toEqual({ takenUnits: 1, elsewhereUnits: 1, owedUnits: 4 });
+  });
+
+  it.each<[string, Parameters<ReturnType<typeof store>["selectExternalOrder"]>[3]]>([
+    ["no deduction", undefined],
+    [
+      "an unknown deduction",
+      { state: "unknown", reasons: ["read-failed"], orderedUnits: 0, takenUnits: null, owedUnits: null, elsewhereUnits: null, elsewhereByProduct: null, untrackedLines: 0 },
+    ],
+  ])("builtFacts is null for a build with %s", (_label, deduction) => {
+    store().selectExternalOrder(ORDER, ROWS, 1, deduction);
+    expect(store().selectedExternalOrder?.builtFacts).toBeNull();
+  });
+
+  it("a re-stamp keeps both stamps as built (it spreads the selected order); a rebuild re-stamps them", () => {
+    store().selectExternalOrder({ ...ORDER, items: [LINE, LINE_C] } as ExternalOrder, ROWS_2, 1, PARTLY);
+    const built = store().selectedExternalOrder!;
+    store().restampOrderFacts(seq(), "ord-x", { deduction: { ...PARTLY, takenUnits: 2, owedUnits: 3 } });
+    const restamped = store().selectedExternalOrder!;
+    expect(restamped).not.toBe(built);
+    expect(restamped.deduction?.takenUnits).toBe(2);
+    expect(restamped.builtLinesByProduct).toBe(built.builtLinesByProduct);
+    expect(restamped.builtFacts).toBe(built.builtFacts);
+    expect(restamped.builtFacts).toEqual({ takenUnits: 1, elsewhereUnits: 1, owedUnits: 4 });
+
+    // A rebuild (the location's stock, or the open again) is a new build: new stamps.
+    store().selectExternalOrder({ ...ORDER, items: [LINE] } as ExternalOrder, ROWS_2, 1, { ...PARTLY, takenUnits: 2, owedUnits: 3 });
+    expect(store().selectedExternalOrder?.builtLinesByProduct).toEqual({ 501: 1 });
+    expect(store().selectedExternalOrder?.builtFacts).toEqual({ takenUnits: 2, elsewhereUnits: 1, owedUnits: 3 });
+  });
+});

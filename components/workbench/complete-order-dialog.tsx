@@ -400,8 +400,9 @@ export function CompleteOrderDialog({
     // F3 S1 FR1 (B1): nor while the order's facts are being re-read.
     if (checkingOrder) return;
     // F3 S1 (plan M3-4; Kris round 3): a cancelled or fully deducted order is
-    // view-only, however this handler was reached.
-    if (gate === "cancelled" || deduction?.state === "full") return;
+    // view-only, however this handler was reached. F3 S1R-a FR2 (QA-2): so is
+    // every other refusal (the order's stock changed since it was opened).
+    if (gate === "cancelled" || deduction?.state === "full" || gates.refusal !== null) return;
     // G2s-13: and nothing goes out before every acknowledgement is made — the
     // skipped lines' and the order's — past the disabled action too.
     if (!allAcknowledged || !allOrderAcknowledged) return;
@@ -1409,6 +1410,8 @@ export function CompleteOrderDialog({
               // F3 S1 (plan M3-4): refused orders, and the order's own taps.
               gate === "cancelled" ||
               deduction?.state === "full" ||
+              // F3 S1R-a FR2 (QA-2): any refusal the gates give.
+              gates.refusal !== null ||
               !allOrderAcknowledged
             }
           >

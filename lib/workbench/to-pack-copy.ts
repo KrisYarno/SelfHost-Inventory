@@ -15,8 +15,11 @@
  * that field for each string, and pins that a null or absent field never shows
  * it: "N still to pack" is `deduction.owedUnits`, "N units" is
  * `deduction.orderedUnits` (shown only while `untrackedLines` is 0, plan FV-2),
- * "N items not set up" is `deduction.untrackedLines`, the row note's figure is
- * `elsewhereByProduct[p]` and its instruction the line's `neededQuantity`.
+ * "N items not set up" is `deduction.untrackedLines` on a list row and, on the
+ * opened order's banner, the build's open skipped lines of class `unmapped` or
+ * `link-without-product` (F3 S1R-a FR1, CR-6; FR2, FD1-4), the row note's
+ * figure is `elsewhereByProduct[p]` and its instruction the line's
+ * `neededQuantity`.
  *
  * Pure: no React, no Next, no Prisma, no imports. The client imports it.
  */
@@ -188,16 +191,28 @@ export function partlyLine(deduction: PartlyLineInput): string {
  * What "Why is this here?" expands to, per reason (OC-2: it used to repeat the
  * fold's definition and the row's line, both already on screen). Each says
  * what happened and what to do. New strings: Kris reviews them on dev.
+ *
+ * F3 S1R-a FR2: `owed` no longer vouches for the cart (QA-3, FD1-3: a store
+ * fulfil from Order Details can leave lines the cart re-offers), `unknown`
+ * names no read (FD1-2: a list-level unknown is a match error), and the
+ * untracked sentence has a plural (`untrackedMany`, for 2 or more items).
  */
 export const STRIP_TEXT = Object.freeze({
-  owed: "Stock was taken out for part of this order. Open it to pack the rest: the cart shows what's already covered.",
+  owed: 'Stock was taken out for part of this order, so some items may already be off the shelf. Open it and check each item before packing the rest.',
   untracked:
     "An item in this order isn't set up in this app, so the app can't tell if it was packed. Check the order in Woo, and ask an admin to set the item up.",
+  untrackedMany:
+    "Some items in this order aren't set up in this app, so the app can't tell if they were packed. Check the order in Woo, and ask an admin to set them up.",
   /** A partly row with no owed figure (an S1 server, rollback skew), or with neither reason. */
   noFigure: "Stock was taken out for part of this order. Open it to see what's left.",
   unknown:
-    "The app couldn't read this order's stock records. Open it and check each item before packing, and tell an admin.",
+    "The app couldn't work out what was taken out for this order. Open it and check each item before packing, and tell an admin.",
 });
+
+/** The untracked sentence for `n` items not set up (FR2): singular for 1, plural for 2 or more. */
+function untrackedText(n: number): string {
+  return n === 1 ? STRIP_TEXT.untracked : STRIP_TEXT.untrackedMany;
+}
 
 /** What the strip reads: the row's bucket and its deduction (`owedOf` reads the owed figure). */
 type StripInput = { bucket: string; deduction: PartlyLineInput };
@@ -208,10 +223,12 @@ type StripInput = { bucket: string; deduction: PartlyLineInput };
  * `describePartly`'s precedence, so the strip and the row's line never
  * disagree about the reason:
  *   1. no owed figure (`owedOf` undefined, an S1 server; or null): `noFigure`;
- *   2. owed with untracked lines: `owed`, a space, then `untracked`;
+ *   2. owed with untracked lines: `owed`, a space, then the untracked sentence;
  *   3. owed: `owed`;
- *   4. untracked only: `untracked`;
+ *   4. untracked only: the untracked sentence;
  *   5. neither (not a shape the owner makes): `noFigure`, always true of partly.
+ * The untracked sentence is `untracked` for 1 item, `untrackedMany` for 2 or
+ * more (FR2), by `untrackedLines`.
  */
 export function stripText(row: StripInput): string | null {
   if (row.bucket === 'unknown') return STRIP_TEXT.unknown;
@@ -221,9 +238,9 @@ export function stripText(row: StripInput): string | null {
   if (owed === undefined || owed === null) return STRIP_TEXT.noFigure;
   const owing = deduction.reasons.includes('owed');
   const untracked = deduction.untrackedLines;
-  if (owing && untracked > 0) return `${STRIP_TEXT.owed} ${STRIP_TEXT.untracked}`;
+  if (owing && untracked > 0) return `${STRIP_TEXT.owed} ${untrackedText(untracked)}`;
   if (owing) return STRIP_TEXT.owed;
-  if (deduction.reasons.includes('untracked-lines') && untracked > 0) return STRIP_TEXT.untracked;
+  if (deduction.reasons.includes('untracked-lines') && untracked > 0) return untrackedText(untracked);
   return STRIP_TEXT.noFigure;
 }
 
@@ -242,8 +259,10 @@ export function stripAriaLabel(orderNumber: string): string {
  * One store-order cart row's note, from the stamped `elsewhereByProduct[p]`
  * (`covered`, the units already covered for this order) and the line's target
  * `M = max(0, neededQuantity − covered)` (`target`, null when M is not defined
- * for this row: the product sits on more than one store-order line, the order
- * has a bundle line, or the line has no `neededQuantity`).
+ * for this row: the build put more than one store-order line of the product
+ * in the cart, the order has a bundle line, or the line has no
+ * `neededQuantity`; the row passes null too beside a hand-added line of the
+ * product, FR2).
  *
  * The instruction shows only while the cart holds more than M (F3 (c)):
  *   - M ≥ 1: "N already covered for this order · lower this to M";

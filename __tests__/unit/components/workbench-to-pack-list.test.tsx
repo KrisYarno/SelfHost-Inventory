@@ -331,6 +331,9 @@ describe("M3-3 (G1-10) — the selected order's banner REPLACES the list", () =>
     total: 12.5,
     builtAtLocationId: 1,
     builtCartCount: 1,
+    // F3 S1R-a FR2: the build's stamps (mechanical).
+    builtLinesByProduct: {},
+    builtFacts: null,
     storeName: "Advanced Research Pep",
   };
 

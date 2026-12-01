@@ -15,8 +15,11 @@ import { cartRowNote } from "@/lib/workbench/to-pack-copy";
  * `cartRowNotes` (`order-list.tsx`). `covered` is `elsewhereByProduct[p]`, the
  * units of this product already covered for the order outside its lines;
  * `target` is the line's M, or null when M is not defined for this row.
+ * `instruct` (F3 S1R-a FR2, QA-1 narrowing CR-2) is false while a hand-added
+ * line of the product is in the cart: the note stays plain, but the shortfall
+ * line is still measured against M.
  */
-export type CartRowNote = { covered: number; target: number | null };
+export type CartRowNote = { covered: number; target: number | null; instruct: boolean };
 
 interface OrderItemProps {
   item: OrderItem;
@@ -115,9 +118,11 @@ export function OrderItemComponent({
         )}
         {/* F3 S1R-a FR1 (OC-6): the shortfall line's amber, not the bare
             text-warning-foreground (near-black in light mode). */}
+        {/* FR2 (QA-1, CR-2 narrowed): beside a hand-added line of the
+            product, the plain note; M still measures the shortfall above. */}
         {note !== undefined && note.covered > 0 && (
           <p className="text-xs text-amber-700 dark:text-amber-400" data-testid="cart-row-note">
-            {cartRowNote(note.covered, target, item.quantity)}
+            {cartRowNote(note.covered, note.instruct ? target : null, item.quantity)}
           </p>
         )}
         <div className="mt-1 flex flex-wrap items-center gap-2">

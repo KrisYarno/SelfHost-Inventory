@@ -394,7 +394,9 @@ export function ToPackList({
     const age = formatAge(row.createdAt, now);
 
     // Find any order: ONE answer word, from the deduction word, or for a row
-    // that is not eligible from the status gate (plan A4).
+    // that is not eligible from the status gate (plan A4). F3 S1R-a FR2
+    // (QA-5): a word this client does not know (a newer server, forward skew)
+    // shows no answer word, never "undefined" or an inherited member's text.
     const deductionWord = variant === "all" ? row.deductionWord : undefined;
     const gate = deductionWord === "not-eligible" ? orderGate(statuses) : null;
     const answer =
@@ -404,12 +406,14 @@ export function ToPackList({
           ? gate !== null && gate !== "ok"
             ? { text: ANSWER_WORD_FOR_GATE[gate], tone: GATE_WORD_TONE[gate] }
             : null
-          : {
-              text:
-                ANSWER_WORDS[deductionWord] +
-                (deductionWord === "not-deducted" && row.beforeLinking ? BEFORE_LINKING : ""),
-              tone: ANSWER_WORD_TONE[deductionWord],
-            };
+          : Object.prototype.hasOwnProperty.call(ANSWER_WORDS, deductionWord)
+            ? {
+                text:
+                  ANSWER_WORDS[deductionWord] +
+                  (deductionWord === "not-deducted" && row.beforeLinking ? BEFORE_LINKING : ""),
+                tone: ANSWER_WORD_TONE[deductionWord],
+              }
+            : null;
     const word = statusWord(statuses);
     const showStatus = showsStatusWord(variant, word, answer?.text ?? null);
 

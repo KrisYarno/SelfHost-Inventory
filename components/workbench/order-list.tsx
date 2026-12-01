@@ -33,6 +33,15 @@ import { ShoppingCart } from "lucide-react";
 /** VERBATIM (spec §15.2 "Full refusal"; Kris round 3): a fully deducted order is view-only. */
 const ALREADY_DEDUCTED_SENTENCE = "Done: everything for this order was taken out. View only.";
 /**
+ * VERBATIM (F3 S1R-a FR2, QA-2): the order's stock facts changed between the
+ * build and a re-stamp (another operator's fulfil, an Adjust). The cart, and
+ * every row note's instruction, describe the order as it was, and the fulfil
+ * clamp and the units-short gate never see ledger-only units, so completing
+ * it could over-deduct. Refused until the order is opened again.
+ */
+const CHANGED_SINCE_OPEN_SENTENCE =
+  "Stock for this order changed since you opened it. Clear it and open it again so the cart is current.";
+/**
  * VERBATIM (spec §15.2 "Elsewhere acknowledgement"): the dialog's
  * acknowledgement for units taken out for this order outside its lines (a
  * substitute, an extra product, a manual cart, an Adjust: F3 S1 FR1 A3). The
@@ -56,7 +65,10 @@ type OrderAcknowledgement = {
 
 type OrderGates = {
   gate: OrderGate;
-  /** Why Complete is refused (a cancelled or a fully deducted order), or null. */
+  /**
+   * Why Complete is refused (a cancelled or a fully deducted order, or one
+   * whose stock facts changed since the build, FR2 QA-2), or null.
+   */
   refusal: string | null;
   /** What the dialog asks the packer to confirm, each on its own. Empty when refused. */
   acknowledgements: OrderAcknowledgement[];
@@ -70,6 +82,23 @@ type OrderGates = {
   rowNotes: Record<number, number> | null;
 };
 
+/**
+ * F3 S1R-a FR2 (QA-2): whether the stamped deduction's unit facts differ from
+ * the ones the cart was built from. Only when both are known: a build with no
+ * known deduction (`builtFacts` null) has nothing to compare, and an unknown
+ * re-stamp asks for its own acknowledgement instead.
+ */
+function changedSinceBuild(order: SelectedExternalOrder): boolean {
+  const built = order.builtFacts;
+  const now = order.deduction;
+  if (!built || now === undefined || now.state === "unknown") return false;
+  return (
+    now.takenUnits !== built.takenUnits ||
+    now.elsewhereUnits !== built.elsewhereUnits ||
+    now.owedUnits !== built.owedUnits
+  );
+}
+
 export function orderGates(order: SelectedExternalOrder | null): OrderGates {
   if (!order) return { gate: "ok", refusal: null, acknowledgements: [], band: null, rowNotes: null };
   // A build that read no status (an older store shape) gates nothing: an
@@ -78,8 +107,16 @@ export function orderGates(order: SelectedExternalOrder | null): OrderGates {
     order.status !== undefined ? { internalStatus: order.status, nativeStatus: order.nativeStatus ?? "" } : null;
   const gate = statuses !== null ? orderGate(statuses) : "ok";
   const deduction = order.deduction;
+  // In this order: cancelled, then fully taken out, then changed since the
+  // build (FR2 QA-2). Each refusal is view-only the same way.
   const refusal =
-    gate === "cancelled" ? CANCELLED_SENTENCE : deduction?.state === "full" ? ALREADY_DEDUCTED_SENTENCE : null;
+    gate === "cancelled"
+      ? CANCELLED_SENTENCE
+      : deduction?.state === "full"
+        ? ALREADY_DEDUCTED_SENTENCE
+        : changedSinceBuild(order)
+          ? CHANGED_SINCE_OPEN_SENTENCE
+          : null;
   if (refusal !== null) return { gate, refusal, acknowledgements: [], band: null, rowNotes: null };
 
   const elsewhere = (deduction?.elsewhereUnits ?? 0) > 0;
@@ -117,34 +154,39 @@ interface OrderListProps {
  *   - The note goes on the FIRST store-order cart line of each product only
  *     (PX-3), when `elsewhereByProduct[p] > 0` (the units already covered).
  *   - Its target M is defined only when ALL of these hold:
- *       (a) the product has exactly one store-order cart line;
+ *       (a) FR2 QA-1: the build put exactly ONE store-order line of the
+ *           product in the cart (`builtLinesByProduct[p] === 1`), and that
+ *           line is still there (it is the line being noted). `covered` is
+ *           per ORDER: with two built lines, a bin could single out the line
+ *           whose sibling the covered units stood for (FR1 CR-1 = OC-1), so
+ *           such a product never gets M. Another product's lines do not
+ *           matter: binning one (say, following its "remove it from this
+ *           cart") leaves this product's M as it was (FR1's whole-cart rule
+ *           switched every instruction off there, QA-1);
  *       (b) the order has NO `bundle`-class skipped line (the kit-sum shape,
  *           G2-4; FV-7 (a): conservative on WPC orders too);
  *       - the line carries `neededQuantity` (F2; a line without it gets the
- *         plain note);
- *       - FR1 CR-1 (= OC-1): the cart still holds EVERY store line the build
- *         put there (`builtCartCount`). `covered` is per ORDER, so once a
- *         store line is binned, (a) read from the live cart can single out a
- *         line whose sibling was the one the covered units stood for, and
- *         "remove it" or "lower this to M" would under-deduct. Conservative:
- *         a binned line of ANY product turns every instruction off;
- *       - FR1 CR-2: no hand-added (`manual`) line of the same product is in
- *         the cart: following the instruction beside one could over-deduct.
+ *         plain note).
  *     Then M = max(0, neededQuantity − covered). The instruction shows when
  *     the cart holds more than M (the row decides, `cartRowNote`), and the
  *     row's shortfall line is measured against M (FV-4). When M is not
  *     defined, the note is the plain "N already covered for this order" and
  *     the shortfall line is measured as before S1R.
+ *   - FR1 CR-2, narrowed by FR2 (QA-1): a hand-added (`manual`) line of the
+ *     same product turns off only the instruction's TEXT (`instruct`):
+ *     following it beside one could over-deduct. M stays defined, so the
+ *     shortfall line is still measured against M.
  *
  * `neededQuantity` is the build's, `elsewhereByProduct` the latest stamp's
- * (F2 mixed ages): a re-stamp that raises the covered units moves the note
- * with it. Display only; the cart's quantities never change here (S3).
+ * (F2 mixed ages). A re-stamp whose unit facts changed refuses the order
+ * (FR2 QA-2, `orderGates`), and a refused order has no row notes. Display
+ * only; the cart's quantities never change here (S3).
  */
 export function cartRowNotes(
   orderItems: readonly OrderItem[],
   elsewhereByProduct: Record<number, number> | null,
   skippedLines: readonly UnmappedExternalItem[],
-  builtCartCount: number | null
+  builtLinesByProduct: Readonly<Record<number, number>> | null
 ): Map<string, CartRowNote> {
   const notes = new Map<string, CartRowNote>();
   if (!elsewhereByProduct) return notes;
@@ -152,8 +194,6 @@ export function cartRowNotes(
   const linesOf = new Map<number, number>();
   for (const item of storeLines) linesOf.set(item.product.id, (linesOf.get(item.product.id) ?? 0) + 1);
   const bundlePresent = skippedLines.some((line) => classifySkippedLine(line) === "bundle");
-  // CR-1: every line the build put in the cart is still there.
-  const cartWhole = orderItems.filter((item) => item.source === "wc-order").length === builtCartCount;
   // CR-2: the products a hand-added line also holds (an absent source is manual, as `addItem` reads it).
   const handAdded = new Set(
     orderItems.filter((item) => (item.source ?? "manual") === "manual").map((item) => item.product.id)
@@ -166,14 +206,15 @@ export function cartRowNotes(
     const covered = elsewhereByProduct[productId] ?? 0;
     if (!(covered > 0)) continue;
     const targetDefined =
+      // (a) QA-1: the build's one line of the product, still in the cart.
+      builtLinesByProduct?.[productId] === 1 &&
       linesOf.get(productId) === 1 &&
       !bundlePresent &&
-      item.neededQuantity !== undefined &&
-      cartWhole &&
-      !handAdded.has(productId);
+      item.neededQuantity !== undefined;
     notes.set(item.fulfillmentItemId as string, {
       covered,
       target: targetDefined ? Math.max(0, (item.neededQuantity as number) - covered) : null,
+      instruct: !handAdded.has(productId),
     });
   }
   return notes;
@@ -191,7 +232,11 @@ export function OrderList({ readOnly = false }: OrderListProps = {}) {
     orderItems,
     elsewhereByProduct,
     unmappedExternalItems,
-    selectedExternalOrder?.builtCartCount ?? null
+    // Orchestrator (FR2 gap, QA-2's twin): an order opened without known facts
+    // (`builtFacts` null: the open read failed or was refused) gives NO
+    // instruction. Its later re-stamp's `covered` and the build's
+    // `neededQuantity` are of different ages, so the target could be stale.
+    selectedExternalOrder?.builtFacts ? (selectedExternalOrder.builtLinesByProduct ?? null) : null
   );
   const bandLine = band ? (
     <p data-testid="order-deduction-band" className={cn("mx-4 mt-3 rounded-lg px-3 py-2 text-xs", toneClasses.warning)}>
