@@ -52,6 +52,16 @@ describe("FR3 (QA2-4) — owed units absent on one side is not a change", () => 
     expect(orderGates(order(BUILT, s1 as OrderDeduction)).refusal).toBe(CHANGED);
   });
 
+  it("control (FD3-2): owed absent on the re-stamp, elsewhere units changed: refused", () => {
+    const { owedUnits: _omit, ...s1 } = deduction({ elsewhereUnits: 3 });
+    expect(orderGates(order(BUILT, s1 as OrderDeduction)).refusal).toBe(CHANGED);
+  });
+
+  it("control (FD3-2): owed absent on the BUILD side, taken units changed: refused", () => {
+    const { owedUnits: _omit, ...s1Built } = BUILT;
+    expect(orderGates(order(s1Built as typeof BUILT, deduction({ takenUnits: 3 }))).refusal).toBe(CHANGED);
+  });
+
   it("control: owed known on both sides and different: refused", () => {
     expect(orderGates(order(BUILT, deduction({ owedUnits: 2 }))).refusal).toBe(CHANGED);
   });
