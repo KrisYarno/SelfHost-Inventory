@@ -16,6 +16,10 @@
 //     `queueDefinitions(now, startsAt)`: the note on To pack only while the
 //     floor is inside the last 7 days, on the three 90-day folds while it is
 //     inside the last 90, and `QUEUE_DEFINITIONS` exactly otherwise.
+//   - F3 S1R-b (plan R2-5 as FV-1 corrects it; table N with FV-15; spec
+//     §15.2, §15.6, §15.6.1): the Order details panel's words, verbatim; the
+//     three sentences MOVED here, verbatim, and each defined here only (its
+//     old home imports it).
 
 import * as fs from "fs";
 import * as path from "path";
@@ -25,24 +29,47 @@ import {
   ANSWER_WORD_FOR_GATE,
   BACK_TO_TO_PACK,
   BEFORE_LINKING,
+  CHECK_AGAIN,
   COULDNT_CHECK,
+  DETAILS_HEADINGS,
+  DETAILS_LINE_REASON,
+  DETAILS_LOAD_FAILED,
+  DETAILS_NOT_AVAILABLE,
+  DETAILS_WORD,
   EMPTY_TO_PACK,
   FIND_ANY_ORDER,
   FOLD_LABELS,
+  NAME_NOT_RECORDED,
+  NOTHING_COUNTABLE,
+  NOTHING_LINKED,
+  ONLY_LINKED_LISTED,
   OPEN_WORD,
+  ORDER_NOT_AVAILABLE_SENTENCE,
+  PATH_PHRASES,
   QUEUE_DEFINITIONS,
   QUEUE_STARTS_NOTE,
+  READ_FAILED_SENTENCE,
+  RETRY_WORD,
   SOME_ALREADY_TAKEN_OUT,
   SOME_TAKEN_OUT,
   STRIP_LABEL,
   STRIP_TEXT,
+  TOO_MANY_MOVEMENTS,
+  TRY_AGAIN,
+  UNKNOWN_DEDUCTION_ACK,
+  WAITING_SENTENCE,
+  WORKED_OUT_FROM_LOG,
   cartRowNote,
+  checkedAt,
   describePartly,
+  detailsTitle,
   itemsNotSetUp,
   owedOf,
   partlyLine,
+  productLine,
   queueDefinitions,
   stripAriaLabel,
+  stillToPack,
   stripText,
   unitsText,
 } from "@/lib/workbench/to-pack-copy";
@@ -365,5 +392,81 @@ describe("[F3 S1R-a1] the queue starts at deploy: the floor's note (A1-4; spec �
     }
     expect(Object.isFrozen(QUEUE_DEFINITIONS)).toBe(true);
     expect(QUEUE_DEFINITIONS.toPack).toBe("Paid orders from the last 7 days. No stock taken out in this app is linked to them yet.");
+  });
+});
+
+describe("[F3 S1R-b] the Order details panel's words, verbatim (table N with FV-15; §15.2; §15.6, §15.6.1)", () => {
+  it("the three MOVED sentences, unchanged (R2-5 as FV-1 corrects it)", () => {
+    expect(ORDER_NOT_AVAILABLE_SENTENCE).toBe("This order isn't available to you");
+    expect(WAITING_SENTENCE).toBe("Waiting for a connection…");
+    expect(UNKNOWN_DEDUCTION_ACK).toBe("Couldn't check what was already taken out for this order.");
+  });
+
+  it("§15.2's read-failed sentence and its Retry", () => {
+    expect(READ_FAILED_SENTENCE).toBe("Couldn't check this order right now.");
+    expect(RETRY_WORD).toBe("Retry");
+  });
+
+  it("table N: the button, the title, the headings, the summary", () => {
+    expect(DETAILS_WORD).toBe("Details");
+    expect(detailsTitle("9001")).toBe("Order #9001");
+    expect(DETAILS_HEADINGS).toEqual({ items: "Items", takenOut: "What was taken out" });
+    expect(Object.isFrozen(DETAILS_HEADINGS)).toBe(true);
+    expect(stillToPack(3)).toBe("3 still to pack");
+    expect(stillToPack(1)).toBe("1 still to pack");
+    expect(NOTHING_COUNTABLE).toBe("None of this order's items are set up, so the app can't count what's still to pack.");
+  });
+
+  it("table N with FV-15: the three item reasons, keyed by their skipped class", () => {
+    expect(DETAILS_LINE_REASON).toEqual({
+      unavailable: "is set up, but the app couldn't find its product, so it won't come out of stock.",
+      "out-of-stock": "has none in stock here, so its stock won't go down.",
+      bundle: "is a bundle. This app can't take a bundle out of stock from here. Tell an admin.",
+    });
+    expect(Object.isFrozen(DETAILS_LINE_REASON)).toBe(true);
+  });
+
+  it("§15.6's path phrases as §15.6.1 amends them (K-2, R2-10), and the derived suffix", () => {
+    expect(PATH_PHRASES).toEqual({
+      fulfil: "completing the order",
+      "admin-linked": "taken out, then an admin linked it to this order",
+      cart: "a cart that named this order",
+      adjust: "a stock adjustment that named this order",
+      "put-back": "put back",
+      unknown: "taken out (how wasn't recorded)",
+    });
+    expect(Object.isFrozen(PATH_PHRASES)).toBe(true);
+    expect(WORKED_OUT_FROM_LOG).toBe(" (worked out from the log)");
+  });
+
+  it("table N: who, the product line forms, the under-list and too-many sentences", () => {
+    expect(NAME_NOT_RECORDED).toBe("name not recorded");
+    expect(productLine("Widget", 3, 0)).toBe("Widget: 3 taken out");
+    expect(productLine("Widget", 0, 2)).toBe("Widget: 2 put back");
+    expect(productLine("Widget", 3, 2)).toBe("Widget: 3 taken out, 2 put back");
+    expect(ONLY_LINKED_LISTED).toBe("Only stock taken out in this app and linked to this order is listed.");
+    expect(TOO_MANY_MOVEMENTS).toBe("This order has too many movements to list here.");
+  });
+
+  it("§15.6: the empty sentence, the states, the footer", () => {
+    expect(NOTHING_LINKED).toBe("Nothing taken out is linked to this order");
+    expect(DETAILS_NOT_AVAILABLE).toBe("Details aren't available");
+    expect(DETAILS_LOAD_FAILED).toBe("Couldn't load the details");
+    expect(TRY_AGAIN).toBe("Try again");
+    expect(checkedAt("14:05")).toBe("Checked at 14:05 (this device's clock)");
+    expect(CHECK_AGAIN).toBe("Check again");
+  });
+
+  // R2-5 (FV-1): ONE home. The old homes import the sentence and spell it nowhere.
+  it.each<[string, string, string]>([
+    ["app/(app)/workbench/page.tsx", "ORDER_NOT_AVAILABLE_SENTENCE", "This order isn't available to you"],
+    ["components/workbench/to-pack-list.tsx", "WAITING_SENTENCE", "Waiting for a connection…"],
+    ["components/workbench/order-list.tsx", "UNKNOWN_DEDUCTION_ACK", "Couldn't check what was already taken out for this order."],
+  ])("%s imports %s from the To pack strings and defines it nowhere", (rel, name, sentence) => {
+    const text = fs.readFileSync(path.join(__dirname, "../../../../", rel), "utf8");
+    expect(text).not.toMatch(new RegExp(`const ${name}\\s*=`));
+    expect(text).not.toContain(JSON.stringify(sentence));
+    const imported = text.match(/import\s*\{([^}]*)\}\s*from\s*"@\/lib\/workbench\/to-pack-copy";/);
+    expect(imported?.[1].split(",").map((n) => n.trim())).toContain(name);
   });
 });

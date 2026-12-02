@@ -61,6 +61,14 @@ export interface SelectedExternalOrder {
   // known facts differ means the order's stock changed since the cart was
   // built, and `orderGates` refuses Complete. A re-stamp keeps it.
   builtFacts: BuiltOrderFacts | null;
+  // F3 S1R-b (plan B-11 as amended by R2-1): EVERY stored line of the order,
+  // in order, for the Order details panel's Items: the line's id, its name,
+  // its ORDERED quantity (FV-15), and the skipped class the build gave it
+  // (null for a line that went into the cart, and for a fully fulfilled one,
+  // which the build skips). Stamped by every build; a re-stamp keeps it (the
+  // cart is not rebuilt). Optional: a selection stamped before S1R-b has none,
+  // and Items then shows only its summary.
+  orderLines?: Array<{ itemId: string; name: string; quantity: number; skippedClass: SkippedLineClass | null }>;
 }
 
 /** F3 S1R-a FR2 (QA-2): the deduction's unit facts at the build, compared at every re-stamp. */

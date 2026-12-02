@@ -25,6 +25,7 @@ import {
 } from "@/components/workbench/move-batch-dialog";
 import { ToPackList } from "@/components/workbench/to-pack-list";
 import { SESSION_ENDED_SENTENCE } from "@/hooks/use-workbench-queue";
+import { ORDER_NOT_AVAILABLE_SENTENCE } from "@/lib/workbench/to-pack-copy";
 import { noLocationSentence } from "@/lib/locations/no-location-sentence";
 import { UnmappedItemsAlert } from "@/components/workbench/unmapped-items-alert";
 import { FloatingCartButton } from "@/components/workbench/floating-cart-button";
@@ -87,8 +88,9 @@ const ORDER_READ_TIMEOUT_MS = 15_000;
  */
 const MODE_KEY = "workbench.mode";
 
-/** VERBATIM (plan M2-2): a detail read answered 404 — the order has left the caller's scope. */
-const ORDER_NOT_AVAILABLE_SENTENCE = "This order isn't available to you";
+// F3 S1R-b (plan R2-5, FV-1): `ORDER_NOT_AVAILABLE_SENTENCE` (a detail read
+// answered 404: the order has left the caller's scope) lives in the To pack
+// strings now, so the Order details panel reads the same spelling.
 
 /**
  * VERBATIM (F3 S1 FR1, CR1-4): an open would silently replace a cart that is
@@ -1191,18 +1193,27 @@ export default function WorkbenchPage() {
    * neither `AbortSignal.timeout` nor `AbortController` it waits on the
    * browser's own clock), so an answer comes, and closing the dialog ends the
    * wait.
+   *
+   * F3 S1R-b (plan R2-2, REV 2.1 FV-2): the Order details panel re-checks the
+   * same way, when it opens and on its Check again (the `ToPackList` prop
+   * `onRecheckOrderFacts`, from both render sites). So the check is
+   * observable: it returns a promise that resolves when its read settles
+   * (whether or not its answer still counts) and never rejects, and the panel
+   * holds Check again while it is in flight. Its side effects are this
+   * check's, unchanged: a failed read stamps the unknown deduction, a changed
+   * one turns on the changed-since-open refusal.
    */
   const [answeredSeq, setAnsweredSeq] = useState<number | null>(null);
   const checkReadSeqRef = useRef(0);
   /** The generation the latest check was issued under (FR2, FD1-2). */
   const checkIssuedSeqRef = useRef<number | null>(null);
   const recheckOrderFacts = useCallback(
-    (orderId: string) => {
+    (orderId: string): Promise<void> => {
       const seq = useWorkbench.getState().selectionSeq;
       const mine = ++checkReadSeqRef.current;
       checkIssuedSeqRef.current = seq;
       setAnsweredSeq(null);
-      void readOrderDeduction(orderId).then((reply) => {
+      return readOrderDeduction(orderId).then((reply) => {
         if (!pageAliveRef.current || mine !== checkReadSeqRef.current) return;
         restampOrderFacts(seq, orderId, orderFactsFrom(reply, orderId));
         setAnsweredSeq(seq);
@@ -1230,7 +1241,7 @@ export default function WorkbenchPage() {
     // The store's generation now, not this render's: the open's own check was
     // issued under it in the click that opened the dialog.
     if (checkIssuedSeqRef.current === useWorkbench.getState().selectionSeq) return;
-    recheckOrderFacts(checkOrderId);
+    void recheckOrderFacts(checkOrderId);
   }, [checkOrderId, selectionSeq, recheckOrderFacts]);
 
   /**
@@ -1287,7 +1298,7 @@ export default function WorkbenchPage() {
     }
     setShowCompleteDialog(true);
     // FR1 (B1): a store order's facts are re-read as its dialog opens.
-    if (selectedExternalOrder) recheckOrderFacts(selectedExternalOrder.id);
+    if (selectedExternalOrder) void recheckOrderFacts(selectedExternalOrder.id);
   };
 
   const handleClearOrder = () => {
@@ -1388,6 +1399,7 @@ export default function WorkbenchPage() {
                         opening={openingLive ? opening : null}
                         openError={openError}
                         onRetryOpen={retryOpen}
+                        onRecheckOrderFacts={recheckOrderFacts}
                         noLocation={selectedLocationId === null}
                         locationList={locationList}
                         stockLoading={!stockArrived && !stockFailed}
@@ -1649,6 +1661,7 @@ export default function WorkbenchPage() {
                         opening={openingLive ? opening : null}
                         openError={openError}
                         onRetryOpen={retryOpen}
+                        onRecheckOrderFacts={recheckOrderFacts}
                         noLocation={selectedLocationId === null}
                         locationList={locationList}
                         stockLoading={!stockArrived && !stockFailed}
