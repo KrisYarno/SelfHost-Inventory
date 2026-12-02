@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useSession } from "next-auth/react";
 import { getJSON, setJSON } from "@/lib/safe-storage";
@@ -37,14 +37,36 @@ import { getJSON, setJSON } from "@/lib/safe-storage";
  *     never rewrite the saved choice, so a company the user lost and regains
  *     comes back as they left it.
  *   - `ready` is false only while the session is loading: until then no queue
- *     read may go out, so none goes out without the choice.
+ *     read may go out, so none goes out without the choice. FR2 (QA-4): the
+ *     wait is bounded. A session still loading after `SESSION_WAIT_MS` is
+ *     treated as one that failed: `ready`, with the latched user if there is
+ *     one, else no user (the no-latch case below).
+ *   - FR2 (QA-1, FD1-1): THE LATCH. The hook's user is the session's user id
+ *     while the session is authenticated. Once it has been, that id stays the
+ *     hook's user while the session reads as unauthenticated: next-auth 4
+ *     turns ANY failed session read (a network error, a non-2xx, a body that
+ *     is not JSON) into a null session, and once it is null it never reads
+ *     again on refocus, so a phone waking before its network would otherwise
+ *     drop the choice for the life of the page. Only a different
+ *     authenticated id replaces it (a user switch). The storage key, the
+ *     filter, `choiceLost`, `canChoose` and the per-user list all follow the
+ *     latched id. A user who is truly signed out gets 401s from the queue,
+ *     and the screen's "session ended" line says so.
  *   - No user id (signed out, or a session without one): no filter, and
- *     storage is neither read nor written. FR1 (OC-5): `canChoose` says the
- *     hook has a user key, so the chooser shows only for a signed-in user.
+ *     nothing is written. FR1 (OC-5): `canChoose` says the hook has a user
+ *     key, so the chooser shows only for a signed-in user. A session without
+ *     an id reads no storage. FR2 (QA-1): with NO LATCH (the session failed,
+ *     or stalled past the bound, before it ever authenticated in this mount)
+ *     the reads go out unfiltered, and `choiceUnavailable` says this browser
+ *     holds a usable saved choice under any user's key (the one storage read
+ *     without a user), so the screen can say it could not apply it.
  *   - FR1 (CR-1): `choiceLost` says a saved choice names none of the loaded
  *     list's companies any more (spec §15.10's "a company the user no longer
  *     belongs to"). The filter is then null, and the To pack screen says it
  *     could not apply the choice; it is still never rewritten here.
+ *   - FR2 (QA-2, FD1-2, FD1-3): `listSettled` says the list has loaded or
+ *     failed. The screen holds a line drawn from a filtered read's echo until
+ *     then, since what it says depends on the list.
  */
 
 /** The most ids one choice may name, and the longest id: the route's own bounds. */
@@ -53,6 +75,14 @@ const MAX_ID_LENGTH = 191;
 
 const KEY_PREFIX = "workbench.toPack.companies.";
 
+/**
+ * FR2 (QA-4): the longest wait for a loading session before the lists read
+ * without it. The queue reads' own client timeout (`QUEUE_READ_TIMEOUT_MS`
+ * in `hooks/use-workbench-queue.ts`, not exported): before a2 a stalled read
+ * showed its Retry after this long, so the session wait is never longer.
+ */
+const SESSION_WAIT_MS = 15_000;
+
 /** The memberships-only company read, and its cache life: `useUserCompanies(true)`'s own. */
 const LIST_URL = "/api/companies/user?membershipsOnly=1";
 const LIST_STALE_MS = 5 * 60 * 1000;
@@ -60,7 +90,7 @@ const LIST_STALE_MS = 5 * 60 * 1000;
 export type ToPackCompany = { id: string; name: string };
 
 type ToPackCompanies = {
-  /** False while the session is loading; no queue read goes out before it is true. */
+  /** False while the session is loading (at most `SESSION_WAIT_MS`); no queue read goes out before it is true. */
   ready: boolean;
   /** The effective filter for both list reads; null is every company. */
   companies: string[] | null;
@@ -72,10 +102,14 @@ type ToPackCompanies = {
   chosen: string[];
   /** Saves a choice: the sorted ids, or null when they are every list id. The only write. */
   setChosen: (ids: readonly string[]) => void;
-  /** FR1 (OC-5): the session has a user id, so a choice can be read and saved. */
+  /** FR1 (OC-5): the hook has a user id (FR2: the session's, or the latched one), so a choice can be read and saved. */
   canChoose: boolean;
   /** FR1 (CR-1): a choice is saved, the list has loaded, and none of the saved ids is in it. */
   choiceLost: boolean;
+  /** FR2 (QA-2): the list has loaded or failed; never while it is not read (no user). */
+  listSettled: boolean;
+  /** FR2 (QA-1): no user was ever known in this mount, so no choice applies, and this browser holds one. */
+  choiceUnavailable: boolean;
 };
 
 /** FV-5: a saved value as ids, or null when it names no usable choice. */
@@ -107,6 +141,26 @@ function parseCompanyList(body: unknown): ToPackCompany[] | null {
   return list;
 }
 
+/**
+ * FR2 (QA-1): whether this browser holds a usable saved choice under ANY
+ * user's key (a non-null value that sanitises to ids). SSR-safe; a storage
+ * that throws holds none.
+ */
+function browserHoldsChoice(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    const storage = window.localStorage;
+    for (let i = 0; i < storage.length; i += 1) {
+      const key = storage.key(i);
+      if (key === null || !key.startsWith(KEY_PREFIX)) continue;
+      if (sanitizeStoredCompanies(getJSON<unknown>(key, null)) !== null) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 /** The session's user id as a storage-key part, or null when there is none. */
 function userIdOf(session: unknown): string | null {
   const id = (session as { user?: { id?: unknown } } | null | undefined)?.user?.id;
@@ -117,8 +171,32 @@ function userIdOf(session: unknown): string | null {
 
 export function useToPackCompanies(): ToPackCompanies {
   const { data: session, status } = useSession();
-  const userId = status === "authenticated" ? userIdOf(session) : null;
+
+  // FR2 (QA-4): the session wait is bounded. A session that answers resets
+  // the clock (a guarded set during render), so a later load waits again.
+  const [waitedOut, setWaitedOut] = useState(false);
+  useEffect(() => {
+    if (status !== "loading") return;
+    const timer = setTimeout(() => setWaitedOut(true), SESSION_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [status]);
+  if (status !== "loading" && waitedOut) setWaitedOut(false);
+  const stalled = status === "loading" && waitedOut;
+
+  // FR2 (QA-1): the latch, as derived state. The guarded set during render is
+  // React's "information from previous renders" pattern: it stores only an
+  // authenticated id, only when it differs, so it settles in one extra render
+  // and a render React discards stores nothing. This render already uses the
+  // session's own id, so it never reads a latch one render late.
+  const sessionUserId = status === "authenticated" ? userIdOf(session) : null;
+  const [latched, setLatched] = useState<string | null>(sessionUserId);
+  if (sessionUserId !== null && sessionUserId !== latched) setLatched(sessionUserId);
+  const noSession = status === "unauthenticated" || stalled;
+  const userId = sessionUserId ?? (noSession ? latched : null);
   const key = userId === null ? null : `${KEY_PREFIX}${userId}`;
+  // No latch: the session failed or stalled before it ever authenticated here.
+  const noLatch = noSession && userId === null;
+  const choiceUnavailable = useMemo(() => noLatch && browserHoldsChoice(), [noLatch]);
 
   // The last choice saved in this mount, by key, so the read below follows a
   // write without an effect.
@@ -172,7 +250,7 @@ export function useToPackCompanies(): ToPackCompanies {
   };
 
   return {
-    ready: status !== "loading",
+    ready: status !== "loading" || stalled,
     companies,
     list,
     loadFailed,
@@ -180,5 +258,7 @@ export function useToPackCompanies(): ToPackCompanies {
     setChosen,
     canChoose: key !== null,
     choiceLost,
+    listSettled: loaded || loadFailed,
+    choiceUnavailable,
   };
 }

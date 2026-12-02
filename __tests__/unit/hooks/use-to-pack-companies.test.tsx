@@ -24,6 +24,14 @@
 // written (CR-1); a string id keys storage, a numeric id that is not a safe
 // integer gives no key (CR-7 (9)).
 //
+// F3 S1R-a2 FR2: the last authenticated user id is LATCHED for the mount and
+// stays the hook's user through an unauthenticated session, until a different
+// id authenticates (QA-1, FD1-1); with no latch, `choiceUnavailable` says the
+// browser holds a usable saved choice (QA-1); the session wait is bounded at
+// 15 s (QA-4); `listSettled` once the list has loaded or failed (QA-2). The
+// real next-auth provider's own transitions are pinned end to end in
+// `__tests__/unit/components/workbench-company-session.test.tsx`.
+//
 // A REAL QueryClient over a fetch router; jsdom's own localStorage, watched.
 
 import { act, renderHook, waitFor } from "@testing-library/react";
@@ -316,8 +324,11 @@ describe("ready, and no user id", () => {
     expect(result.current.companies).toEqual(["co-b"]);
   });
 
+  // FR2 (QA-1): "signed out" moved out of this table to the case below. With
+  // no latch the hook now scans for a saved choice (next-auth reports a
+  // failed session read as unauthenticated), so it READS storage there; it
+  // still writes nothing and sends no filter.
   it.each<[string, Session]>([
-    ["signed out", SIGNED_OUT],
     ["a session with no user id", { data: { user: { isAdmin: false } }, status: "authenticated" }],
     ["a session with no user", { data: {}, status: "authenticated" }],
   ])("%s: ready, a null filter, and storage is neither read nor written", (_label, s) => {
@@ -330,6 +341,20 @@ describe("ready, and no user id", () => {
     act(() => result.current.setChosen(["co-a"]));
     expect(choiceReads()).toEqual([]);
     expect(choiceWrites()).toEqual([]);
+  });
+
+  it("[FR2 QA-1] signed out with no latch: ready, a null filter, nothing written; the only reads are the scan for a saved choice", () => {
+    answers = [never];
+    save(7, JSON.stringify(["co-b"]));
+    session = SIGNED_OUT;
+    const { result } = renderChoice();
+    expect(result.current.ready).toBe(true);
+    expect(result.current.companies).toBeNull();
+    expect(result.current.canChoose).toBe(false);
+    expect(result.current.choiceUnavailable).toBe(true);
+    act(() => result.current.setChosen(["co-a"]));
+    expect(choiceWrites()).toEqual([]);
+    expect(Array.from(new Set(choiceReads().map(([key]) => key)))).toEqual([KEY(7)]);
   });
 });
 
@@ -451,7 +476,10 @@ describe("[FR1 OC-5] canChoose: only with a signed-in user's key", () => {
     expect(result.current.canChoose).toBe(expected);
   });
 
-  it("a list already read, then the session loading again: no choosing, and no list held for nobody", async () => {
+  // FR2 (QA-1, FD1-1): the last step changed. Before FR2 an unauthenticated
+  // session after a signed-in one gave no choosing and no list; it is now how
+  // next-auth reports a FAILED session read, so the latched user (7) stays.
+  it("a list already read, then the session loading again: no choosing, and no list held for nobody; then unauthenticated: the latched user's", async () => {
     const { result, rerender } = renderChoice();
     await loaded(result);
     expect(result.current.canChoose).toBe(true);
@@ -463,8 +491,9 @@ describe("[FR1 OC-5] canChoose: only with a signed-in user's key", () => {
 
     session = SIGNED_OUT;
     rerender();
-    expect(result.current.canChoose).toBe(false);
-    expect(result.current.list).toEqual([]);
+    expect(result.current.canChoose).toBe(true);
+    expect(result.current.list).toHaveLength(3);
+    expect(companyCalls()).toHaveLength(1);
   });
 });
 
@@ -560,5 +589,242 @@ describe("[FR1 CR-1] choiceLost: a saved choice that names none of the loaded li
     act(() => result.current.setChosen(ids));
     expect(choiceWrites()).toEqual([[KEY(7), written]]);
     expect(result.current.choiceLost).toBe(false);
+  });
+});
+
+// ===========================================================================
+// F3 S1R-a2 FR2
+// ===========================================================================
+
+describe("[FR2 QA-1, FD1-1] the latch: the last authenticated user id stays the hook's user while unauthenticated", () => {
+  it("signed in as 7, then unauthenticated: 7's key, filter, list and canChoose stay, nothing is read again, and setChosen writes under 7", async () => {
+    save(7, JSON.stringify(["co-b"]));
+    const { result, rerender } = renderChoice();
+    await loaded(result);
+    expect(result.current.companies).toEqual(["co-b"]);
+
+    session = SIGNED_OUT;
+    rerender();
+    expect(result.current.ready).toBe(true);
+    expect(result.current.companies).toEqual(["co-b"]);
+    expect(result.current.chosen).toEqual(["co-b"]);
+    expect(result.current.canChoose).toBe(true);
+    expect(result.current.list).toHaveLength(3);
+    expect(result.current.listSettled).toBe(true);
+    expect(result.current.choiceUnavailable).toBe(false);
+    expect(companyCalls()).toHaveLength(1);
+
+    act(() => result.current.setChosen(["co-a"]));
+    expect(choiceWrites()).toEqual([[KEY(7), JSON.stringify(["co-a"])]]);
+    expect(result.current.companies).toEqual(["co-a"]);
+  });
+
+  it("choiceLost keeps working through the latch", async () => {
+    save(7, JSON.stringify(["co-gone"]));
+    const { result, rerender } = renderChoice();
+    await loaded(result);
+    expect(result.current.choiceLost).toBe(true);
+    session = SIGNED_OUT;
+    rerender();
+    expect(result.current.choiceLost).toBe(true);
+    expect(result.current.companies).toBeNull();
+    expect(choiceWrites()).toEqual([]);
+  });
+
+  it("a different authenticated id replaces it (a user switch), through a failed read in between and after", async () => {
+    save(7, JSON.stringify(["co-b"]));
+    save(8, JSON.stringify(["co-a"]));
+    const { result, rerender } = renderChoice();
+    await loaded(result);
+    session = SIGNED_OUT;
+    rerender();
+    expect(result.current.companies).toEqual(["co-b"]);
+
+    session = signedIn(8);
+    rerender();
+    expect(result.current.companies).toEqual(["co-a"]);
+    // 8 is now the latch: a failed read keeps 8, never 7's choice again.
+    session = SIGNED_OUT;
+    rerender();
+    expect(result.current.companies).toEqual(["co-a"]);
+    await loaded(result);
+    act(() => result.current.setChosen(["co-c"]));
+    expect(choiceWrites()).toEqual([[KEY(8), JSON.stringify(["co-c"])]]);
+  });
+
+  it("a switch straight from one signed-in id to another, then a failed read: the second id", () => {
+    answers = [never];
+    save(7, JSON.stringify(["co-b"]));
+    save(8, JSON.stringify(["co-a"]));
+    const { result, rerender } = renderChoice();
+    session = signedIn(8);
+    rerender();
+    session = SIGNED_OUT;
+    rerender();
+    expect(result.current.companies).toEqual(["co-a"]);
+  });
+});
+
+describe("[FR2 QA-1] no latch: choiceUnavailable, when this browser holds a usable saved choice", () => {
+  it.each<[string, Array<[string, string]>, boolean]>([
+    ["the user's own key", [[KEY(7), JSON.stringify(["co-b"])]], true],
+    ["another user's key", [[KEY(9), JSON.stringify(["co-a"])]], true],
+    ["a usable one beside an unusable one", [[KEY(1), "{not json"], [KEY(2), JSON.stringify(["co-a"])]], true],
+    ["nothing saved", [], false],
+    ["null (every company)", [[KEY(7), "null"]], false],
+    ["a value that sanitises to nothing", [[KEY(7), JSON.stringify([" "])]], false],
+    ["not JSON", [[KEY(7), "{not json"]], false],
+    ["only a key outside the prefix", [["workbench.mode", JSON.stringify(["co-a"])]], false],
+  ])("signed out from the start, %s: %s", (_label, entries, expected) => {
+    answers = [never];
+    for (const [key, raw] of entries) localStorage.setItem(key, raw);
+    setItem.mockClear();
+    session = SIGNED_OUT;
+    const { result } = renderChoice();
+    expect(result.current.choiceUnavailable).toBe(expected);
+    expect(result.current.ready).toBe(true);
+    expect(result.current.companies).toBeNull();
+    expect(result.current.canChoose).toBe(false);
+    expect(result.current.listSettled).toBe(false);
+    expect(companyCalls()).toHaveLength(0);
+    expect(choiceWrites()).toEqual([]);
+  });
+
+  it("false whenever there is a user: signed in, or latched", async () => {
+    save(7, JSON.stringify(["co-b"]));
+    const { result, rerender } = renderChoice();
+    expect(result.current.choiceUnavailable).toBe(false);
+    await loaded(result);
+    session = SIGNED_OUT;
+    rerender();
+    expect(result.current.choiceUnavailable).toBe(false);
+  });
+
+  it("false while the session is loading (it is not ready, and nothing is read)", () => {
+    answers = [never];
+    save(7, JSON.stringify(["co-b"]));
+    session = LOADING;
+    const { result } = renderChoice();
+    expect(result.current.choiceUnavailable).toBe(false);
+    expect(choiceReads()).toEqual([]);
+  });
+
+  it("a storage that throws holds none", () => {
+    answers = [never];
+    save(7, JSON.stringify(["co-b"]));
+    const key = jest.spyOn(Storage.prototype, "key").mockImplementation(() => {
+      throw new Error("SecurityError");
+    });
+    session = SIGNED_OUT;
+    try {
+      const { result } = renderChoice();
+      expect(result.current.choiceUnavailable).toBe(false);
+      expect(result.current.ready).toBe(true);
+    } finally {
+      key.mockRestore();
+    }
+  });
+
+  it("then the session authenticates: that user's choice applies, and the flag clears", () => {
+    answers = [never];
+    save(7, JSON.stringify(["co-b"]));
+    session = SIGNED_OUT;
+    const { result, rerender } = renderChoice();
+    expect(result.current.choiceUnavailable).toBe(true);
+    session = signedIn(7);
+    rerender();
+    expect(result.current.choiceUnavailable).toBe(false);
+    expect(result.current.companies).toEqual(["co-b"]);
+    expect(result.current.canChoose).toBe(true);
+  });
+});
+
+describe("[FR2 QA-4] the session wait is bounded at 15 s", () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+  const wait = (ms: number) =>
+    act(() => {
+      jest.advanceTimersByTime(ms);
+    });
+
+  it("still loading at 15 s: ready with no user (unfiltered, no chooser, the flag for a saved choice); then authenticated: the choice", () => {
+    answers = [never];
+    save(7, JSON.stringify(["co-b"]));
+    session = LOADING;
+    const { result, rerender } = renderChoice();
+    wait(14_999);
+    expect(result.current.ready).toBe(false);
+    expect(choiceReads()).toEqual([]);
+    wait(1);
+    expect(result.current.ready).toBe(true);
+    expect(result.current.companies).toBeNull();
+    expect(result.current.canChoose).toBe(false);
+    expect(result.current.choiceUnavailable).toBe(true);
+
+    session = signedIn(7);
+    rerender();
+    expect(result.current.ready).toBe(true);
+    expect(result.current.companies).toEqual(["co-b"]);
+    expect(result.current.canChoose).toBe(true);
+    expect(result.current.choiceUnavailable).toBe(false);
+  });
+
+  it("a session loading again after a signed-in one, past 15 s: treated as a failed read, so the latched user", () => {
+    answers = [never];
+    save(7, JSON.stringify(["co-b"]));
+    const { result, rerender } = renderChoice();
+    session = { data: { user: { id: 7, isAdmin: false } }, status: "loading" };
+    rerender();
+    wait(14_999);
+    expect(result.current.ready).toBe(false);
+    expect(result.current.canChoose).toBe(false);
+    wait(1);
+    expect(result.current.ready).toBe(true);
+    expect(result.current.companies).toEqual(["co-b"]);
+    expect(result.current.canChoose).toBe(true);
+  });
+
+  it("the clock starts again for a later load: an answered session resets it", () => {
+    answers = [never];
+    session = LOADING;
+    const { result, rerender } = renderChoice();
+    wait(15_000);
+    expect(result.current.ready).toBe(true);
+    session = signedIn(7);
+    rerender();
+    session = LOADING;
+    rerender();
+    expect(result.current.ready).toBe(false);
+    wait(14_999);
+    expect(result.current.ready).toBe(false);
+    wait(1);
+    expect(result.current.ready).toBe(true);
+  });
+});
+
+describe("[FR2 QA-2] listSettled: the list has loaded or failed", () => {
+  it("false while it loads, true once loaded", async () => {
+    const { result, renders } = renderChoice();
+    expect(renders[0].listSettled).toBe(false);
+    await loaded(result);
+    expect(result.current.listSettled).toBe(true);
+  });
+
+  it("true once it has failed, or its body was not the list's shape", async () => {
+    answers = [failed];
+    const { result } = renderChoice();
+    await waitFor(() => expect(result.current.listSettled).toBe(true));
+    expect(result.current.loadFailed).toBe(true);
+  });
+
+  it("false forever while it hangs", async () => {
+    answers = [never];
+    const { result } = renderChoice();
+    await act(async () => {});
+    expect(result.current.listSettled).toBe(false);
   });
 });

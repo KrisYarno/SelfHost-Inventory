@@ -87,6 +87,8 @@ const stub = (over: Partial<Choice>): Choice => ({
   setChosen: jest.fn(),
   canChoose: true,
   choiceLost: false,
+  listSettled: true,
+  choiceUnavailable: false,
   ...over,
 });
 

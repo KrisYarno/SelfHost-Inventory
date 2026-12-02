@@ -87,6 +87,13 @@ import type { DeductionWord, QueueListReply, QueueRow } from "@/types/workbench-
  * search fall-through too (CR-4), and the button needs a signed-in user's key
  * (OC-5); a saved choice that lost every company says "Couldn't apply ..."
  * with 2 or more memberships, until the user chooses again (CR-1).
+ *
+ * F3 S1R-a2 FR2: a line drawn from a filtered read's echo waits until the
+ * company list has loaded or failed (QA-2, FD1-2, FD1-3), so a lost choice
+ * never flashes "Couldn't apply ..." before the list decides it; and when no
+ * user was ever known in this mount (the session failed or stalled first),
+ * the unfiltered reads say "Couldn't apply ..." if this browser holds a saved
+ * choice (QA-1), with no wait: no list is read without a user.
  */
 
 interface ToPackListProps {
@@ -297,8 +304,9 @@ export function ToPackList({
   const skippedLines = useWorkbench((s) => s.unmappedExternalItems);
 
   // F3 S1R-a2 (A2-5): the company choice's one owner. Neither list read goes
-  // out before it is `ready` (the session has loaded), so the first one
-  // already carries the saved choice (FV-1).
+  // out before it is `ready` (the session has loaded, or FR2: 15 s passed), so
+  // while a user is known the first one already carries the saved choice
+  // (FV-1, as FR2 amends it).
   const companyChoice = useToPackCompanies();
   const { companies } = companyChoice;
 
@@ -747,8 +755,17 @@ export function ToPackList({
   // too, but only with 2 or more memberships: below that the chooser is
   // hidden, and the user could never clear the line (any choice clears it).
   const lostChoice = companyChoice.choiceLost && companyChoice.list.length >= 2;
+  // FR2 (QA-2, FD1-2, FD1-3): what an echo says depends on the list (the
+  // names, and whether a lost choice may speak), so while the read sent a
+  // choice the line waits for the list to load or fail.
+  const lineHeld = sentChoice && !companyChoice.listSettled;
+  // FR2 (QA-1): no user was ever known here, so the saved choice this browser
+  // holds was not sent either; the read's echo is null, and the line says so.
+  const notSent = lostChoice || companyChoice.choiceUnavailable;
   const scopeLine =
-    reply === undefined ? null : showingLine(reply.companyFilter, sentChoice, companyChoice.list, lostChoice);
+    reply === undefined || lineHeld
+      ? null
+      : showingLine(reply.companyFilter, sentChoice, companyChoice.list, notSent);
 
   return (
     <div className="space-y-2">

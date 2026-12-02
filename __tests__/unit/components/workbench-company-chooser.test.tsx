@@ -29,6 +29,14 @@
 // and the header text takes `basis-48` only beside the button (CR-7 (5), (4)).
 // The gates only a stubbed hook can isolate (OC-5's `canChoose` alone, the
 // empty-choice belt) are in `workbench-company-chooser-gates.test.tsx`.
+//
+// F3 S1R-a2 FR2, still un-mocked and with a COLD list cache: a line drawn
+// from a filtered read's echo waits until the company list has loaded or
+// failed, so a lost choice never flashes "Couldn't apply ..." first (QA-2,
+// FD1-2, FD1-3); the button stays through an unauthenticated session after a
+// signed-in one (the latch, QA-1). The real next-auth provider's transitions
+// (a failed or stalled session read) are in
+// `workbench-company-session.test.tsx`.
 
 import * as React from "react";
 import { act, render, renderHook, screen, waitFor, within } from "@testing-library/react";
@@ -473,13 +481,30 @@ describe("[A2-7, FV-9, FV-12] the lines, from the To pack read's echo", () => {
     expect(scopeLine()).toBeNull();
   });
 
-  it("a choice sent and an echo of null (nothing matched): couldn't apply", async () => {
-    companiesAnswers = [never];
+  // FR2 (QA-2): the company list used to hang here (`never`) with the line
+  // showing at once; the line now waits for the list to settle, so the list
+  // is held, then fails (the saved id still rides: still a choice SENT).
+  it("a choice sent and an echo of null (nothing matched): couldn't apply, once the company list has settled", async () => {
+    let failList: () => void = () => undefined;
+    companiesAnswers = [
+      () =>
+        new Promise<Response>((resolve) => {
+          failList = () => resolve({ ok: false, status: 500, json: async () => ({}) } as unknown as Response);
+        }),
+    ];
     save(["co-gone"]);
     renderList();
+    await screen.findByText("#1001");
+    expect(screen.getByText("#2001")).toBeInTheDocument();
+    expect(listCalls("to-pack")[0].searchParams.get("companies")).toBe("co-gone");
+    await act(async () => {});
+    expect(scopeLine()).toBeNull();
+
+    await act(async () => failList());
     await screen.findByText(NOT_APPLIED);
     expect(screen.getByText("#1001")).toBeInTheDocument();
     expect(screen.getByText("#2001")).toBeInTheDocument();
+    expect(companiesSent().every((url) => url.searchParams.get("companies") === "co-gone")).toBe(true);
   });
 
   it("[Skew] a choice sent to an S1R-a1 server (no echo at all): couldn't apply", async () => {
@@ -652,7 +677,10 @@ describe("[FR1 CR-4] over the search fall-through ('Found in all orders'), the C
 });
 
 describe("[FR1 OC-5] the Companies button only with a signed-in user's key (the real hook)", () => {
-  it("shown once signed in; gone while the session loads again, and once signed out", async () => {
+  // FR2 (QA-1, FD1-1): the last step changed. Before FR2 the button went once
+  // the session read as unauthenticated; that is how next-auth reports a
+  // FAILED session read, so the latched user keeps it.
+  it("shown once signed in; gone while the session loads again; back, the latched user's, once it reads unauthenticated", async () => {
     const { rerender } = renderList();
     await screen.findByRole("button", { name: COMPANIES });
 
@@ -662,7 +690,16 @@ describe("[FR1 OC-5] the Companies button only with a signed-in user's key (the 
 
     session = { data: null, status: "unauthenticated" };
     rerender();
+    expect(companiesButton()).not.toBeNull();
+  });
+
+  it("[FR2] unauthenticated from the start (no latch): no button, and the list is never read", async () => {
+    session = { data: null, status: "unauthenticated" };
+    renderList();
+    await screen.findByText("#1001");
+    await act(async () => {});
     expect(companiesButton()).toBeNull();
+    expect(fetchMock.mock.calls.some(([u]) => String(u).startsWith("/api/companies/user"))).toBe(false);
   });
 });
 
@@ -694,5 +731,137 @@ describe("[FR1 CR-7 (4)] the header text takes basis-48 only when the Companies 
     await user.click(screen.getByRole("button", { name: "Find any order" }));
     expect(companiesButton()).toBeNull();
     expect(textBlock).not.toHaveClass("basis-48");
+  });
+});
+
+// ===========================================================================
+// 5. F3 S1R-a2 FR2, un-mocked, COLD list cache (no warmList)
+// ===========================================================================
+
+/**
+ * Every scope line the DOM ever held, from every mutation record (a line
+ * added and removed within one batch still counts), plus the line after each
+ * batch; and every text that ever held "Couldn't apply".
+ */
+function recordLines() {
+  const lines: Array<string | null> = [];
+  const notApplied: string[] = [];
+  const note = (text: string | null | undefined) => {
+    if (text && text.includes(NOT_APPLIED)) notApplied.push(text);
+  };
+  const observer = new MutationObserver((records) => {
+    for (const record of records) {
+      record.addedNodes.forEach((node) => note(node.textContent));
+      if (record.type === "characterData") note(record.target.textContent);
+    }
+    const now = scopeLine()?.textContent ?? null;
+    if (lines.length === 0 || lines[lines.length - 1] !== now) lines.push(now);
+    note(now);
+  });
+  observer.observe(document.body, { subtree: true, childList: true, characterData: true });
+  return {
+    lines,
+    notApplied,
+    stop: () => {
+      note(scopeLine()?.textContent);
+      observer.disconnect();
+    },
+  };
+}
+
+/** The company list's answer, held until the case lets it go. */
+function holdList(body: unknown) {
+  const held: { release: () => void } = { release: () => undefined };
+  companiesAnswers = [
+    () =>
+      new Promise<Response>((resolve) => {
+        held.release = () => resolve({ ok: true, status: 200, json: async () => body } as unknown as Response);
+      }),
+  ];
+  return held;
+}
+
+describe("[FR2 QA-2, FD1-2, FD1-3] the echo line waits for the company list (cold cache)", () => {
+  it("a fully lost choice, 3 memberships, the queue answering before the list: no line while the list loads; then 'Couldn't apply ...', storage untouched, the last read without companies=", async () => {
+    memberships = ["co-a", "co-b", "co-c"];
+    const list = holdList(companiesBody(ADVANCED, AWAKE, CEDAR));
+    save(["co-gone"]);
+    const rec = recordLines();
+    renderList();
+    // The first read sent the saved id and its reply (echo null) is on screen, but the line waits.
+    await screen.findByText("#1001");
+    expect(listCalls("to-pack")[0].searchParams.get("companies")).toBe("co-gone");
+    await act(async () => {});
+    expect(scopeLine()).toBeNull();
+    expect(rec.notApplied).toEqual([]);
+
+    await act(async () => list.release());
+    await screen.findByText(NOT_APPLIED);
+    rec.stop();
+    expect(scopeLine()).toHaveTextContent(NOT_APPLIED);
+    for (const order of ["#1001", "#2001", "#3001"]) expect(screen.getByText(order)).toBeInTheDocument();
+    expect(listCalls("to-pack").at(-1)!.searchParams.has("companies")).toBe(false);
+    expect(localStorage.getItem(KEY(7))).toBe(JSON.stringify(["co-gone"]));
+    // The line appeared once, after the list: never before it, never twice.
+    expect(rec.lines.filter((line) => line !== null)).toEqual([NOT_APPLIED]);
+  });
+
+  it("a stale choice for a user with 1 membership left, the queue answering first: 'Couldn't apply ...' is never in the DOM", async () => {
+    memberships = ["co-a"];
+    const list = holdList(companiesBody(ADVANCED));
+    save(["co-gone"]);
+    const rec = recordLines();
+    renderList();
+    await screen.findByText("#1001");
+    await act(async () => {});
+    await act(async () => list.release());
+    await waitFor(() => expect(listCalls("to-pack").some((url) => !url.searchParams.has("companies"))).toBe(true));
+    await screen.findByText("#1001");
+    await act(async () => {});
+    rec.stop();
+    expect(rec.notApplied).toEqual([]);
+    expect(rec.lines.every((line) => line === null)).toBe(true);
+    expect(companiesButton()).toBeNull();
+  });
+
+  it("a choice that still applies: the named line waits for the list, then 'Showing Awake only.' (never the unnamed form first)", async () => {
+    const list = holdList(companiesBody(ADVANCED, AWAKE));
+    save(["co-b"]);
+    const rec = recordLines();
+    renderList();
+    await screen.findByText("#2001");
+    await act(async () => {});
+    expect(scopeLine()).toBeNull();
+    await act(async () => list.release());
+    await screen.findByText("Showing Awake only.");
+    rec.stop();
+    expect(rec.lines.filter((line) => line !== null)).toEqual(["Showing Awake only."]);
+    expect(listCalls("to-pack").every((url) => url.searchParams.get("companies") === "co-b")).toBe(true);
+  });
+
+  it("the list fails: the line no longer waits ('Showing 1 of your 2 companies.')", async () => {
+    let failList: () => void = () => undefined;
+    companiesAnswers = [
+      () =>
+        new Promise<Response>((resolve) => {
+          failList = () => resolve({ ok: false, status: 500, json: async () => ({}) } as unknown as Response);
+        }),
+    ];
+    save(["co-b"]);
+    renderList();
+    await screen.findByText("#2001");
+    await act(async () => {});
+    expect(scopeLine()).toBeNull();
+    await act(async () => failList());
+    await screen.findByText("Showing 1 of your 2 companies.");
+  });
+
+  it("nothing saved: nothing to wait for, and no line", async () => {
+    holdList(companiesBody(ADVANCED, AWAKE));
+    renderList();
+    await screen.findByText("#1001");
+    await act(async () => {});
+    expect(listCalls("to-pack")[0].search).toBe("?view=to-pack");
+    expect(scopeLine()).toBeNull();
   });
 });
