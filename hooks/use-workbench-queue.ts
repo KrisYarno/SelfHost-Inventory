@@ -58,7 +58,8 @@ import type { QueueAllReply, QueueListReply } from "@/types/workbench-queue";
 const QUEUE_POLL_MS = 30_000;
 const QUEUE_POLL_MAX_MS = 120_000;
 /** A read that hangs gives up, so the stale line can say so (the order reads' own 15 s). */
-const QUEUE_READ_TIMEOUT_MS = 15_000;
+/** The queue reads' client timeout; `use-to-pack-companies.ts` reuses it (S1R-a2 FD2-4). */
+export const QUEUE_READ_TIMEOUT_MS = 15_000;
 
 const QUEUE_STALE_MS = 10_000;
 

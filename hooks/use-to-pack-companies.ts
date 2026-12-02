@@ -3,6 +3,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useSession } from "next-auth/react";
+import { QUEUE_READ_TIMEOUT_MS } from "@/hooks/use-workbench-queue";
+import { timeoutSignal } from "@/lib/reconciliation/move-timeout";
 import { getJSON, setJSON } from "@/lib/safe-storage";
 
 /**
@@ -77,11 +79,11 @@ const KEY_PREFIX = "workbench.toPack.companies.";
 
 /**
  * FR2 (QA-4): the longest wait for a loading session before the lists read
- * without it. The queue reads' own client timeout (`QUEUE_READ_TIMEOUT_MS`
- * in `hooks/use-workbench-queue.ts`, not exported): before a2 a stalled read
- * showed its Retry after this long, so the session wait is never longer.
+ * without it. It is the queue reads' own client timeout
+ * (`QUEUE_READ_TIMEOUT_MS`, one constant since FD2-4): before a2 a stalled
+ * read showed its Retry after this long, so the session wait is never longer.
  */
-const SESSION_WAIT_MS = 15_000;
+const SESSION_WAIT_MS = QUEUE_READ_TIMEOUT_MS;
 
 /** The memberships-only company read, and its cache life: `useUserCompanies(true)`'s own. */
 const LIST_URL = "/api/companies/user?membershipsOnly=1";
@@ -213,7 +215,10 @@ export function useToPackCompanies(): ToPackCompanies {
   const companiesQuery = useQuery<unknown>({
     queryKey: ["user-companies", { membershipsOnly: true, userId }],
     queryFn: async () => {
-      const response = await fetch(LIST_URL);
+      // FD2-1: the list read gives up like the queue reads do, so a hung read
+      // cannot hold the scope line (to-pack-list's `lineHeld`) forever; it
+      // settles as a failure and the unnamed line shows.
+      const response = await fetch(LIST_URL, { signal: timeoutSignal(QUEUE_READ_TIMEOUT_MS) });
       if (!response.ok) {
         throw new Error("Failed to fetch user companies");
       }

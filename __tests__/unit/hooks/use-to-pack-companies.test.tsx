@@ -821,10 +821,29 @@ describe("[FR2 QA-2] listSettled: the list has loaded or failed", () => {
     expect(result.current.loadFailed).toBe(true);
   });
 
-  it("false forever while it hangs", async () => {
-    answers = [never];
-    const { result } = renderChoice();
-    await act(async () => {});
-    expect(result.current.listSettled).toBe(false);
+  it("false while it hangs, and only until the read gives up (FD2-1): the queue reads' own 15 s timeout", async () => {
+    // The read is aborted by its timeout signal: capture it, honour it in the
+    // fake fetch, and fire it by hand (the real one is AbortSignal.timeout).
+    const controller = new AbortController();
+    const timeout = jest.spyOn(AbortSignal, "timeout").mockImplementation(() => controller.signal);
+    try {
+      fetchMock.mockImplementation(
+        (_url: string, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new DOMException("timeout", "TimeoutError")));
+          }),
+      );
+      const { result } = renderChoice();
+      await act(async () => {});
+      expect(result.current.listSettled).toBe(false);
+      expect(timeout).toHaveBeenCalledWith(15_000);
+      const [, init] = companyCalls()[0] as [string, RequestInit | undefined];
+      expect(init?.signal).toBe(controller.signal);
+      await act(async () => controller.abort());
+      await waitFor(() => expect(result.current.listSettled).toBe(true));
+      expect(result.current.loadFailed).toBe(true);
+    } finally {
+      timeout.mockRestore();
+    }
   });
 });
