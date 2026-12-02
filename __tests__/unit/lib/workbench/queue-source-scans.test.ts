@@ -1,7 +1,7 @@
 /**
  * @jest-environment node
  *
- * Facelift F3 S1 — the two SOURCE pins on the To pack queue, read by
+ * Facelift F3 S1 — the SOURCE pins on the To pack queue, read by
  * TypeScript's own parser (syntax only: no type-check, no module load), so no
  * mock and no import graph can talk them out of their answer, and a comment
  * that names a forbidden call is not a call.
@@ -18,6 +18,13 @@
  *      path that lands on `lib/prisma`). A type-only import is not a value
  *      import. So every database read the core makes rides the client it was
  *      handed.
+ *   3. OWED HAS ONE OWNER (F3 S1R-a, plan Invariants, F11 as REV 2.1 FV-5):
+ *      across `lib/`, `components/`, `hooks/`, `app/` and `types/`, outside
+ *      `lib/reconciliation/order-deduction-state.ts`, every `owedUnits:`
+ *      value is a plain property access ending in `.owedUnits` (carried, never
+ *      computed), or the literal `null` inside `UNKNOWN_DEDUCTION`; and
+ *      nothing assigns to an `owedUnits` member. Tests and fixtures are not
+ *      scanned.
  *
  * Each scan is proved by inline INVERSION fixtures (lessons 23 and 28): a
  * string that SHOULD trip it, and does. They are strings nobody can delete by
@@ -119,6 +126,7 @@ const READ_ONLY_FILES = [
   "lib/workbench/queue.ts",
   "app/api/workbench/queue/route.ts",
   "lib/workbench/order-status.ts",
+  "lib/workbench/to-pack-copy.ts",
   "lib/reconciliation/order-deduction-state.ts",
   "types/workbench-queue.ts",
 ];
@@ -257,6 +265,157 @@ describe("R2-1 — the queue core never value-imports the Prisma singleton (pars
       ["a different lib module", 'import { x } from "@/lib/prisma-helpers";'],
     ])("%s", (_label, fixture) => {
       expect(singletonValueImports(CORE, fixture)).toEqual([]);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. Owed has one owner (F3 S1R-a; F11 as REV 2.1 FV-5)
+// ---------------------------------------------------------------------------
+
+const OWED = "owedUnits";
+const OWNER = "lib/reconciliation/order-deduction-state.ts";
+const OWED_SCAN_ROOTS = ["lib", "components", "hooks", "app", "types"];
+
+/** Every .ts/.tsx file under the scan roots, repo-relative, the owner excluded. */
+function owedScanFiles(): string[] {
+  const files: string[] = [];
+  const walk = (rel: string): void => {
+    for (const entry of fs.readdirSync(path.join(REPO_ROOT, rel), { withFileTypes: true })) {
+      const child = path.posix.join(rel, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name !== "node_modules") walk(child);
+      } else if (/\.tsx?$/.test(entry.name) && !entry.name.endsWith(".d.ts") && child !== OWNER) {
+        files.push(child);
+      }
+    }
+  };
+  for (const root of OWED_SCAN_ROOTS) walk(root);
+  return files.sort();
+}
+
+/** A property name's text: `owedUnits`, `"owedUnits"`, `["owedUnits"]`; null when computed from a non-literal. */
+function propertyNameText(name: ts.PropertyName): string | null {
+  if (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name)) return name.text;
+  if (ts.isComputedPropertyName(name)) {
+    const expr = unwrap(name.expression);
+    if (ts.isStringLiteralLike(expr)) return expr.text;
+  }
+  return null;
+}
+
+/** `a.owedUnits`, `a.b?.owedUnits`, `this.x.owedUnits`: a plain dotted chain of names ending in `.owedUnits`. */
+function isPlainOwedRead(expr: ts.Expression): boolean {
+  const e = unwrap(expr);
+  if (!ts.isPropertyAccessExpression(e) || e.name.text !== OWED) return false;
+  let base: ts.Expression = unwrap(e.expression);
+  while (ts.isPropertyAccessExpression(base)) base = unwrap(base.expression);
+  return ts.isIdentifier(base) || base.kind === ts.SyntaxKind.ThisKeyword;
+}
+
+/** True when `node` sits inside `const UNKNOWN_DEDUCTION = ...` (or a function of that name). */
+function insideUnknownDeduction(node: ts.Node): boolean {
+  for (let p: ts.Node | undefined = node.parent; p !== undefined; p = p.parent) {
+    if ((ts.isVariableDeclaration(p) || ts.isFunctionDeclaration(p)) && p.name && ts.isIdentifier(p.name)) {
+      if (p.name.text === "UNKNOWN_DEDUCTION") return true;
+    }
+  }
+  return false;
+}
+
+const ASSIGNMENT_OPERATORS: ReadonlySet<ts.SyntaxKind> = new Set([
+  ts.SyntaxKind.EqualsToken,
+  ts.SyntaxKind.PlusEqualsToken,
+  ts.SyntaxKind.MinusEqualsToken,
+  ts.SyntaxKind.AsteriskEqualsToken,
+  ts.SyntaxKind.SlashEqualsToken,
+  ts.SyntaxKind.QuestionQuestionEqualsToken,
+  ts.SyntaxKind.BarBarEqualsToken,
+  ts.SyntaxKind.AmpersandAmpersandEqualsToken,
+]);
+
+/** Every place in `text` that gives `owedUnits` a value it did not carry from the owner. */
+function owedWrites(rel: string, text: string): string[] {
+  const sf = parse(rel, text);
+  const hits: string[] = [];
+  const where = (node: ts.Node) => `${rel}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1}`;
+  const visit = (node: ts.Node): void => {
+    if (ts.isPropertyAssignment(node) && propertyNameText(node.name) === OWED) {
+      const value = unwrap(node.initializer);
+      const isNullInOwner = value.kind === ts.SyntaxKind.NullKeyword && insideUnknownDeduction(node);
+      if (!isPlainOwedRead(value) && !isNullInOwner) hits.push(`${where(node)} owedUnits: ${value.getText(sf)}`);
+    } else if (ts.isShorthandPropertyAssignment(node) && node.name.text === OWED) {
+      hits.push(`${where(node)} { owedUnits } (a local, not the owner's figure)`);
+    } else if (ts.isBinaryExpression(node) && ASSIGNMENT_OPERATORS.has(node.operatorToken.kind)) {
+      if (memberName(node.left) === OWED) hits.push(`${where(node)} assigns .owedUnits`);
+    } else if (
+      (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+      (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken) &&
+      memberName(node.operand) === OWED
+    ) {
+      hits.push(`${where(node)} steps .owedUnits`);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return hits;
+}
+
+describe("[F3 S1R-a] owed has one owner: nothing outside order-deduction-state.ts computes owedUnits (FV-5)", () => {
+  it("the scan reads the real tree: every root, the queue among them, the owner left out", () => {
+    const files = owedScanFiles();
+    expect(files.length).toBeGreaterThan(300);
+    for (const root of OWED_SCAN_ROOTS) expect(files.some((f) => f.startsWith(`${root}/`))).toBe(true);
+    expect(files).toContain("lib/workbench/queue.ts");
+    expect(files).not.toContain(OWNER);
+    // The queue really does carry the figure, so the scan has a real case to pass.
+    expect(source("lib/workbench/queue.ts")).toContain("owedUnits: deduction.owedUnits");
+  });
+
+  it("no file in scope gives owedUnits a value of its own", () => {
+    const hits = owedScanFiles().flatMap((rel) => owedWrites(rel, source(rel)));
+    expect(hits).toEqual([]);
+  });
+
+  describe("inversion fixtures: each spelling trips the scan", () => {
+    it.each([
+      ["arithmetic", "const row = { owedUnits: d.orderedUnits - d.takenUnits };"],
+      ["a literal count", "const row = { owedUnits: 0 };"],
+      ["a null outside UNKNOWN_DEDUCTION", "const fallback = { owedUnits: null };"],
+      ["a conditional", "const row = { owedUnits: d === null ? null : d.owedUnits };"],
+      ["a fallback", "const row = { owedUnits: d.owedUnits ?? 0 };"],
+      ["a local, by shorthand", "const owedUnits = a - b; const row = { owedUnits };"],
+      ["a quoted key", 'const row = { "owedUnits": a - b };'],
+      ["a computed literal key", 'const row = { ["owedUnits"]: a - b };'],
+      ["a call", "const row = { owedUnits: owedOf(d) };"],
+      ["an element read", 'const row = { owedUnits: d["owedUnits"] };'],
+      ["a member assignment", "row.deduction.owedUnits = 2;"],
+      ["a compound assignment", "row.owedUnits += 1;"],
+      ["an element assignment", 'row["owedUnits"] = 2;'],
+      ["an increment", "row.owedUnits++;"],
+      ["a property read off a call", "const row = { owedUnits: read().owedUnits };"],
+    ])("%s", (_label, fixture) => {
+      expect(owedWrites("fixture.ts", fixture)).toHaveLength(1);
+    });
+  });
+
+  describe("and carrying or reading it stays quiet", () => {
+    it.each([
+      ["the queue's carry", "const row = { owedUnits: deduction.owedUnits };"],
+      ["an optional chain", "const row = { owedUnits: reply.order?.deduction.owedUnits };"],
+      ["through a cast", "const row = { owedUnits: (d as any).owedUnits };"],
+      ["the owner's null, inside UNKNOWN_DEDUCTION", "export const UNKNOWN_DEDUCTION = (r: string) => ({ owedUnits: null });"],
+      ["a read", "const n = d.owedUnits;"],
+      ["a comparison", "if (d.owedUnits === null) return;"],
+      ["destructuring", "const { owedUnits } = d;"],
+      ["a renaming destructure", "const { owedUnits: owed } = d;"],
+      ["a type", "type T = { owedUnits: number | null };"],
+      ["an interface", "interface I { owedUnits?: number | null }"],
+      ["a comment", "// const row = { owedUnits: a - b };\nconst x = 1;"],
+      ["a string", 'const s = "owedUnits: a - b";'],
+      ["a spread", "const row = { ...deduction };"],
+    ])("%s", (_label, fixture) => {
+      expect(owedWrites("fixture.ts", fixture)).toEqual([]);
     });
   });
 });

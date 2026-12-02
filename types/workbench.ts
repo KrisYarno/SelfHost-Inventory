@@ -50,7 +50,21 @@ export interface SelectedExternalOrder {
   nativeStatus?: string | null;
   storeName?: string;
   deduction?: OrderDeduction;
+  // F3 S1R-a FR2 (QA-1): how many store-order cart lines the build put in the
+  // cart for each product. The row note's target M is defined only for a
+  // product the build gave exactly ONE line (`cartRowNotes`), so binning
+  // another product's line never changes it. Stamped by every build; a
+  // re-stamp keeps it (the cart is not rebuilt).
+  builtLinesByProduct: Record<number, number>;
+  // F3 S1R-a FR2 (QA-2): the unit facts of the deduction the build was made
+  // from (null when the build had none, or an unknown one). A re-stamp whose
+  // known facts differ means the order's stock changed since the cart was
+  // built, and `orderGates` refuses Complete. A re-stamp keeps it.
+  builtFacts: BuiltOrderFacts | null;
 }
+
+/** F3 S1R-a FR2 (QA-2): the deduction's unit facts at the build, compared at every re-stamp. */
+export type BuiltOrderFacts = Pick<OrderDeduction, "takenUnits" | "elsewhereUnits" | "owedUnits">;
 
 // Unmapped item from a WC order that couldn't be added to the cart.
 // Extended with externalProductId/externalVariantId so UnmappedItemsAlert can
@@ -144,7 +158,8 @@ export interface WorkbenchState {
   // generation the read was issued under (`seq`) and the order's id: a stale
   // answer does nothing and returns false. It is NOT a new selection (the
   // generation stays) and it never rebuilds the cart. A fact left out keeps
-  // its value (a failed read re-stamps only the unknown deduction).
+  // its value (a failed read re-stamps only the unknown deduction). The
+  // build's stamps (`builtLinesByProduct`, `builtFacts`) stay as built.
   restampOrderFacts: (
     seq: number,
     orderId: string,

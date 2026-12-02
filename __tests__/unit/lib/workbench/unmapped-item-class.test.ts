@@ -188,3 +188,32 @@ describe("F0-1 — a short line keeps what the order needs", () => {
     expect(useWorkbench.getState().orderItems[0].neededQuantity).toBeUndefined();
   });
 });
+
+// ---------------------------------------------------------------------------
+// F3 S1R-a (spec §15.4; plan A6, F5): the fifth push site. A link that names
+// no internal product is `link-without-product`, tested after the bundle
+// branch and before the unmapped fallthrough (`lib/reconciliation/items.ts`'s
+// order). The full seam (dialog, alert) is pinned in
+// `__tests__/unit/components/workbench-link-without-product.test.tsx`.
+// ---------------------------------------------------------------------------
+
+describe("F3 S1R-a — a link with no product is its own recorded class", () => {
+  it("stamps `link-without-product` (with its reference), beside the other push sites", () => {
+    select([
+      orderItem({
+        id: "it-orphan",
+        externalProductId: "wc-p-303",
+        isMapped: true,
+        productLink: { internalProductId: null, isBundle: false } as any,
+      }),
+      orderItem({ id: "it-kit", isMapped: true, productLink: { internalProductId: null, isBundle: true } as any }),
+      orderItem({ id: "it-never", externalProductId: "wc-p-777" }),
+    ]);
+    const byId = new Map(useWorkbench.getState().unmappedExternalItems.map((i) => [i.externalItemId, i]));
+    expect(byId.get("it-orphan")).toMatchObject({ class: "link-without-product", externalProductId: "wc-p-303", quantity: 1 });
+    // A bundle link with a null product stays a bundle (the bundle branch is first).
+    expect(byId.get("it-kit")?.class).toBe("bundle");
+    expect(byId.get("it-never")?.class).toBe("unmapped");
+    expect(useWorkbench.getState().orderItems).toHaveLength(0);
+  });
+});

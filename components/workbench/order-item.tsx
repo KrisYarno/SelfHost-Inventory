@@ -8,6 +8,18 @@ import { Minus, Plus, Trash2, Check, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { ValueChip } from "@/components/ui/value-chip";
 import { StatusBadge } from "@/components/ui/status-badge";
+import { cartRowNote } from "@/lib/workbench/to-pack-copy";
+
+/**
+ * F3 S1R-a (spec §15.5; plan A5, F2, F3): a store-order row's note, built by
+ * `cartRowNotes` (`order-list.tsx`). `covered` is `elsewhereByProduct[p]`, the
+ * units of this product already covered for the order outside its lines;
+ * `target` is the line's M, or null when M is not defined for this row.
+ * `instruct` (F3 S1R-a FR2, QA-1 narrowing CR-2) is false while a hand-added
+ * line of the product is in the cart: the note stays plain, but the shortfall
+ * line is still measured against M.
+ */
+export type CartRowNote = { covered: number; target: number | null; instruct: boolean };
 
 interface OrderItemProps {
   item: OrderItem;
@@ -19,11 +31,12 @@ interface OrderItemProps {
    */
   readOnly?: boolean;
   /**
-   * Facelift F3 S1 (plan M3-4): on a store-order row, the units of this product
-   * already deducted for the order outside its lines (a manual cart, Adjust, a
-   * hand-added line). The row says so; the dialog asks for the acknowledgement.
+   * Facelift F3 S1 (plan M3-4); F3 S1R-a (plan A5): on the FIRST store-order
+   * row of a product, the units of it already covered for the order outside
+   * its lines (a manual cart, Adjust, a substitute), with the line's target
+   * when it has one. The row says so; the dialog asks for the acknowledgement.
    */
-  elsewhereUnits?: number;
+  note?: CartRowNote;
   className?: string;
 }
 
@@ -32,7 +45,7 @@ export function OrderItemComponent({
   onUpdateQuantity,
   onRemove,
   readOnly = false,
-  elsewhereUnits,
+  note,
   className,
 }: OrderItemProps) {
   const [isEditing, setIsEditing] = useState(false);
@@ -76,7 +89,11 @@ export function OrderItemComponent({
   // Facelift F0-1 (FL-C-2): a store-order line that holds fewer units than the
   // order still needs (capped at the stock here, or stepped down) says so on
   // the row. The cap toast it used to rely on alone was gone in seconds.
-  const neededQuantity = item.neededQuantity;
+  // F3 S1R-a (plan FV-4): when the line's target M is defined, what it still
+  // needs is M (some of it is already covered), so the line is measured against
+  // M and is hidden once the cart holds M or more; otherwise as before.
+  const target = note?.target ?? null;
+  const neededQuantity = target !== null ? target : item.neededQuantity;
   const isShortOfNeeded = neededQuantity !== undefined && item.quantity < neededQuantity;
 
   return (
@@ -99,9 +116,13 @@ export function OrderItemComponent({
             {`${neededQuantity} needed · ${item.product.currentQuantity} in stock here · ${neededQuantity - item.quantity} not in this cart`}
           </p>
         )}
-        {elsewhereUnits !== undefined && elsewhereUnits > 0 && (
-          <p className="text-xs text-warning-foreground">
-            {`${elsewhereUnits} already deducted for this order elsewhere`}
+        {/* F3 S1R-a FR1 (OC-6): the shortfall line's amber, not the bare
+            text-warning-foreground (near-black in light mode). */}
+        {/* FR2 (QA-1, CR-2 narrowed): beside a hand-added line of the
+            product, the plain note; M still measures the shortfall above. */}
+        {note !== undefined && note.covered > 0 && (
+          <p className="text-xs text-amber-700 dark:text-amber-400" data-testid="cart-row-note">
+            {cartRowNote(note.covered, note.instruct ? target : null, item.quantity)}
           </p>
         )}
         <div className="mt-1 flex flex-wrap items-center gap-2">

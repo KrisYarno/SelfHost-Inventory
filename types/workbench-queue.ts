@@ -12,6 +12,13 @@
  *
  * Next-free and Prisma-free: the client imports this module. The one runtime
  * export besides the error codes is the order-mode shape guard M2 stands on.
+ *
+ * F3 S1R-a (plan A2, REV 2.1 FV-1): the wire is ADDITIVE ONLY. It gains
+ * `deduction.owedUnits`, `counts.unknown` and `definitions.unknown`. They are
+ * REQUIRED on these types, because this server always sets them; an S1 server
+ * (rollback skew) does not, so every client guard and reader tolerates them
+ * ABSENT at runtime. The S1 guards ignore unknown keys, so an S1 tab reads an
+ * S1R reply; `__tests__/fixtures/s1-guards-828b2fa.ts` pins that.
  */
 
 import type { DeductionReason, DeductionState, OrderDeduction } from '@/lib/reconciliation/order-deduction-state';
@@ -35,6 +42,7 @@ export type QueueRow = {
   undeductibleLineCount: number;
   /** 'not-eligible' when the status is not paid; else none -> to-pack, partly -> partly, unknown -> unknown, full -> done. */
   bucket: QueueBucket | 'not-eligible';
+  /** The owner's scalars, `owedUnits` included (F3 S1R-a: inside the deduction, not top-level); never the per-product table. */
   deduction: Omit<OrderDeduction, 'elsewhereByProduct'>;
   /** createdAt < ORDER_LINKING_FROM: typed references were not stamped yet. */
   beforeLinking: boolean;
@@ -43,11 +51,16 @@ export type QueueRow = {
 export type QueueListReply = {
   scope: 'ok' | 'no-memberships';
   generatedAt: string;
-  /** null exactly when scope is 'no-memberships' (G1-4). */
-  counts: { toPack: number; partly: number; older: number } | null;
+  /**
+   * null exactly when scope is 'no-memberships' (G1-4). F3 S1R-a: `partly`
+   * counts the partly bucket only, and `unknown` the unknown (Couldn't check)
+   * one; an S1 server sends no `unknown` and counts those rows in `partly`.
+   */
+  counts: { toPack: number; partly: number; older: number; unknown: number } | null;
   /** True exactly when truncated. */
   countsAreLowerBounds: boolean;
-  definitions: { toPack: string; partly: string; older: string };
+  /** The four §15.2 fold definitions (`lib/workbench/to-pack-copy.ts`); an S1 server sends no `unknown`. */
+  definitions: { toPack: string; partly: string; older: string; unknown: string };
   truncated: boolean;
   orders: QueueRow[];
 };
@@ -126,6 +139,11 @@ function hasOwn(record: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(record, key);
 }
 
+/**
+ * F3 S1R-a (plan FV-1, FV-6): `owedUnits` is a count, null (unknown), or
+ * ABSENT: an S1 server never sends it, and the order it describes is still
+ * well-formed. A reader that needs the figure narrows it at runtime.
+ */
 function isDeduction(x: unknown): boolean {
   if (!isObject(x)) return false;
   return (
@@ -135,6 +153,7 @@ function isDeduction(x: unknown): boolean {
     x.reasons.every((r) => typeof r === 'string' && hasOwn(REASONS, r)) &&
     isUnitSum(x.orderedUnits) &&
     isCountOrNull(x.takenUnits) &&
+    (x.owedUnits === undefined || isCountOrNull(x.owedUnits)) &&
     isCountOrNull(x.elsewhereUnits) &&
     isCount(x.untrackedLines)
   );

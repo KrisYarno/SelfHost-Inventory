@@ -10,6 +10,10 @@
 //   - the poll: To pack ONLY, every 30 s; after each failed read in a row the
 //     wait doubles, up to 2 minutes, and a good read puts it back to 30 s;
 //   - I5: a reply that is not the queue's shape is an error, never a list.
+//   - F3 S1R-a (plan F6, FV-1; skew): an S1 server's reply (no
+//     `counts.unknown`, no `definitions.unknown`, no `owedUnits`) is still a
+//     reply; each of those keys, when sent, has its own shape; and the S1
+//     list guards, frozen at 828b2fa, accept every S1R reply.
 //
 // A REAL QueryClient over a fetch router, and fake timers for the clock.
 
@@ -18,7 +22,15 @@ import { QueryClient, QueryClientProvider, focusManager, onlineManager } from "@
 import * as React from "react";
 
 import { useWorkbenchQueue, useWorkbenchQueueAll } from "@/hooks/use-workbench-queue";
-import { makeQueueAllReply, makeQueueListReply } from "../../fixtures/workbench-queue";
+import {
+  makeQueueAllReply,
+  makeQueueAllRow,
+  makeQueueDeduction,
+  makeQueueListReply,
+  makeQueueRow,
+  makeS1ListReply,
+} from "../../fixtures/workbench-queue";
+import { isAllReply as s1IsAllReply, isListReply as s1IsListReply } from "../../fixtures/s1-guards-828b2fa";
 
 type Answer = () => Promise<Response>;
 const ok = (body: unknown): Answer => async () => ({ ok: true, status: 200, json: async () => body }) as unknown as Response;
@@ -363,5 +375,115 @@ describe("F3 S1 FR1 (CR1-6) — the read states the list needs to never render a
     await act(async () => {});
     expect(result.current.isPending).toBe(true);
     expect(result.current.fetchStatus).toBe("paused");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F3 S1R-a (plan A2, F6, REV 2.1 FV-1): the skew, both ways
+// ---------------------------------------------------------------------------
+
+const PARTLY_ROW = makeQueueRow({
+  id: "p-1",
+  bucket: "partly",
+  deduction: makeQueueDeduction({ state: "partly", reasons: ["owed"], orderedUnits: 3, takenUnits: 1 }),
+});
+const UNKNOWN_ROW = makeQueueRow({
+  id: "u-1",
+  bucket: "unknown",
+  deduction: makeQueueDeduction({ state: "unknown", reasons: ["match-error"], takenUnits: null, elsewhereUnits: null }),
+});
+
+/** An S1 server's Show all page: every row's deduction without `owedUnits`. */
+function s1AllReply() {
+  const reply = makeQueueAllReply({
+    orders: [makeQueueAllRow({ id: "a" }), makeQueueAllRow({ id: "b", deductionWord: "unknown" })],
+  });
+  return {
+    ...reply,
+    orders: reply.orders.map((row) => {
+      const deduction: Record<string, unknown> = { ...row.deduction };
+      delete deduction.owedUnits;
+      return { ...row, deduction };
+    }),
+  };
+}
+
+describe("[F3 S1R-a skew (b)] the S1R guards read an S1 server's reply (rollback)", () => {
+  it("To pack: no counts.unknown, no definitions.unknown, no owedUnits — a reply, not an error", async () => {
+    const s1 = makeS1ListReply({ orders: [makeQueueRow(), PARTLY_ROW, UNKNOWN_ROW] });
+    expect(Object.keys((s1 as { counts: object }).counts)).not.toContain("unknown");
+    answers = [ok(s1)];
+    const { result } = renderHook(() => useWorkbenchQueue({ view: "to-pack", enabled: true }), { wrapper });
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(result.current.isError).toBe(false);
+    expect(result.current.data!.orders.map((row) => row.id)).toEqual(["order-1", "p-1", "u-1"]);
+  });
+
+  it("Show all: rows without owedUnits — a reply, not an error", async () => {
+    answers = [ok(s1AllReply())];
+    const { result } = renderHook(() => useWorkbenchQueueAll({ search: "", enabled: true }), { wrapper });
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(result.current.isError).toBe(false);
+  });
+
+  it("the S1R reply itself, with every owedUnits shape the server sends (a count, 0, null)", async () => {
+    answers = [ok(makeQueueListReply({ orders: [makeQueueRow(), PARTLY_ROW, UNKNOWN_ROW] }))];
+    const { result } = renderHook(() => useWorkbenchQueue({ view: "to-pack", enabled: true }), { wrapper });
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(result.current.data!.orders.map((row) => row.deduction.owedUnits)).toEqual([2, 2, null]);
+  });
+});
+
+describe("[F3 S1R-a] a key the S1R server adds, sent in the wrong shape, is still an error (I5)", () => {
+  const withOwed = (owedUnits: unknown) =>
+    makeQueueListReply({ orders: [makeQueueRow({ deduction: { ...makeQueueDeduction(), owedUnits } as never })] });
+  it.each<[string, unknown]>([
+    ["counts.unknown as a string", makeQueueListReply({ counts: { toPack: 1, partly: 0, older: 0, unknown: "1" as never } })],
+    ["a negative counts.unknown", makeQueueListReply({ counts: { toPack: 1, partly: 0, older: 0, unknown: -1 } })],
+    ["definitions.unknown as a number", makeQueueListReply({ definitions: { toPack: "a", partly: "b", older: "c", unknown: 5 as never } })],
+    ["owedUnits as a string", withOwed("2")],
+    ["a negative owedUnits", withOwed(-1)],
+    ["a fractional owedUnits", withOwed(1.5)],
+  ])("%s", async (_label, body) => {
+    answers = [ok(body)];
+    const { result } = renderHook(() => useWorkbenchQueue({ view: "to-pack", enabled: true }), { wrapper });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.data).toBeUndefined();
+  });
+
+  it("Show all: a row's owedUnits in the wrong shape is an error too", async () => {
+    const reply = makeQueueAllReply({
+      orders: [makeQueueAllRow({ deduction: { ...makeQueueDeduction(), owedUnits: "2" } as never })],
+    });
+    answers = [ok(reply)];
+    const { result } = renderHook(() => useWorkbenchQueueAll({ search: "", enabled: true }), { wrapper });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+  });
+});
+
+describe("[F3 S1R-a skew (a), list half] the 828b2fa list guards, frozen verbatim, accept every S1R reply", () => {
+  it("To pack and Older: every bucket, owedUnits as a count and as null, counts and definitions with unknown", () => {
+    const reply = makeQueueListReply({
+      orders: [makeQueueRow(), PARTLY_ROW, UNKNOWN_ROW],
+      counts: { toPack: 1, partly: 1, older: 4, unknown: 1 },
+    });
+    expect(Object.keys(reply.definitions)).toContain("unknown");
+    expect(s1IsListReply(reply)).toBe(true);
+    expect(s1IsListReply(makeQueueListReply({ scope: "no-memberships", counts: null, orders: [] }))).toBe(true);
+  });
+
+  it("Show all: every deduction word, owedUnits included", () => {
+    const words = ["deducted", "partly", "not-deducted", "unknown", "not-eligible"] as const;
+    const reply = makeQueueAllReply({
+      orders: words.map((deductionWord, i) => makeQueueAllRow({ id: `r-${i}`, deductionWord })),
+    });
+    expect(s1IsAllReply(reply)).toBe(true);
+  });
+
+  it("the frozen guards are the real S1 guards: they still reject what S1 rejected (not vacuous)", () => {
+    expect(s1IsListReply({})).toBe(false);
+    expect(s1IsListReply({ ...makeQueueListReply(), orders: [{ id: "x", orderNumber: "1" }] })).toBe(false);
+    expect(s1IsListReply({ ...makeQueueListReply(), definitions: null })).toBe(false);
+    expect(s1IsAllReply({ ...makeQueueAllReply(), hasMore: "no" })).toBe(false);
   });
 });

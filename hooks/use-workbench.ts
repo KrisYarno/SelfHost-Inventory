@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { WorkbenchState, OrderItem, UnmappedExternalItem } from "@/types/workbench";
+import { WorkbenchState, OrderItem, UnmappedExternalItem, type BuiltOrderFacts } from "@/types/workbench";
 import { ProductWithQuantity } from "@/types/product";
 import type { ExternalOrder } from "@/types/external-orders";
 import type { OrderDeduction } from "@/lib/reconciliation/order-deduction-state";
@@ -237,6 +237,26 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
             // is recorded rather than left for a downstream heuristic to infer.
             class: 'bundle',
           });
+        } else if (
+          item.isMapped !== false &&
+          item.productLink &&
+          !item.productLink.isBundle &&
+          item.productLink.internalProductId == null
+        ) {
+          // F3 S1R-a (plan A6, F5; BV-2): a link that names no internal
+          // product. After the bundle branch and before the unmapped
+          // fallthrough, in `lib/reconciliation/items.ts`'s order. Mapping it
+          // again cannot help (the link exists), so it is its own class: an
+          // admin removes the link and sets the product up again.
+          unmappedItems.push({
+            name: item.name,
+            sku: item.sku ?? undefined,
+            quantity: remainingQty,
+            externalItemId: item.id,
+            externalProductId: item.externalProductId ?? undefined,
+            externalVariantId: item.externalVariantId ?? undefined,
+            class: 'link-without-product',
+          });
         } else if (item.isMapped && item.productLink?.internalProduct) {
           // Find matching product in the loaded products array
           const matchingProduct = products.find(
@@ -308,6 +328,25 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
       }
     }
 
+    // F3 S1R-a FR2 (QA-1): the store-order lines this build put in the cart,
+    // per product. The row note's target is defined only for a product with
+    // exactly one, so another product's bin never moves it.
+    const builtLinesByProduct: Record<number, number> = {};
+    for (const item of cartItems) {
+      builtLinesByProduct[item.product.id] = (builtLinesByProduct[item.product.id] ?? 0) + 1;
+    }
+    // F3 S1R-a FR2 (QA-2): the unit facts this cart was built from, carried
+    // as is from the deduction (never computed). None when the build had no
+    // deduction or an unknown one: there is nothing known to compare with.
+    const builtFacts: BuiltOrderFacts | null =
+      deduction !== undefined && deduction.state !== 'unknown'
+        ? {
+            takenUnits: deduction.takenUnits,
+            elsewhereUnits: deduction.elsewhereUnits,
+            owedUnits: deduction.owedUnits,
+          }
+        : null;
+
     set((state) => ({
       orderSource: 'wc-order',
       selectedExternalOrder: {
@@ -322,6 +361,8 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
         nativeStatus: order.nativeStatus ?? null,
         storeName: order.integration?.name,
         deduction,
+        builtLinesByProduct,
+        builtFacts,
       },
       orderReference: order.orderNumber,
       orderItems: cartItems,

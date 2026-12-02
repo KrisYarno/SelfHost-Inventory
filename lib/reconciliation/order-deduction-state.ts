@@ -136,6 +136,15 @@ export type OrderDeduction = {
   /** Σ over ordered products of min(ordered, max(ledger, fulfilled)); null when unknown. */
   takenUnits: number | null;
   /**
+   * F3 S1R-a (plan A1, spec §15.4): Σ owed(p), the units still to pack, in
+   * inventory units (a kit's parts counted singly). Computed HERE only, in the
+   * same loop and by the same rule as the `owed` reason: > 0 exactly when
+   * partly carries `owed`; 0 for full; for none, Σ ordered(p) over the
+   * products whose kind is non-null (all of `orderedUnits` when every kind is
+   * `missing`). Null exactly when unknown.
+   */
+  owedUnits: number | null;
+  /**
    * A PHYSICAL unit count (F3 S1 FR3, FD2-1): Σ over ordered products of
    * beyond(p), the ledger units past min(fulfilled, ordered) for the line, plus
    * every unordered product's ledger units. Never compared with
@@ -166,6 +175,7 @@ export const UNKNOWN_DEDUCTION = (
   reasons: [reason],
   orderedUnits,
   takenUnits: null,
+  owedUnits: null,
   elsewhereUnits: null,
   elsewhereByProduct: null,
   untrackedLines: 0,
@@ -208,12 +218,14 @@ function combine(
  *   ledger(p)       max(0, perProduct.deducted)
  *   kind(p)         perProduct.kind (after tolerance)
  *   owed(p)         ordered(p) > 0 AND kind(p) !== null AND max(ledger(p), fulfilled(p)) < ordered(p)
+ *   owedUnits(p)    ordered(p) > 0 AND kind(p) !== null ? max(0, ordered(p) - max(ledger(p), fulfilled(p))) : 0
  *   beyond(p)       max(0, ledger(p) - min(fulfilled(p), ordered(p)))  (physical units)
  *   elsewhere(p)    ordered(p) > 0 ? max(0, min(ordered(p) - fulfilled(p), beyond(p))) : 0   (ordered units)
  *   credit(p)       Σ the units of p in every balanced tolerance group's shortfall
  *   elsewhereFor(p) min(ordered(p) - fulfilled(p), elsewhere(p) + credit(p)), ordered p only
  *
  *   elsewhereUnits  Σ beyond(p) over ordered p + Σ ledger(p) over p with ordered(p) === 0
+ *   owedUnits       Σ owedUnits(p); so > 0 exactly when some owed(p) (F3 S1R-a, A1)
  *
  * State: `undefined` match -> unknown (`match-error`). Otherwise
  *   any = rawFulfilledUnits > 0 OR some p has ledger(p) > 0;
@@ -274,6 +286,7 @@ export function orderDeductionState(
 
   let something = facts.rawFulfilledUnits > 0;
   let owedAny = false;
+  let owedUnits = 0;
   let takenUnits = 0;
   let elsewhereUnits = 0;
   const elsewhereByProduct: Record<number, number> = {};
@@ -291,6 +304,9 @@ export function orderDeductionState(
 
     if (ledgerP > 0) something = true;
     if (orderedP > 0 && kindP !== null && takenP < orderedP) owedAny = true;
+    // F3 S1R-a (A1): the figure behind the `owed` reason, by the same rule and
+    // the same `takenP`, so the two can never disagree.
+    owedUnits += orderedP > 0 && kindP !== null ? Math.max(0, orderedP - takenP) : 0;
 
     if (orderedP > 0) {
       takenUnits += Math.min(orderedP, takenP);
@@ -332,6 +348,7 @@ export function orderDeductionState(
     reasons,
     orderedUnits,
     takenUnits,
+    owedUnits,
     elsewhereUnits,
     elsewhereByProduct,
     untrackedLines,

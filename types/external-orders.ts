@@ -32,7 +32,11 @@ export interface ExternalOrderItem {
   // Populated relations
   productLink?: {
     id: string;
-    internalProductId: number;
+    /**
+     * Null on a link that names no internal product (F3 S1R-a, plan F5): the
+     * workbench reads it as the `link-without-product` skipped class.
+     */
+    internalProductId: number | null;
     externalSku: string | null;
     externalTitle: string | null;
     /** True when this link maps to a bundle product. */

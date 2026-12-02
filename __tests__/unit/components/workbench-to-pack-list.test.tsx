@@ -21,6 +21,13 @@
 // The queue hooks are mocked at the module edge with typed states (the hooks
 // have their own suite, `__tests__/unit/hooks/use-workbench-queue.test.tsx`);
 // every reply comes from the shared fixture builder.
+//
+// F3 S1R-a (spec §15.1 to §15.3; plan A4, F8, FV-2): the rows read "Open";
+// line 2 is the store, "N units" (`orderedUnits`, only with every item set
+// up) and the age ("3 h ago"); the folds are Couldn't check, Partly done and
+// Older than a week, each with its definition showing; Show all is "Find any
+// order", one answer word per row. The S1R-a structure's own pins (the strip,
+// the pills, the banner pill, the skew) are in workbench-to-pack-s1r.test.tsx.
 
 import * as React from "react";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
@@ -162,18 +169,18 @@ describe("F0-1 — order rows wait for this location's stock", () => {
 
     expect(orderRow()).toBeDisabled();
     expect(orderRow()).toHaveTextContent("Loading stock…");
-    expect(orderRow()).not.toHaveTextContent("Select");
+    expect(orderRow()).not.toHaveTextContent("Open");
 
     await user.click(orderRow());
     expect(onOrderSelected).not.toHaveBeenCalled();
   });
 
-  it("once the stock is here, the rows are live, read 'Select', and a tap names the order by id and number", async () => {
+  it("once the stock is here, the rows are live, read 'Open', and a tap names the order by id and number", async () => {
     const user = userEvent.setup();
     const { onOrderSelected } = renderList();
 
     expect(orderRow()).toBeEnabled();
-    expect(orderRow()).toHaveTextContent("Select");
+    expect(orderRow()).toHaveTextContent("Open");
     expect(orderRow()).not.toHaveTextContent("Loading stock…");
 
     await user.click(orderRow());
@@ -191,7 +198,7 @@ describe("FR1-1 (e) — order rows when the stock read failed", () => {
 
     expect(orderRow()).toBeDisabled();
     expect(orderRow()).toHaveTextContent("Stock couldn't be loaded — try again shortly.");
-    expect(orderRow()).not.toHaveTextContent("Select");
+    expect(orderRow()).not.toHaveTextContent("Open");
     expect(orderRow()).not.toHaveTextContent("Loading stock…");
 
     await user.click(orderRow());
@@ -211,7 +218,7 @@ describe("FR2-6 — order rows with no location selected", () => {
     expect(orderRow()).toBeDisabled();
     expect(orderRow()).toHaveTextContent("Choose a location first.");
     expect(orderRow()).not.toHaveTextContent("Loading stock…");
-    expect(orderRow()).not.toHaveTextContent("Select");
+    expect(orderRow()).not.toHaveTextContent("Open");
 
     await user.click(orderRow());
     expect(onOrderSelected).not.toHaveBeenCalled();
@@ -298,7 +305,7 @@ describe("F1-9 — the order rows' location states", () => {
       "Choose a location first.",
       "Choose a location at the top of the page.",
       "Loading stock…",
-      "Select",
+      "Open",
     ].filter((s) => s !== sentence)) {
       expect(orderRow()).not.toHaveTextContent(other);
     }
@@ -307,7 +314,7 @@ describe("F1-9 — the order rows' location states", () => {
   it("with a location, the list's state is not read: the rows read the stock state", () => {
     renderList({ locationList: { isLoading: true, loadFailed: false, count: 0 } });
     expect(orderRow()).toBeEnabled();
-    expect(orderRow()).toHaveTextContent("Select");
+    expect(orderRow()).toHaveTextContent("Open");
     expect(orderRow()).not.toHaveTextContent("Loading locations…");
   });
 });
@@ -324,6 +331,9 @@ describe("M3-3 (G1-10) — the selected order's banner REPLACES the list", () =>
     total: 12.5,
     builtAtLocationId: 1,
     builtCartCount: 1,
+    // F3 S1R-a FR2: the build's stamps (mechanical).
+    builtLinesByProduct: {},
+    builtFacts: null,
     storeName: "Advanced Research Pep",
   };
 
@@ -336,7 +346,7 @@ describe("M3-3 (G1-10) — the selected order's banner REPLACES the list", () =>
     expect(screen.getByText("Ada L")).toBeInTheDocument();
     // The total is not the packer's business here.
     expect(screen.queryByText("$12.50")).toBeNull();
-    expect(screen.queryByRole("button", { name: /Select/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Select|Open$/ })).toBeNull();
     expect(screen.queryByPlaceholderText("Search order number")).toBeNull();
     expect(screen.queryByTestId("to-pack-region")).toBeNull();
     // Behind the banner the queue is not read.
@@ -354,13 +364,13 @@ describe("M3-3 (G1-10) — the selected order's banner REPLACES the list", () =>
 });
 
 describe("M3-3 (G1-9, OC-3) — the list scrolls inside a bounded region", () => {
-  it("phone 55dvh, the desktop panel 40vh; the header, search and Show all sit above it", () => {
+  it("phone 55dvh, the desktop panel 40vh; the header, search and Find any order sit above it", () => {
     renderList();
     expect(region()).toHaveClass("max-h-[55dvh]", "md:max-h-[40vh]", "overflow-y-auto");
     expect(region()).toContainElement(orderRow());
     for (const above of [
       screen.getByPlaceholderText("Search order number"),
-      screen.getByRole("button", { name: "Show all orders" }),
+      screen.getByRole("button", { name: "Find any order" }),
       screen.getByText("1 to pack"),
     ]) {
       expect(region()).not.toContainElement(above);
@@ -374,7 +384,7 @@ describe("M3-3 — the header: the count and the server's definition", () => {
     queues["to-pack"] = listState({
       data: makeQueueListReply({
         orders: [ROW_9001, makeQueueRow({ id: "ord-2", orderNumber: "9002" })],
-        counts: { toPack: 7, partly: 0, older: 3 },
+        counts: { toPack: 7, partly: 0, older: 3, unknown: 0 },
       }),
     });
     renderList();
@@ -384,7 +394,7 @@ describe("M3-3 — the header: the count and the server's definition", () => {
 });
 
 describe("M3-3 — a row", () => {
-  it("number, store, lines and units, age, the untracked-line note and the customer, muted; no status word for Processing", () => {
+  it("number and customer (muted), then the store, 'N units' (orderedUnits) and the age; no status word for Processing", () => {
     jest.useFakeTimers({ now: new Date("2026-11-24T12:00:00.000Z") });
     queues["to-pack"] = listState({
       data: makeQueueListReply({
@@ -395,8 +405,10 @@ describe("M3-3 — a row", () => {
             store: { integrationId: "int-1", name: "Awake" },
             createdAt: "2026-11-24T09:00:00.000Z",
             lineCount: 3,
-            unitCount: 7,
-            undeductibleLineCount: 1,
+            // F3 S1R-a (plan F8 amendment 2): "N units" is the owner's
+            // orderedUnits, never unitCount (which double-counts a WPC parent).
+            unitCount: 9,
+            deduction: makeQueueDeduction({ orderedUnits: 7 }),
             customerName: "Ada L",
           }),
         ],
@@ -405,54 +417,65 @@ describe("M3-3 — a row", () => {
     renderList();
     const row = orderRow();
     expect(within(row).getByTitle("Awake")).toBeInTheDocument();
-    expect(row).toHaveTextContent("3 lines · 7 units");
-    expect(row).toHaveTextContent("3 h");
-    expect(row).toHaveTextContent("1 line not deducted here");
+    expect(row).toHaveTextContent("7 units");
+    expect(row).not.toHaveTextContent("9 units");
+    expect(row).not.toHaveTextContent(/lines?\b/);
+    expect(row).toHaveTextContent("3 h ago");
     expect(within(row).getByText("Ada L")).toHaveClass("text-muted-foreground");
     expect(row).not.toHaveTextContent("Processing");
     expect(row).toHaveClass("min-h-[44px]");
   });
 
-  it("the status word when it is not Processing (statusWord), and a plural untracked note", () => {
+  it("the status word when it is not Processing or Completed in Woo; an item not set up drops the units and shows the pill (FV-2)", () => {
     queues["to-pack"] = listState({
       data: makeQueueListReply({
         orders: [
-          makeQueueRow({ id: "a", orderNumber: "A1", nativeStatus: "out-delivery", undeductibleLineCount: 2 }),
-          makeQueueRow({ id: "b", orderNumber: "B1", nativeStatus: "completed", lineCount: 1, unitCount: 1 }),
+          makeQueueRow({
+            id: "a",
+            orderNumber: "A1",
+            nativeStatus: "out-delivery",
+            deduction: makeQueueDeduction({ orderedUnits: 4, untrackedLines: 2 }),
+          }),
+          makeQueueRow({ id: "b", orderNumber: "B1", nativeStatus: "completed", deduction: makeQueueDeduction({ orderedUnits: 1 }) }),
         ],
       }),
     });
     renderList();
     expect(orderRow("A1")).toHaveTextContent("Out for delivery");
-    expect(orderRow("A1")).toHaveTextContent("2 lines not deducted here");
-    expect(orderRow("B1")).toHaveTextContent("Completed in Woo");
-    expect(orderRow("B1")).toHaveTextContent("1 line · 1 unit");
-    expect(orderRow("B1")).not.toHaveTextContent("not deducted here");
+    expect(orderRow("A1")).toHaveTextContent("2 items not set up");
+    expect(orderRow("A1")).not.toHaveTextContent(/\bunits?\b/);
+    // F3 S1R-a (plan F8): on the main list "Completed in Woo" is not news.
+    expect(orderRow("B1")).not.toHaveTextContent("Completed in Woo");
+    expect(orderRow("B1")).toHaveTextContent("1 unit");
+    expect(orderRow("B1")).not.toHaveTextContent("not set up");
   });
 
-  it("the open in flight: its row reads 'Opening…', the others 'Select'", () => {
+  it("the open in flight: its row reads 'Opening…', the others 'Open'", () => {
     queues["to-pack"] = listState({
       data: makeQueueListReply({ orders: [ROW_9001, makeQueueRow({ id: "ord-2", orderNumber: "9002" })] }),
     });
     renderList({ opening: { orderId: "ord-2", orderNumber: "9002" } });
     expect(orderRow("9002")).toHaveTextContent("Opening…");
     expect(orderRow("9002")).toHaveAttribute("aria-busy", "true");
-    expect(orderRow("9001")).toHaveTextContent("Select");
+    expect(orderRow("9001")).toHaveTextContent("Open");
+    expect(orderRow("9001")).not.toHaveTextContent("Opening…");
   });
 });
 
-describe("M3-3 — formatAge (pure)", () => {
+describe("M3-3 — formatAge (pure; F3 S1R-a plan F8's forms)", () => {
   const NOW = new Date("2026-11-24T12:00:00.000Z");
   it.each<[string, string]>([
     ["2026-11-24T12:00:00.000Z", "just now"],
     ["2026-11-24T11:59:01.000Z", "just now"],
     ["2026-11-24T12:05:00.000Z", "just now"], // in the future: a clock skew
-    ["2026-11-24T11:59:00.000Z", "1 m"],
-    ["2026-11-24T11:01:00.000Z", "59 m"],
-    ["2026-11-24T11:00:00.000Z", "1 h"],
-    ["2026-11-23T12:00:01.000Z", "23 h"],
-    ["2026-11-23T12:00:00.000Z", "1 d"],
-    ["2026-11-17T12:00:00.000Z", "7 d"],
+    ["2026-11-24T11:59:00.000Z", "1 min ago"],
+    ["2026-11-24T11:01:00.000Z", "59 min ago"],
+    ["2026-11-24T11:00:00.000Z", "1 h ago"],
+    ["2026-11-23T12:00:01.000Z", "23 h ago"],
+    ["2026-11-23T12:00:00.000Z", "1 day ago"],
+    ["2026-11-22T12:00:01.000Z", "1 day ago"],
+    ["2026-11-22T12:00:00.000Z", "2 days ago"],
+    ["2026-11-17T12:00:00.000Z", "7 days ago"],
     ["not a date", ""],
   ])("%s -> %j", (createdAt, expected) => {
     expect(formatAge(createdAt, NOW)).toBe(expected);
@@ -477,33 +500,39 @@ describe("M3-3 — the folds", () => {
     queues["to-pack"] = listState({
       data: makeQueueListReply({
         orders: [ROW_9001, PARTLY_ROW, UNKNOWN_ROW],
-        counts: { toPack: 1, partly: 2, older: 4 },
+        counts: { toPack: 1, partly: 1, older: 4, unknown: 1 },
       }),
     });
   });
 
-  it("Partly deducted (N): collapsed, `aria-expanded` and `hidden`; open, its rows say what was taken and what can't be tracked", async () => {
+  it("Partly done (N): collapsed, `aria-expanded` and `hidden`, its definition showing; open, its row says what is still to pack", async () => {
     const user = userEvent.setup();
     renderList();
-    const toggle = screen.getByRole("button", { name: "Partly deducted (2)" });
+    const toggle = screen.getByRole("button", { name: "Partly done (1)" });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     const panel = document.getElementById(toggle.getAttribute("aria-controls")!)!;
     expect(panel).not.toBeVisible();
+    // F3 S1R-a (plan F8): the definition shows without expanding, between the
+    // fold's button and its region, outside the button's name.
+    expect(toggle.nextElementSibling).toHaveTextContent(FIXTURE_DEFINITIONS.partly);
+    expect(toggle.nextElementSibling).toBeVisible();
+    expect(toggle.nextElementSibling!.nextElementSibling).toBe(panel);
     expect(screen.queryByRole("button", { name: /#8001/ })).toBeNull();
     // The main list holds only the To pack rows.
-    expect(within(region()).getAllByRole("button", { name: /Select/ })).toHaveLength(1);
+    expect(within(region()).getAllByRole("button", { name: /Open$/ })).toHaveLength(1);
 
     await user.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(panel).toBeVisible();
-    expect(within(panel).getByText(FIXTURE_DEFINITIONS.partly)).toBeInTheDocument();
-    expect(orderRow("8001")).toHaveTextContent("2 of 5 units deducted here (bundle parts counted)");
-    expect(orderRow("8001")).toHaveTextContent("1 line can't be tracked here");
-    expect(orderRow("8002")).toHaveTextContent("Couldn't check what was deducted for this order");
-    expect(orderRow("8002")).not.toHaveTextContent("units deducted here");
+    // owed 3 (5 ordered, 2 taken) and one item not set up: the line names both,
+    // so the row has no pill of its own.
+    expect(orderRow("8001")).toHaveTextContent("Some taken out · 3 still to pack · 1 item not set up");
+    expect(within(orderRow("8001")).queryByTestId("to-pack-row-pill")).toBeNull();
+    // F3 S1R-a (spec §15.1): the unknown row is never in Partly done.
+    expect(within(panel).queryByRole("button", { name: /#8002/ })).toBeNull();
   });
 
-  it("[FR2 FD1-4] a Partly row with units deducted outside its lines says so after its 'N of M'; without them it does not", async () => {
+  it("[FR2 FD1-4, superseded by F3 S1R-a] a Partly row with units taken out outside its lines: its line is the owed line, and no list row says 'taken out' elsewhere", async () => {
     const user = userEvent.setup();
     const ELSEWHERE_ROW = makeQueueRow({
       id: "p-2",
@@ -512,24 +541,42 @@ describe("M3-3 — the folds", () => {
       deduction: makeQueueDeduction({ state: "partly", reasons: ["owed"], orderedUnits: 3, takenUnits: 0, elsewhereUnits: 2 }),
     });
     queues["to-pack"] = listState({
-      data: makeQueueListReply({ orders: [ROW_9001, PARTLY_ROW, ELSEWHERE_ROW], counts: { toPack: 1, partly: 2, older: 0 } }),
+      data: makeQueueListReply({ orders: [ROW_9001, PARTLY_ROW, ELSEWHERE_ROW], counts: { toPack: 1, partly: 2, older: 0, unknown: 0 } }),
     });
     renderList();
-    await user.click(screen.getByRole("button", { name: "Partly deducted (2)" }));
-    expect(
-      within(orderRow("8003")).getByText(
-        "0 of 3 units deducted here (bundle parts counted) · some deducted outside its lines"
-      )
-    ).toBeInTheDocument();
-    // Control: elsewhereUnits 0 keeps the line as it was.
-    expect(within(orderRow("8001")).getByText("2 of 5 units deducted here (bundle parts counted)")).toBeInTheDocument();
-    expect(orderRow("8001")).not.toHaveTextContent("deducted outside its lines");
+    await user.click(screen.getByRole("button", { name: "Partly done (2)" }));
+    expect(within(orderRow("8003")).getByText("Some taken out · 3 still to pack")).toBeInTheDocument();
+    // Spec §15.2: NO "Already taken out" pill on list rows; the band says it once the order is open.
+    expect(orderRow("8003")).not.toHaveTextContent(/already taken out|outside its lines/i);
+    expect(within(orderRow("8003")).queryByTestId("to-pack-row-pill")).toBeNull();
   });
 
-  it("Older than 7 days (N): its read is enabled on the FIRST expand only, and stays enabled", async () => {
+  it("Couldn't check (N): its own fold, before Partly done, its count in a warning tone and its definition showing", async () => {
     const user = userEvent.setup();
     renderList();
-    const toggle = screen.getByRole("button", { name: "Older than 7 days (4)" });
+    const toggle = screen.getByRole("button", { name: "Couldn't check (1)" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    // FR1 OC-6: the cart's amber, not the bare text-warning-foreground (near-black in light mode).
+    expect(screen.getByTestId("unknown-fold-count")).toHaveClass("text-amber-700", "dark:text-amber-400");
+    expect(screen.getByTestId("unknown-fold-count")).not.toHaveClass("text-warning-foreground");
+    expect(screen.getByTestId("unknown-fold-count")).toHaveTextContent("(1)");
+    expect(toggle.nextElementSibling).toHaveTextContent(FIXTURE_DEFINITIONS.unknown);
+    expect(toggle.nextElementSibling).toBeVisible();
+    const partly = screen.getByRole("button", { name: "Partly done (1)" });
+    expect(toggle.compareDocumentPosition(partly) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    await user.click(toggle);
+    const panel = document.getElementById(toggle.getAttribute("aria-controls")!)!;
+    expect(panel).toBeVisible();
+    // An unknown row: store · age, the pill, and no row line.
+    expect(orderRow("8002")).toHaveTextContent("Couldn't check");
+    expect(orderRow("8002")).not.toHaveTextContent(/Some taken out|still to pack|\bunits?\b/);
+  });
+
+  it("Older than a week (N): its read is enabled on the FIRST expand only, and stays enabled", async () => {
+    const user = userEvent.setup();
+    renderList();
+    const toggle = screen.getByRole("button", { name: "Older than a week (4)" });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(queueCalls.filter((c) => c.view === "older").every((c) => !c.enabled)).toBe(true);
 
@@ -540,7 +587,7 @@ describe("M3-3 — the folds", () => {
     expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(queueCalls.filter((c) => c.view === "older").at(-1)!.enabled).toBe(true);
     expect(orderRow("7001")).toBeInTheDocument();
-    expect(screen.getByText(FIXTURE_DEFINITIONS.older)).toBeInTheDocument();
+    expect(screen.getByText(FIXTURE_DEFINITIONS.older)).toBeVisible();
 
     await user.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "false");
@@ -551,7 +598,7 @@ describe("M3-3 — the folds", () => {
     const user = userEvent.setup();
     queues.older = listState({ data: makeQueueListReply({ orders: [] }) });
     renderList();
-    await user.click(screen.getByRole("button", { name: "Older than 7 days (4)" }));
+    await user.click(screen.getByRole("button", { name: "Older than a week (4)" }));
     expect(screen.getByText("Nothing older to pack")).toBeVisible();
   });
 });
@@ -564,11 +611,11 @@ describe("M3-3 — the states", () => {
     expect(screen.queryByText(/Nothing to pack/)).toBeNull();
   });
 
-  it("empty: 'Nothing to pack in the last 7 days', with Show all above", () => {
-    queues["to-pack"] = listState({ data: makeQueueListReply({ orders: [], counts: { toPack: 0, partly: 0, older: 0 } }) });
+  it("empty: 'Nothing to pack from the last 7 days' (§15.2), with Find any order above", () => {
+    queues["to-pack"] = listState({ data: makeQueueListReply({ orders: [], counts: { toPack: 0, partly: 0, older: 0, unknown: 0 } }) });
     renderList();
-    expect(screen.getByText("Nothing to pack in the last 7 days")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Show all orders" })).toBeInTheDocument();
+    expect(screen.getByText("Nothing to pack from the last 7 days")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Find any order" })).toBeInTheDocument();
     expect(screen.getByText("0 to pack")).toBeInTheDocument();
   });
 
@@ -653,10 +700,10 @@ describe("F3 S1 FR1 (CR1-6) — a read with nothing to show is never a blank reg
 
   it("the Older fold, opened while offline: waiting, not blank", async () => {
     const user = userEvent.setup();
-    queues["to-pack"] = listState({ data: makeQueueListReply({ orders: [ROW_9001], counts: { toPack: 1, partly: 0, older: 2 } }) });
+    queues["to-pack"] = listState({ data: makeQueueListReply({ orders: [ROW_9001], counts: { toPack: 1, partly: 0, older: 2, unknown: 0 } }) });
     queues.older = listState({ isPending: true, fetchStatus: "paused" });
     renderList();
-    await user.click(screen.getByRole("button", { name: "Older than 7 days (2)" }));
+    await user.click(screen.getByRole("button", { name: "Older than a week (2)" }));
     expect(screen.getByText("Waiting for a connection…")).toBeVisible();
   });
 
@@ -664,7 +711,7 @@ describe("F3 S1 FR1 (CR1-6) — a read with nothing to show is never a blank reg
     const user = userEvent.setup();
     allQueue = allStateOf({ isPending: true, fetchStatus: "paused" });
     renderList();
-    await user.click(screen.getByRole("button", { name: "Show all orders" }));
+    await user.click(screen.getByRole("button", { name: "Find any order" }));
     expect(within(region()).getByText("Waiting for a connection…")).toBeInTheDocument();
   });
 
@@ -672,7 +719,7 @@ describe("F3 S1 FR1 (CR1-6) — a read with nothing to show is never a blank reg
     const user = userEvent.setup();
     allQueue = allStateOf({ isPending: true, isFetching: true, isLoading: true });
     renderList();
-    await user.click(screen.getByRole("button", { name: "Show all orders" }));
+    await user.click(screen.getByRole("button", { name: "Find any order" }));
     expect(region().querySelectorAll(".animate-pulse").length).toBeGreaterThan(0);
   });
 });
@@ -707,15 +754,15 @@ describe("F3 S1 FR1 (OC-5) — the session ended (a 401 or 403 on the list read)
 
   it("Show all and the Older fold say it the same way", async () => {
     const user = userEvent.setup();
-    queues["to-pack"] = listState({ data: makeQueueListReply({ orders: [ROW_9001], counts: { toPack: 1, partly: 0, older: 1 } }) });
+    queues["to-pack"] = listState({ data: makeQueueListReply({ orders: [ROW_9001], counts: { toPack: 1, partly: 0, older: 1, unknown: 0 } }) });
     queues.older = listState({ isError: true, sessionEnded: true });
     renderList();
-    await user.click(screen.getByRole("button", { name: "Older than 7 days (1)" }));
+    await user.click(screen.getByRole("button", { name: "Older than a week (1)" }));
     expect(screen.getByText(SESSION_ENDED)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Retry loading the queue" })).toBeNull();
 
     allQueue = allStateOf({ isError: true, sessionEnded: true });
-    await user.click(screen.getByRole("button", { name: "Show all orders" }));
+    await user.click(screen.getByRole("button", { name: "Find any order" }));
     expect(within(region()).getByText(SESSION_ENDED)).toBeInTheDocument();
   });
 
@@ -750,7 +797,7 @@ describe("M3-3 (G2s-9) — the search", () => {
     queues["to-pack"] = listState({
       data: makeQueueListReply({
         orders: [ROW_9001, makeQueueRow({ id: "ord-2", orderNumber: "9002" }), PARTLY_ROW],
-        counts: { toPack: 2, partly: 1, older: 0 },
+        counts: { toPack: 2, partly: 1, older: 0, unknown: 0 },
       }),
     });
   });
@@ -771,7 +818,7 @@ describe("M3-3 (G2s-9) — the search", () => {
 
   it("a hit inside Partly auto-expands it", () => {
     renderList();
-    const toggle = screen.getByRole("button", { name: "Partly deducted (1)" });
+    const toggle = screen.getByRole("button", { name: "Partly done (1)" });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     typeSearch("8001");
     expect(toggle).toHaveAttribute("aria-expanded", "true");
@@ -790,7 +837,7 @@ describe("M3-3 (G2s-9) — the search", () => {
     typeSearch("5555");
     expect(allCalls.at(-1)).toEqual({ search: "5555", enabled: true });
     expect(screen.getByText("Found in all orders")).toBeInTheDocument();
-    expect(orderRow("5555")).toHaveTextContent("Deducted");
+    expect(orderRow("5555")).toHaveTextContent("Done");
     expect(orderRow("5555")).toHaveTextContent("Completed in Woo");
   });
 
@@ -811,8 +858,8 @@ describe("M3-3 (G2s-9) — the search", () => {
   });
 });
 
-describe("M3-3 — Show all", () => {
-  it("toggles 'Show all orders' <-> 'Back to To pack', and shows each row's status word and deduction word", async () => {
+describe("M3-3 — Show all (F3 S1R-a: Find any order)", () => {
+  it("toggles 'Find any order' <-> 'Back to To pack', and shows each row's status word and ONE answer word", async () => {
     const user = userEvent.setup();
     allQueue = allStateOf({
       data: pagesOf(
@@ -829,21 +876,26 @@ describe("M3-3 — Show all", () => {
       ),
     });
     renderList();
-    await user.click(screen.getByRole("button", { name: "Show all orders" }));
+    await user.click(screen.getByRole("button", { name: "Find any order" }));
     expect(allCalls.at(-1)).toEqual({ search: "", enabled: true });
     expect(screen.getByRole("button", { name: "Back to To pack" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /#9001/ })).toBeNull();
 
-    expect(orderRow("A1")).toHaveTextContent("Deducted");
+    expect(orderRow("A1")).toHaveTextContent("Done");
     expect(orderRow("A1")).toHaveTextContent("Processing");
-    expect(orderRow("B1")).toHaveTextContent("Partly deducted");
-    expect(orderRow("C1")).toHaveTextContent("Not deducted (before order linking)");
-    expect(orderRow("D1")).toHaveTextContent("Not deducted");
+    expect(orderRow("B1")).toHaveTextContent("Partly done");
+    expect(orderRow("C1")).toHaveTextContent("Nothing taken out (before order linking)");
+    expect(orderRow("D1")).toHaveTextContent("Nothing taken out");
     expect(orderRow("D1")).not.toHaveTextContent("before order linking");
     expect(orderRow("E1")).toHaveTextContent("Couldn't check");
-    // not-eligible: the status word only.
+    // not-eligible: the answer word comes from the status gate (refunded is
+    // cancelled). [FR1 OC-4, REVERSED] the status word shows unless it would
+    // REPEAT the answer word: "Refunded" is news beside "Cancelled" (it was
+    // hidden before FR1).
+    expect(orderRow("F1")).toHaveTextContent("Cancelled");
     expect(orderRow("F1")).toHaveTextContent("Refunded");
-    expect(orderRow("F1")).not.toHaveTextContent(/Deducted|Not deducted|Partly deducted|Couldn't check/);
+    expect(orderRow("F1").textContent!.match(/Cancelled/g)).toHaveLength(1);
+    expect(orderRow("F1")).not.toHaveTextContent(/Done|Nothing taken out|Partly done|Couldn't check/);
     // Every row opens; the gates apply at the cart.
     expect(orderRow("F1")).toBeEnabled();
 
@@ -858,7 +910,7 @@ describe("M3-3 — Show all", () => {
       hasNextPage: true,
     });
     renderList();
-    await user.click(screen.getByRole("button", { name: "Show all orders" }));
+    await user.click(screen.getByRole("button", { name: "Find any order" }));
     await user.click(screen.getByRole("button", { name: "Load more" }));
     expect(allQueue.fetchNextPage).toHaveBeenCalledTimes(1);
   });

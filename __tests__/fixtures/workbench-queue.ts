@@ -9,6 +9,11 @@
  * the type gains or loses fails `tsc` here until the allowlist says so. The
  * route suite compares each reply's key set to them in all four modes.
  *
+ * F3 S1R-a (plan F6, REV 2.1 FV-1): the seam gains `deduction.owedUnits`,
+ * `counts.unknown` and `definitions.unknown`, required on the types. The S1
+ * shape an old server sends (rollback skew) is built by `makeS1ListReply`
+ * alone, through one documented cast.
+ *
  * Not a test suite (the root jest config ignores `__tests__/fixtures/`).
  */
 
@@ -23,13 +28,23 @@ import type {
 
 export const FIXTURE_GENERATED_AT = "2026-11-24T12:00:00.000Z";
 
-/** The plan's exact definition strings (M1-5). */
+/** The spec's exact definition strings (F3 S1R-a: §15.2, approved), typed out again, not imported. */
 export const FIXTURE_DEFINITIONS: QueueListReply["definitions"] = {
+  toPack: "Paid orders from the last 7 days. No stock taken out in this app is linked to them yet.",
+  partly:
+    "Paid orders from the last 90 days with some stock taken out and linked to them, but not all, or with an item that isn't set up, so the app can't tell if they're finished.",
+  older: "Paid orders from 8 to 90 days ago. No stock taken out in this app is linked to them yet.",
+  unknown:
+    "The app couldn't work out what was taken out for these orders. Check each one before packing, and tell an admin.",
+};
+
+/** What an S1 server (`828b2fa`) sends as `definitions`: three keys, its own words. */
+const S1_DEFINITIONS = {
   toPack: "Paid orders from the last 7 days with no deduction linked to them in this app.",
   partly:
     "Orders from the last 90 days where some lines have a deduction linked here and some do not, or a line can't be tracked here.",
   older: "Paid orders from 8 to 90 days ago with no deduction linked to them in this app.",
-};
+} as const;
 
 // ---------------------------------------------------------------------------
 // Key allowlists, exhaustive against the seam types at compile time
@@ -71,6 +86,7 @@ export const QUEUE_DEDUCTION_KEYS = exactKeys<QueueRow["deduction"]>()([
   "reasons",
   "orderedUnits",
   "takenUnits",
+  "owedUnits",
   "elsewhereUnits",
   "untrackedLines",
 ] as const);
@@ -89,12 +105,14 @@ export const QUEUE_COUNTS_KEYS = exactKeys<NonNullable<QueueListReply["counts"]>
   "toPack",
   "partly",
   "older",
+  "unknown",
 ] as const);
 
 export const QUEUE_DEFINITIONS_KEYS = exactKeys<QueueListReply["definitions"]>()([
   "toPack",
   "partly",
   "older",
+  "unknown",
 ] as const);
 
 export const QUEUE_ALL_REPLY_KEYS = exactKeys<QueueAllReply>()([
@@ -121,18 +139,39 @@ export const QUEUE_ORDER_ROW_KEYS = exactKeys<QueueOrderReply["order"]>()([
 // Builders
 // ---------------------------------------------------------------------------
 
+/**
+ * F3 S1R-a: unless a case names it, `owedUnits` follows the state by the
+ * owner's rule (plan F1): null for unknown, 0 for full, every ordered unit for
+ * none, and for partly what is left after `takenUnits` (at least 1 while
+ * `owed` is a reason, 0 when it is not). A case that cares names its figure.
+ */
+function defaultOwed(d: Omit<OrderDeduction, "elsewhereByProduct" | "owedUnits">): number | null {
+  switch (d.state) {
+    case "unknown":
+      return null;
+    case "full":
+      return 0;
+    case "none":
+      return d.orderedUnits;
+    case "partly":
+      return d.reasons.includes("owed") ? Math.max(1, d.orderedUnits - (d.takenUnits ?? 0)) : 0;
+  }
+}
+
 export function makeQueueDeduction(
   overrides: Partial<Omit<OrderDeduction, "elsewhereByProduct">> = {},
 ): Omit<OrderDeduction, "elsewhereByProduct"> {
-  return {
-    state: "none",
+  const { owedUnits, ...rest } = overrides;
+  const base = {
+    state: "none" as const,
     reasons: [],
     orderedUnits: 2,
     takenUnits: 0,
     elsewhereUnits: 0,
     untrackedLines: 0,
-    ...overrides,
+    ...rest,
   };
+  return { ...base, owedUnits: owedUnits !== undefined ? owedUnits : defaultOwed(base) };
 }
 
 export function makeQueueRow(overrides: Partial<QueueRow> = {}): QueueRow {
@@ -159,7 +198,12 @@ export function makeQueueListReply(overrides: Partial<QueueListReply> = {}): Que
   return {
     scope: "ok",
     generatedAt: FIXTURE_GENERATED_AT,
-    counts: { toPack: orders.filter((o) => o.bucket === "to-pack").length, partly: 0, older: 0 },
+    counts: {
+      toPack: orders.filter((o) => o.bucket === "to-pack").length,
+      partly: 0,
+      older: 0,
+      unknown: orders.filter((o) => o.bucket === "unknown").length,
+    },
     countsAreLowerBounds: false,
     definitions: { ...FIXTURE_DEFINITIONS },
     truncated: false,
@@ -171,6 +215,31 @@ export function makeQueueListReply(overrides: Partial<QueueListReply> = {}): Que
 /** The `no-memberships` list reply: counts null, no orders (G1-4). */
 export function makeNoMembershipsListReply(): QueueListReply {
   return makeQueueListReply({ scope: "no-memberships", counts: null, orders: [] });
+}
+
+/**
+ * F3 S1R-a (plan F6, skew (b)): the list reply an S1 server (`828b2fa`) sends,
+ * for the client's rollback pins. Built from `makeQueueListReply(overrides)`,
+ * then made S1-shaped: no `counts.unknown` (S1 counted those rows in
+ * `partly`, so `counts.partly` gains them), no `definitions.unknown` (and
+ * S1's own three definitions), and no `deduction.owedUnits` on any row.
+ *
+ * THE ONE DOCUMENTED CAST (FV-1): the seam types require all three keys,
+ * because this server always sends them; the S1 shape lacks them, so it is
+ * typed as the reply it stands in for, and a reader must narrow at runtime.
+ */
+export function makeS1ListReply(overrides: Partial<QueueListReply> = {}): QueueListReply {
+  const reply = makeQueueListReply(overrides);
+  const orders = reply.orders.map((row) => {
+    const deduction: Partial<QueueRow["deduction"]> = { ...row.deduction };
+    delete deduction.owedUnits;
+    return { ...row, deduction };
+  });
+  const counts =
+    reply.counts === null
+      ? null
+      : { toPack: reply.counts.toPack, partly: reply.counts.partly + reply.counts.unknown, older: reply.counts.older };
+  return { ...reply, counts, definitions: { ...S1_DEFINITIONS }, orders } as unknown as QueueListReply;
 }
 
 export function makeQueueAllRow(

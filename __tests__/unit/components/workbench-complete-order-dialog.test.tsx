@@ -53,7 +53,7 @@ import type { ProductWithQuantity } from "@/types/product";
 // Contract copy (T6) — asserted verbatim, per class
 // ---------------------------------------------------------------------------
 
-const COPY_UNMAPPED = "ships unmapped — not deducted";
+const COPY_UNMAPPED = "isn't set up in this app, so its stock won't go down. Pack it as normal and tell an admin.";
 const COPY_UNAVAILABLE = "mapped but unavailable — not deducted";
 const COPY_BUNDLE = "bundle — fulfill via Order Details";
 

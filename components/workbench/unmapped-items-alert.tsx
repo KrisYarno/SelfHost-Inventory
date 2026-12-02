@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import Link from "next/link";
 import { useSession } from "next-auth/react";
 import { Button } from "@/components/ui/button";
 import { ProductMapDialog } from "@/components/products/product-map-dialog";
@@ -18,7 +19,6 @@ import {
   SKIPPED_LINE_CLASSES,
   SKIPPED_LINE_COPY,
   SKIPPED_LINE_LABEL,
-  SKIPPED_LINE_NOUN,
   classifySkippedLine,
   type SkippedLineClass,
 } from "@/lib/workbench/skipped-lines";
@@ -35,7 +35,33 @@ import {
 // It stays a NOTICE, not a gate: acknowledgement is the dialog's job (that is
 // where the irreversible deduction happens). Here the operator gets the truth
 // per class and, where it is actually actionable, the inline Map affordance.
+//
+// Facelift F3 S1R-a (spec §15.2, §15.4; plan A6, F9): plain words. The header
+// says how many items won't come out of stock; an item not set up and an item
+// linked to nothing each read as one sentence, "[name] ×[qty] " plus the
+// class's tail. The Map button stays on `unmapped` only, relabelled "Set up";
+// a link with no product is never offered it (mapping cannot fix a link that
+// exists, BV-2): an admin gets the product-mappings screen instead, a member
+// no control. The other classes keep their layout and copy until S3.
 // ---------------------------------------------------------------------------
+
+/**
+ * VERBATIM (plan F9): the header, by the count of NON-bundle items listed (F3
+ * S1R-a FR1, OC-7: a bundle does come out of stock, from Order Details, so it
+ * is never counted here). With none, there is no header sentence, and the
+ * header shows the Bundles group label instead (FR2, FD1-1).
+ */
+function headerSentence(count: number): string | null {
+  if (count === 0) return null;
+  return `${count} ${count === 1 ? "item" : "items"} won't come out of stock:`;
+}
+
+/** The classes worded as one sentence (plan F9): "[name] ×[qty] " plus the tail. */
+const SENTENCE_CLASSES: ReadonlySet<SkippedLineClass> = new Set<SkippedLineClass>(["unmapped", "link-without-product"]);
+
+/** VERBATIM (plan A6): an admin's way to a link with no product. */
+const REMOVE_LINK_LABEL = "Remove the link, then set it up";
+const PRODUCT_MAPPINGS_HREF = "/admin/product-mappings";
 
 interface UnmappedItemsAlertProps {
   items: Array<{
@@ -110,6 +136,14 @@ export function UnmappedItemsAlert({
 
   if (items.length === 0) return null;
 
+  // OC-7: the header counts what won't come out of stock: every line but the
+  // bundles. FR2 (FD1-1): with only bundles it says "Bundles (N)", visibly, so
+  // a collapsed header (the phone's sheet always starts collapsed) is never
+  // wordless.
+  const bundleLines = grouped.find((group) => group.lineClass === "bundle")?.lines.length ?? 0;
+  const header =
+    headerSentence(items.length - bundleLines) ?? `${SKIPPED_LINE_LABEL.bundle} (${bundleLines})`;
+
   const handleMapClick = (item: MapDialogItem) => {
     // P2: only allow mapping when we actually have an external reference,
     // otherwise the POST would create a broken ProductLink with empty ids.
@@ -134,9 +168,11 @@ export function UnmappedItemsAlert({
           "border border-amber-500/30 bg-amber-500/10"
         )}
       >
-        {/* Header — one clause per class that is actually present. A bundle is
-            never counted as "unmapped": it IS mapped, it just ships from the
-            Order Details sheet. */}
+        {/* Header — F3 S1R-a (plan F9): how many items won't come out of
+            stock; the groups below say why, per class, so a bundle is still
+            never called "not set up". FR1 (OC-7): bundles are not counted.
+            FR2 (FD1-1): with only bundles, the header SHOWS the Bundles group
+            label, so its text names the toggle (no aria-label). */}
         <button
           data-testid="skipped-lines-header"
           onClick={() => setIsExpanded(!isExpanded)}
@@ -148,13 +184,7 @@ export function UnmappedItemsAlert({
           <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" />
             <span className="font-medium text-amber-700 dark:text-amber-400">
-              {grouped
-                .map(({ lineClass, lines }) => {
-                  const [singular, plural] = SKIPPED_LINE_NOUN[lineClass];
-                  return `${lines.length} ${lines.length === 1 ? singular : plural}`;
-                })
-                .join(" + ")}
-              {" will not be deducted"}
+              {header}
             </span>
           </div>
           <ChevronDown
@@ -191,16 +221,34 @@ export function UnmappedItemsAlert({
                       )}
                     >
                       <div className="min-w-0 flex-1">
-                        <p className="text-sm font-medium truncate text-foreground">
-                          {item.name}
-                        </p>
-                        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                          {item.sku && <span>SKU: {item.sku}</span>}
-                          <span>Qty: {item.quantity}</span>
-                          <span className="italic">
-                            {SKIPPED_LINE_COPY[lineClass]}
-                          </span>
-                        </div>
+                        {SENTENCE_CLASSES.has(lineClass) ? (
+                          <>
+                            {/* F3 S1R-a (plan F9): one sentence, "[name] ×[qty] " plus the tail. */}
+                            <p
+                              className="text-sm text-foreground"
+                              data-testid="skipped-line-sentence"
+                            >
+                              <span className="font-medium">{`${item.name} ×${item.quantity}`}</span>{" "}
+                              <span>{SKIPPED_LINE_COPY[lineClass]}</span>
+                            </p>
+                            {item.sku && (
+                              <p className="text-xs text-muted-foreground">SKU: {item.sku}</p>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            <p className="text-sm font-medium truncate text-foreground">
+                              {item.name}
+                            </p>
+                            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                              {item.sku && <span>SKU: {item.sku}</span>}
+                              <span>Qty: {item.quantity}</span>
+                              <span className="italic">
+                                {SKIPPED_LINE_COPY[lineClass]}
+                              </span>
+                            </div>
+                          </>
+                        )}
                         {/* A line with no store product ("" / "0", e.g. typed by
                             hand in the store) has nothing to map: the hint, for
                             everyone (information, not an admin action). It sits
@@ -218,13 +266,14 @@ export function UnmappedItemsAlert({
                           )}
                       </div>
 
-                      {/* Admin-only Map button. It opens the same dialog for
-                          the same lines it always worked for, and is not
-                          rendered where handleMapClick would refuse to act (no
-                          external reference), because offering an inert button
-                          next to copy that says the line IS mapped is the
-                          divergence this pass exists to close. A line with no
-                          store product gets the hint above instead. */}
+                      {/* Admin-only Map button, "Set up" since F3 S1R-a. It
+                          opens the same dialog for the same lines it always
+                          worked for, and is not rendered where handleMapClick
+                          would refuse to act (no external reference), because
+                          offering an inert button next to copy that says the
+                          line IS mapped is the divergence this pass exists to
+                          close. A line with no store product gets the hint
+                          above instead. Never on `link-without-product` (BV-2). */}
                       {lineClass === "unmapped" &&
                         isCatalogProductId(item.externalProductId) &&
                         isAdmin &&
@@ -239,9 +288,27 @@ export function UnmappedItemsAlert({
                             }}
                           >
                             <Link2 className="h-3 w-3 mr-1" />
-                            Map
+                            Set up
                           </Button>
                         )}
+
+                      {/* F3 S1R-a (plan A6): a link with no product. An admin
+                          goes to the product-mappings screen to remove the
+                          link; a member gets no control (the sentence already
+                          says to tell an admin). FR1 (OC-9): in a new tab, so
+                          the cart on this page survives. */}
+                      {lineClass === "link-without-product" && isAdmin && (
+                        <Button
+                          asChild
+                          variant="outline"
+                          size="sm"
+                          className="shrink-0 h-auto min-h-7 whitespace-normal text-xs border-amber-500/40 hover:border-amber-500/60"
+                        >
+                          <Link href={PRODUCT_MAPPINGS_HREF} target="_blank" rel="noopener noreferrer">
+                            {REMOVE_LINK_LABEL}
+                          </Link>
+                        </Button>
+                      )}
                     </li>
                   ))}
                 </ul>

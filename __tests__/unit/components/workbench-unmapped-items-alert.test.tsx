@@ -15,6 +15,17 @@
 //
 // The Map button's semantics are UNCHANGED (admin + a real external reference);
 // the alert simply stops rendering it where the handler already refused to act.
+//
+// F3 S1R-a (spec §15.2, §15.4; plan A6, F4, F9): the header counts the items
+// that won't come out of stock; an item not set up and an item linked to
+// nothing read as one sentence, "[name] ×[qty] " plus the tail; the Map button
+// is "Set up", on `unmapped` only; a link with no product gets an admin link
+// to the product-mappings screen, and a member no control.
+//
+// F3 S1R-a FR1: the header counts NON-bundle items only (OC-7: a bundle does
+// come out of stock, from Order Details); with only bundles there is no header
+// sentence and the Bundles group label stands. The admin's link opens in a new
+// tab, so the cart survives (OC-9).
 
 import * as React from "react";
 import { render, screen, within } from "@testing-library/react";
@@ -149,41 +160,81 @@ describe("per-class copy", () => {
 });
 
 // ---------------------------------------------------------------------------
-// The header: bundles are NOT called unmapped
+// The header (F3 S1R-a, plan F9): how many items won't come out of stock; the
+// groups under it say why, per class, so a bundle is still never called "not
+// set up"
 // ---------------------------------------------------------------------------
 
 describe("header summary", () => {
-  it("never calls a bundle unmapped", () => {
+  it("[FR2 FD1-1, REVERSED] only bundle lines: the header SHOWS 'Bundles (N)', no sentence, no aria-label", () => {
+    // Before FR1 the header read "1 item won't come out of stock:" here: a
+    // bundle does come out of stock (from Order Details), so it is not counted
+    // (OC-7). FR1 left the header wordless, named only by an aria-label
+    // (pinned here as an empty text); FD1-1: a collapsed header (the phone's
+    // sheet always starts collapsed) said nothing on screen.
     renderAlert([BUNDLE]);
 
     const header = screen.getByTestId("skipped-lines-header");
-    expect(header).toHaveTextContent(/bundle/i);
-    expect(header).not.toHaveTextContent(/unmapped/i);
+    expect(header).toHaveTextContent(/^Bundles \(1\)$/);
+    expect(header).not.toHaveTextContent(/won't come out of stock|unmapped|not set up/i);
+    expect(header).not.toHaveAttribute("aria-label");
+    expect(header).toHaveAccessibleName("Bundles (1)");
+    expect(within(screen.getByTestId("skipped-group-bundle")).getByText("Bundles (1)")).toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent(/won't come out of stock/);
   });
 
-  it("never calls a mapped-but-unavailable line unmapped", () => {
+  it("[FR2 FD1-1, REVERSED] several bundle lines, collapsed: 'Bundles (2)' visible on the header, and the header still opens the group", async () => {
+    const user = userEvent.setup();
+    renderAlert([BUNDLE, { ...BUNDLE, name: "Second Kit" }], { defaultExpanded: false });
+
+    const header = screen.getByTestId("skipped-lines-header");
+    expect(screen.queryByTestId("skipped-group-bundle")).toBeNull();
+    expect(header).toHaveTextContent(/^Bundles \(2\)$/);
+    expect(header).not.toHaveAttribute("aria-label");
+    expect(header).toHaveAccessibleName("Bundles (2)");
+    await user.click(header);
+    expect(within(screen.getByTestId("skipped-group-bundle")).getByText("Bundles (2)")).toBeInTheDocument();
+    // And closes it again.
+    await user.click(header);
+    expect(screen.queryByTestId("skipped-group-bundle")).toBeNull();
+  });
+
+  it("[FR1 OC-7] a bundle beside other lines: the header counts the others only", () => {
+    renderAlert([UNMAPPED, BUNDLE, { ...BUNDLE, name: "Second Kit" }], { defaultExpanded: true });
+
+    const header = screen.getByTestId("skipped-lines-header");
+    expect(header).toHaveTextContent(/^1 item won't come out of stock:$/);
+    // The sentence names it; no aria-label overrides it.
+    expect(header).not.toHaveAttribute("aria-label");
+    expect(within(screen.getByTestId("skipped-group-bundle")).getByText("Bundles (2)")).toBeInTheDocument();
+  });
+
+  it("never calls a mapped-but-unavailable line unmapped or not set up", () => {
     renderAlert([UNAVAILABLE]);
 
     const header = screen.getByTestId("skipped-lines-header");
-    expect(header).not.toHaveTextContent(/unmapped/i);
-    expect(header).toHaveTextContent(new RegExp(SKIPPED_LINE_LABEL.unavailable, "i"));
+    expect(header).toHaveTextContent(/^1 item won't come out of stock:$/);
+    expect(header).not.toHaveTextContent(/unmapped|not set up/i);
+    expect(
+      within(screen.getByTestId("skipped-group-unavailable")).getByText(`${SKIPPED_LINE_LABEL.unavailable} (1)`),
+    ).toBeInTheDocument();
   });
 
-  it("counts each class separately when all three are present", () => {
-    renderAlert([UNMAPPED, UNMAPPED, UNAVAILABLE, BUNDLE]);
+  it("counts every non-bundle item once in the header, and each class in its own group", () => {
+    renderAlert([UNMAPPED, UNMAPPED, UNAVAILABLE, BUNDLE], { defaultExpanded: true });
 
     const header = screen.getByTestId("skipped-lines-header");
-    expect(header).toHaveTextContent(/2 unmapped/i);
-    expect(header).toHaveTextContent(new RegExp(`1 ${SKIPPED_LINE_LABEL.unavailable}`, "i"));
-    expect(header).toHaveTextContent(/1 bundle/i);
+    // FR1 OC-7: 3, not 4 (the bundle is not counted).
+    expect(header).toHaveTextContent(/^3 items won't come out of stock:$/);
+    expect(within(screen.getByTestId("skipped-group-unmapped")).getByText("Not set up (2)")).toBeInTheDocument();
+    expect(within(screen.getByTestId("skipped-group-unavailable")).getByText("Mapped but unavailable (1)")).toBeInTheDocument();
+    expect(within(screen.getByTestId("skipped-group-bundle")).getByText("Bundles (1)")).toBeInTheDocument();
   });
 
-  it("says the lines will not be deducted", () => {
+  it("says the items won't come out of stock (plan F9, verbatim)", () => {
     renderAlert([UNMAPPED]);
 
-    expect(screen.getByTestId("skipped-lines-header")).toHaveTextContent(
-      /not be deducted/i,
-    );
+    expect(screen.getByTestId("skipped-lines-header")).toHaveTextContent(/^1 item won't come out of stock:$/);
   });
 
   it("renders nothing at all for an empty list", () => {
@@ -196,31 +247,32 @@ describe("header summary", () => {
 // Map button — semantics unchanged, rendered only where it can act
 // ---------------------------------------------------------------------------
 
-describe("the Map button", () => {
-  it("offers Map on a truly-unmapped line for an admin", () => {
+describe("the Map button (F3 S1R-a: labelled \"Set up\")", () => {
+  it("offers Set up on a truly-unmapped line for an admin", () => {
     renderAlert([UNMAPPED]);
-    expect(screen.getByRole("button", { name: /^map$/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Set up" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^map$/i })).not.toBeInTheDocument();
   });
 
   it("never offers Map on a bundle (it is already mapped)", () => {
     renderAlert([BUNDLE]);
-    expect(screen.queryByRole("button", { name: /^map$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^(map|set up)$/i })).not.toBeInTheDocument();
   });
 
   it("never offers Map on a mapped-but-unavailable line (nothing to map)", () => {
     renderAlert([UNAVAILABLE]);
-    expect(screen.queryByRole("button", { name: /^map$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^(map|set up)$/i })).not.toBeInTheDocument();
   });
 
   it("never offers Map to a non-admin", () => {
     (useSession as jest.Mock).mockReturnValue({ data: { user: { isAdmin: false } } });
     renderAlert([UNMAPPED]);
-    expect(screen.queryByRole("button", { name: /^map$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^(map|set up)$/i })).not.toBeInTheDocument();
   });
 
   it("never offers Map without an integration", () => {
     renderAlert([UNMAPPED], { integrationId: undefined });
-    expect(screen.queryByRole("button", { name: /^map$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^(map|set up)$/i })).not.toBeInTheDocument();
   });
 });
 
@@ -236,7 +288,7 @@ describe("a line with no store product", () => {
     renderAlert([line]);
 
     const group = screen.getByTestId("skipped-group-unmapped");
-    expect(within(group).queryByRole("button", { name: /^map$/i })).not.toBeInTheDocument();
+    expect(within(group).queryByRole("button", { name: /^(map|set up)$/i })).not.toBeInTheDocument();
     expect(within(group).getByText(NO_STORE_PRODUCT_LINE_HINT)).toBeInTheDocument();
   });
 
@@ -245,20 +297,20 @@ describe("a line with no store product", () => {
     renderAlert([HAND_TYPED_ZERO]);
 
     expect(screen.getByText(NO_STORE_PRODUCT_LINE_HINT)).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /^map$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^(map|set up)$/i })).not.toBeInTheDocument();
   });
 
   it("a catalog unmapped line (admin) keeps its Map button and gets no hint", () => {
     renderAlert([CATALOG_UNMAPPED]);
 
-    expect(screen.getByRole("button", { name: /^map$/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Set up" })).toBeInTheDocument();
     expect(screen.queryByText(NO_STORE_PRODUCT_LINE_HINT)).not.toBeInTheDocument();
   });
 
   it("beside a catalog line, only the catalog line is offered Map", () => {
     renderAlert([CATALOG_UNMAPPED, HAND_TYPED_ZERO]);
 
-    expect(screen.getAllByRole("button", { name: /^map$/i })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Set up" })).toHaveLength(1);
     expect(screen.getAllByText(NO_STORE_PRODUCT_LINE_HINT)).toHaveLength(1);
   });
 
@@ -282,7 +334,7 @@ describe("a line with no store product", () => {
 
     expect(screen.getByTestId("skipped-group-unavailable")).toBeInTheDocument();
     expect(screen.queryByText(NO_STORE_PRODUCT_LINE_HINT)).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /^map$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^(map|set up)$/i })).not.toBeInTheDocument();
   });
 });
 
@@ -317,7 +369,7 @@ describe("F0-1 — the expanded list is never clipped; the collapsed one is not 
     const { container } = renderAlert(manyLines(12), { defaultExpanded: true });
 
     expect(screen.getAllByRole("listitem")).toHaveLength(12);
-    expect(screen.getByText("Skipped line 12")).toBeInTheDocument();
+    expect(screen.getByText("Skipped line 12 ×1")).toBeInTheDocument();
     expect(container.querySelector('[class*="max-h-"]')).toBeNull();
     expect(container.querySelector(".overflow-hidden")).toBeNull();
   });
@@ -326,9 +378,9 @@ describe("F0-1 — the expanded list is never clipped; the collapsed one is not 
     renderAlert(manyLines(4));
 
     expect(screen.queryAllByRole("listitem")).toHaveLength(0);
-    expect(screen.queryByText("Skipped line 1")).toBeNull();
+    expect(screen.queryByText(/Skipped line 1/)).toBeNull();
     // The header still counts them.
-    expect(screen.getByTestId("skipped-lines-header")).toHaveTextContent("4 unmapped lines");
+    expect(screen.getByTestId("skipped-lines-header")).toHaveTextContent("4 items won't come out of stock:");
   });
 
   it("opening it renders every line", async () => {
@@ -351,21 +403,22 @@ describe("F0-1 — the expanded list is never clipped; the collapsed one is not 
 });
 
 describe("F0-1 — the out-of-stock class on the page alert", () => {
-  it("groups it under its own label with its own copy, and counts it with its own noun", () => {
+  it("groups it under its own label with its own copy, and the header counts it", () => {
     renderAlert([OUT_OF_STOCK]);
 
     const group = screen.getByTestId("skipped-group-out-of-stock");
     expect(within(group).getByText("Out of stock here (1)")).toBeInTheDocument();
     expect(within(group).getByText("none in stock here — not deducted")).toBeInTheDocument();
+    // F3 S1R-a (plan F9): the header counts items; the group keeps its label and copy.
     expect(screen.getByTestId("skipped-lines-header")).toHaveTextContent(
-      "1 out-of-stock line will not be deducted"
+      "1 item won't come out of stock:"
     );
   });
 
   it("offers no Map button and no hand-typed hint (the line IS mapped)", () => {
     renderAlert([OUT_OF_STOCK]);
 
-    expect(screen.queryByRole("button", { name: /^map$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^(map|set up)$/i })).not.toBeInTheDocument();
     expect(screen.queryByText(NO_STORE_PRODUCT_LINE_HINT)).not.toBeInTheDocument();
   });
 
@@ -380,5 +433,92 @@ describe("F0-1 — the out-of-stock class on the page alert", () => {
       "skipped-group-out-of-stock",
       "skipped-group-bundle",
     ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F3 S1R-a (spec §15.2, §15.4; plan A6, F4, F9): one sentence per item not set
+// up or linked to nothing; Set up on `unmapped` only; a link with no product
+// sends an admin to the product-mappings screen, and gives a member nothing.
+// ---------------------------------------------------------------------------
+
+/** A link that names no internal product, stamped the way the hook stamps it. */
+const LINKED_TO_NOTHING = {
+  name: "Orphan Link 10mg",
+  sku: "OL-10",
+  quantity: 2,
+  externalProductId: "wc-303",
+  class: "link-without-product" as const,
+};
+
+const sentences = () => screen.queryAllByTestId("skipped-line-sentence").map((el) => el.textContent);
+
+describe("F3 S1R-a — an item not set up and an item linked to nothing, in plain words", () => {
+  it("an item not set up reads '[name] ×[qty] ' plus its tail (§15.2, verbatim)", () => {
+    renderAlert([CATALOG_UNMAPPED]);
+    expect(sentences()).toEqual([
+      "Mystery Peptide 10mg ×1 isn't set up in this app, so its stock won't go down. Pack it as normal and tell an admin.",
+    ]);
+    expect(within(screen.getByTestId("skipped-group-unmapped")).getByText("Not set up (1)")).toBeInTheDocument();
+  });
+
+  it("an item linked to nothing renders (plan F4), under its own label, as one sentence", () => {
+    renderAlert([LINKED_TO_NOTHING]);
+    const group = screen.getByTestId("skipped-group-link-without-product");
+    expect(within(group).getByText("Linked to nothing (1)")).toBeInTheDocument();
+    expect(sentences()).toEqual([
+      "Orphan Link 10mg ×2 is linked to nothing in stock. An admin needs to remove that link and set it up again.",
+    ]);
+    expect(screen.getByTestId("skipped-lines-header")).toHaveTextContent("1 item won't come out of stock:");
+  });
+
+  it("Set up is never offered on a link with no product (BV-2): an admin gets the product-mappings screen instead", () => {
+    renderAlert([LINKED_TO_NOTHING]);
+    expect(screen.queryByRole("button", { name: /^(map|set up)$/i })).not.toBeInTheDocument();
+    const link = screen.getByRole("link", { name: "Remove the link, then set it up" });
+    expect(link).toHaveAttribute("href", "/admin/product-mappings");
+  });
+
+  it("[FR1 OC-9] the admin's link opens in a new tab, so the cart on this page survives", () => {
+    renderAlert([LINKED_TO_NOTHING]);
+    const link = screen.getByRole("link", { name: "Remove the link, then set it up" });
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  });
+
+  it("a member gets no control on it (the sentence already says to tell an admin)", () => {
+    (useSession as jest.Mock).mockReturnValue({ data: { user: { isAdmin: false } } });
+    renderAlert([LINKED_TO_NOTHING]);
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^(map|set up)$/i })).not.toBeInTheDocument();
+    expect(sentences()).toHaveLength(1);
+  });
+
+  it("beside an item not set up: Set up on that one only, the link on the other, each in its own group, in order", () => {
+    renderAlert([LINKED_TO_NOTHING, CATALOG_UNMAPPED]);
+    const order = Array.from(document.querySelectorAll('[data-testid^="skipped-group-"]')).map((el) =>
+      el.getAttribute("data-testid"),
+    );
+    expect(order).toEqual(["skipped-group-unmapped", "skipped-group-link-without-product"]);
+    expect(
+      within(screen.getByTestId("skipped-group-unmapped")).getByRole("button", { name: "Set up" }),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("skipped-group-link-without-product")).queryByRole("button", { name: "Set up" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("skipped-group-link-without-product")).getByRole("link", {
+        name: "Remove the link, then set it up",
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("skipped-lines-header")).toHaveTextContent("2 items won't come out of stock:");
+  });
+
+  it("the other classes keep their layout and copy (S3): no sentence for them", () => {
+    renderAlert([UNAVAILABLE_STAMPED, OUT_OF_STOCK, BUNDLE]);
+    expect(sentences()).toEqual([]);
+    expect(screen.getByText(SKIPPED_LINE_COPY.unavailable)).toBeInTheDocument();
+    expect(screen.getByText(SKIPPED_LINE_COPY["out-of-stock"])).toBeInTheDocument();
+    expect(screen.getByText(SKIPPED_LINE_COPY.bundle)).toBeInTheDocument();
   });
 });

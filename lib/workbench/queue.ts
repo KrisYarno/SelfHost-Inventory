@@ -28,6 +28,10 @@
  *     to-pack rows plus every partly/unknown row; `older` returns the
  *     8-to-90-day to-pack rows. `done` and not-eligible rows are dropped. The
  *     counts are taken before the search, and the search filters in memory.
+ *     F3 S1R-a (spec §15.1): an unknown row is Couldn't check, never Partly
+ *     done. `counts.partly` counts the partly bucket only and `counts.unknown`
+ *     the unknown one; the to-pack listing still carries both, in one date
+ *     sort, as before.
  *   - `all`: every status, newest first, 20 a page, each row classified and
  *     given a deduction word. A cursor is checked first: it must name an order
  *     of the caller's own companies, or the page is a 400 (SEC-4).
@@ -66,6 +70,7 @@ import {
   PAID_NATIVE,
   isEligibleStatus,
 } from '@/lib/workbench/order-status';
+import { QUEUE_DEFINITIONS } from '@/lib/workbench/to-pack-copy';
 import type {
   DeductionWord,
   QueueAllReply,
@@ -106,13 +111,6 @@ const QUEUE_ORDER_BY: Prisma.ExternalOrderOrderByWithRelationInput[] = [
   { createdAt: 'desc' },
   { id: 'desc' },
 ];
-
-export const QUEUE_DEFINITIONS = Object.freeze({
-  toPack: 'Paid orders from the last 7 days with no deduction linked to them in this app.',
-  partly:
-    "Orders from the last 90 days where some lines have a deduction linked here and some do not, or a line can't be tracked here.",
-  older: 'Paid orders from 8 to 90 days ago with no deduction linked to them in this app.',
-});
 
 /**
  * THE projection, an allowlist frozen at module load (the house idiom,
@@ -354,6 +352,8 @@ function classify(record: QueueOrderRecord, match: OrderMatch | undefined, items
       reasons: [...deduction.reasons],
       orderedUnits: deduction.orderedUnits,
       takenUnits: deduction.takenUnits,
+      // F3 S1R-a (A1/A2): carried, never computed; `orderDeductionState` owns it.
+      owedUnits: deduction.owedUnits,
       elsewhereUnits: deduction.elsewhereUnits,
       untrackedLines: deduction.untrackedLines,
     },
@@ -503,22 +503,32 @@ async function readList(
   const recentToPack: Classified[] = [];
   const olderToPack: Classified[] = [];
   const partly: Classified[] = [];
+  const unknown: Classified[] = [];
   for (const entry of classified) {
     const { bucket } = entry.row;
     if (bucket === 'to-pack') {
       if (entry.at > recentFrom) recentToPack.push(entry);
       else olderToPack.push(entry);
-    } else if (bucket === 'partly' || bucket === 'unknown') {
+    } else if (bucket === 'partly') {
       partly.push(entry);
+    } else if (bucket === 'unknown') {
+      // F3 S1R-a (spec §15.1): Couldn't check, counted on its own, never as partly.
+      unknown.push(entry);
     }
     // `done` rows, and `not-eligible` ones (the in-memory `isEligibleStatus`
     // filter over the database's superset, ruling B), are in no list and no count.
   }
 
   // The counts come BEFORE the search: they describe the queue, not the screen.
-  const counts = { toPack: recentToPack.length, partly: partly.length, older: olderToPack.length };
+  const counts = {
+    toPack: recentToPack.length,
+    partly: partly.length,
+    older: olderToPack.length,
+    unknown: unknown.length,
+  };
 
-  const listed = mode === 'to-pack' ? [...recentToPack, ...partly] : olderToPack;
+  // One listing, one date sort below (plan F8): the unknown rows stay in it.
+  const listed = mode === 'to-pack' ? [...recentToPack, ...partly, ...unknown] : olderToPack;
   const needle = search.toLowerCase();
   const shown = needle === '' ? listed : listed.filter((entry) => entry.row.orderNumber.toLowerCase().includes(needle));
   shown.sort(byDateThenId);
