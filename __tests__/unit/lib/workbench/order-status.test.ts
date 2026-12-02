@@ -10,16 +10,27 @@
  * (CR1-3): the native status wins in the gate too, and both drift shapes are
  * pinned. F3 S1 FR4 (QA-3): internal `pending` under a native status with no
  * rule is `unknown-status`, named by its word, never "isn't paid yet".
+ * F3 S1R-a1 (A1-1; spec §15.9): the queue's floor, its label (the floor's
+ * UTC day, derived from the ISO string), the day arithmetic's one owner, and
+ * that the module stays import-free.
  */
+
+import * as fs from "fs";
+import * as path from "path";
 
 import {
   CANCELLED_NATIVE,
   CANCELLED_SENTENCE,
+  DAY_MS,
   ORDER_LINKING_FROM,
   PAID_CUSTOM_STATUSES,
   PAID_NATIVE,
+  QUEUE_STARTS_AT,
+  QUEUE_STARTS_LABEL,
+  RECENT_DAYS,
   UNPAID_ACK,
   UNPAID_NATIVE,
+  WINDOW_DAYS,
   isEligibleStatus,
   orderGate,
   statusWord,
@@ -239,5 +250,50 @@ describe("FR4 (QA-3) — a native status with no rule is not called unpaid", () 
       expect(orderGate(pair("fulfilled", native))).toBe("ok");
       expect(orderGate(pair("cancelled", native))).toBe("cancelled");
     }
+  });
+});
+
+describe("[F3 S1R-a1] the queue starts at deploy (A1-1; spec §15.9)", () => {
+  const MONTHS = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+  ];
+
+  it("the floor is the plan's instant: midnight UTC on 2 December 2026", () => {
+    expect(QUEUE_STARTS_AT).toBe("2026-12-02T00:00:00.000Z");
+    // A real instant, and its ISO form round-trips (no local-time reading).
+    expect(new Date(QUEUE_STARTS_AT).toISOString()).toBe(QUEUE_STARTS_AT);
+  });
+
+  it("the label names the floor's UTC day, derived from the ISO string", () => {
+    const match = /^(\d{4})-(\d{2})-(\d{2})T00:00:00\.000Z$/.exec(QUEUE_STARTS_AT);
+    // Midnight UTC, so the whole labelled day is on or after the floor's instant.
+    expect(match).not.toBeNull();
+    const [, year, month, day] = match!;
+    expect(QUEUE_STARTS_LABEL).toBe(`${Number(day)} ${MONTHS[Number(month) - 1]} ${year}`);
+    expect(QUEUE_STARTS_LABEL).toBe("2 December 2026");
+  });
+
+  it("the day arithmetic's one owner: a day, To pack's 7 and the population's 90", () => {
+    expect(DAY_MS).toBe(86_400_000);
+    expect(RECENT_DAYS).toBe(7);
+    expect(WINDOW_DAYS).toBe(90);
+  });
+
+  it("the module stays import-free (to-pack-copy.ts, a client module, imports it)", () => {
+    const text = fs.readFileSync(path.join(__dirname, "../../../../lib/workbench/order-status.ts"), "utf8");
+    expect(text.length).toBeGreaterThan(500);
+    expect(text).not.toMatch(/^\s*import\s/m);
+    expect(text).not.toMatch(/require\(/);
   });
 });

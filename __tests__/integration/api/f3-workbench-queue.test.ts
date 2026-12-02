@@ -30,6 +30,15 @@
  * unknown row is never counted as partly but is still listed; the §15.2
  * definitions; and the `828b2fa` order guard (frozen in
  * `__tests__/fixtures/s1-guards-828b2fa.ts`) accepts every S1R order reply.
+ *
+ * F3 S1R-a1 (plan A1-1 to A1-5; spec §15.9): the route now ALWAYS passes the
+ * real floor, `QUEUE_STARTS_AT` (2026-12-02). The suite's clock was
+ * 2026-11-24, before the floor, which would empty every list; it moved to
+ * 2027-03-15, more than 90 days after the floor, where the floor is inert by
+ * A1-2 ("a floor older than 90 days changes nothing"), so every case written
+ * before S1R-a1 still reads the classification alone, with the same
+ * assertions. A guard case pins that inertness, and the floor's own cases move
+ * the clock beside it (`jest.setSystemTime`).
  */
 
 jest.mock("@/lib/prisma", () => ({
@@ -64,7 +73,8 @@ import {
   WORKBENCH_QUEUE_SELECT,
   readWorkbenchQueue,
 } from "@/lib/workbench/queue";
-import { QUEUE_DEFINITIONS } from "@/lib/workbench/to-pack-copy";
+import { QUEUE_STARTS_AT } from "@/lib/workbench/order-status";
+import { QUEUE_DEFINITIONS, QUEUE_STARTS_NOTE } from "@/lib/workbench/to-pack-copy";
 import { GET } from "@/app/api/workbench/queue/route";
 import { QUEUE_ERROR_CODES, isQueueOrderReply } from "@/types/workbench-queue";
 import {
@@ -100,7 +110,9 @@ const db = prisma as unknown as {
   $transaction: Fn;
 };
 
-const NOW = new Date("2026-11-24T12:00:00.000Z");
+// F3 S1R-a1, CHANGED from 2026-11-24T12:00:00.000Z: past the floor's 90 days,
+// so the floor the route always passes is inert here (see the header).
+const NOW = new Date("2027-03-15T12:00:00.000Z");
 const DAY = 86_400_000;
 const ago = (ms: number) => new Date(NOW.getTime() - ms);
 
@@ -986,6 +998,206 @@ describe("the search (in memory in the list views; G2s-9, OC-8)", () => {
     const plain = await get();
     const blank = await get("?search=%20%20");
     expect(ids(blank.body.orders)).toEqual(ids(plain.body.orders));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F3 S1R-a1: the queue starts at deploy (plan A1-1 to A1-5; spec §15.9)
+// ---------------------------------------------------------------------------
+
+const FLOOR = new Date(QUEUE_STARTS_AT);
+/** An instant `ms` after the floor (before it, when negative). */
+const fromFloor = (ms: number) => new Date(FLOOR.getTime() + ms);
+const HOUR = 3_600_000;
+
+/** The same read with NO floor, straight through the core, on the same fake database and clock. */
+async function unfloored(args: { mode: "to-pack" | "older" | "all" | "order"; orderId?: string }): Promise<any> {
+  const reply = await readWorkbenchQueue(prisma as any, { user: MEMBER, now: new Date(), ...args });
+  return JSON.parse(JSON.stringify(reply));
+}
+
+/** The population read's date shape: both arms of COALESCE(externalCreatedAt, createdAt) after `from`. */
+const dateShape = (from: Date) => ({
+  OR: [{ externalCreatedAt: { gt: from } }, { externalCreatedAt: null, createdAt: { gt: from } }],
+});
+
+const withNote = (definition: string) => `${definition} ${QUEUE_STARTS_NOTE}`;
+
+/** Every side of a floor, on both arms of the date shape, in every bucket the lists hold. */
+function floorQueue(): OrderSpec[] {
+  const partlyItems = { items: [{ productId: 1, quantity: 5, fulfilledQty: 2 }], ledger: [{ productId: 1, out: 2 }] };
+  const refusedItems = { items: [{ productId: 3, quantity: -1 }] };
+  return [
+    // Before the floor: the externalCreatedAt arm...
+    { id: "pre-e-pack", externalCreatedAt: fromFloor(-HOUR) },
+    { id: "pre-e-partly", externalCreatedAt: fromFloor(-2 * DAY), ...partlyItems },
+    { id: "pre-e-refused", externalCreatedAt: fromFloor(-10 * DAY), ...refusedItems },
+    { id: "pre-e-older", externalCreatedAt: fromFloor(-20 * DAY) },
+    // ...an external date before it wins over a createdAt after it...
+    { id: "pre-e-late-created", externalCreatedAt: fromFloor(-HOUR), createdAt: fromFloor(HOUR) },
+    // ...and the null-externalCreatedAt arm, read by createdAt.
+    { id: "pre-n-pack", externalCreatedAt: null, createdAt: fromFloor(-HOUR) },
+    { id: "pre-n-older", externalCreatedAt: null, createdAt: fromFloor(-30 * DAY) },
+    // Exactly at the floor: outside it (`gt`, as the 90-day edge).
+    { id: "at-floor", externalCreatedAt: FLOOR },
+    { id: "at-floor-n", externalCreatedAt: null, createdAt: FLOOR },
+    // After the floor, on both arms.
+    { id: "post-e-pack", externalCreatedAt: fromFloor(HOUR) },
+    { id: "post-e-early-created", externalCreatedAt: fromFloor(2 * HOUR), createdAt: fromFloor(-40 * DAY) },
+    { id: "post-n-pack", externalCreatedAt: null, createdAt: fromFloor(3 * HOUR) },
+    { id: "post-e-partly", externalCreatedAt: fromFloor(DAY), ...partlyItems },
+    { id: "post-n-refused", externalCreatedAt: null, createdAt: fromFloor(2 * DAY), ...refusedItems },
+  ];
+}
+
+describe("[F3 S1R-a1] the queue starts at deploy (spec §15.9)", () => {
+  it("the suite's clock sits more than 90 days past the floor, so the floor is inert in every case above and below", () => {
+    expect(QUEUE_STARTS_AT).toBe("2026-12-02T00:00:00.000Z");
+    expect(NOW.getTime() - 90 * DAY).toBeGreaterThan(FLOOR.getTime());
+  });
+
+  it("[A1-3] the route passes startsAt = QUEUE_STARTS_AT: while it is the later bound, it IS the population's lower bound, in both list views", async () => {
+    jest.setSystemTime(fromFloor(3 * DAY));
+    install(seed(floorQueue()));
+    await get("?view=to-pack");
+    await get("?view=older");
+    const idReads = db.externalOrder.findMany.mock.calls.map((c) => c[0]).filter((a) => a.take === QUEUE_ROW_CEILING + 1);
+    expect(idReads).toHaveLength(2);
+    for (const read of idReads) expect(read.where.AND[1]).toEqual(dateShape(new Date(QUEUE_STARTS_AT)));
+  });
+
+  it("a floor 3 days ago: an order dated at or before it is in no list and no count, on both arms; one after it is classified as before", async () => {
+    jest.setSystemTime(fromFloor(3 * DAY));
+    install(seed(floorQueue()));
+    const toPack = await get();
+    const older = await get("?view=older");
+    const plainToPack = await unfloored({ mode: "to-pack" });
+    const plainOlder = await unfloored({ mode: "older" });
+
+    // Without the floor every order is in the 90-day population.
+    expect(plainToPack.counts).toEqual({ toPack: 8, partly: 2, older: 2, unknown: 2 });
+    expect(ids(plainOlder.orders)).toEqual(["pre-n-older", "pre-e-older"]);
+
+    // With it, only what is dated after it, whatever the arm.
+    expect(toPack.status).toBe(200);
+    expect(toPack.body.counts).toEqual({ toPack: 3, partly: 1, older: 0, unknown: 1 });
+    expect(ids(toPack.body.orders)).toEqual(["post-e-pack", "post-e-early-created", "post-n-pack", "post-e-partly", "post-n-refused"]);
+    expect(older.body.orders).toEqual([]);
+    expect(older.body.counts).toEqual(toPack.body.counts);
+
+    // Classified as before: the kept rows are exactly the unfloored rows dated after the floor, field for field.
+    expect(toPack.body.orders).toEqual(
+      plainToPack.orders.filter((row: any) => Date.parse(row.createdAt) > FLOOR.getTime()),
+    );
+    const byId = Object.fromEntries(toPack.body.orders.map((o: any) => [o.id, o.bucket]));
+    expect(byId).toEqual({
+      "post-e-pack": "to-pack",
+      "post-e-early-created": "to-pack",
+      "post-n-pack": "to-pack",
+      "post-e-partly": "partly",
+      "post-n-refused": "unknown",
+    });
+
+    // The floor is inside To pack's 7 days: all four definitions say so.
+    expect(toPack.body.definitions).toEqual({
+      toPack: withNote(QUEUE_DEFINITIONS.toPack),
+      partly: withNote(QUEUE_DEFINITIONS.partly),
+      older: withNote(QUEUE_DEFINITIONS.older),
+      unknown: withNote(QUEUE_DEFINITIONS.unknown),
+    });
+    expect(older.body.definitions).toEqual(toPack.body.definitions);
+    expect(plainToPack.definitions).toEqual(QUEUE_DEFINITIONS);
+  });
+
+  it("a floor 30 days ago: To pack's 7 days are whole; Older, Partly done and Couldn't check start at the floor", async () => {
+    jest.setSystemTime(fromFloor(30 * DAY));
+    install(
+      seed([
+        { id: "pre-older", externalCreatedAt: fromFloor(-DAY) },
+        { id: "pre-n-older", externalCreatedAt: null, createdAt: fromFloor(-DAY) },
+        { id: "pre-partly", externalCreatedAt: fromFloor(-5 * DAY), items: [{ productId: 2, quantity: 3, fulfilledQty: 1 }], ledger: [{ productId: 2, out: 1 }] },
+        { id: "post-older", externalCreatedAt: fromFloor(DAY) },
+        { id: "post-n-older", externalCreatedAt: null, createdAt: fromFloor(2 * DAY) },
+        { id: "post-partly", externalCreatedAt: fromFloor(5 * DAY), items: [{ productId: 2, quantity: 3, fulfilledQty: 1 }], ledger: [{ productId: 2, out: 1 }] },
+        { id: "recent", externalCreatedAt: fromFloor(28 * DAY) },
+      ]),
+    );
+    const toPack = await get();
+    const older = await get("?view=older");
+    expect((await unfloored({ mode: "to-pack" })).counts).toEqual({ toPack: 1, partly: 2, older: 4, unknown: 0 });
+    expect(toPack.body.counts).toEqual({ toPack: 1, partly: 1, older: 2, unknown: 0 });
+    expect(ids(toPack.body.orders)).toEqual(["post-partly", "recent"]);
+    expect(ids(older.body.orders)).toEqual(["post-older", "post-n-older"]);
+    expect(toPack.body.definitions).toEqual({
+      toPack: QUEUE_DEFINITIONS.toPack,
+      partly: withNote(QUEUE_DEFINITIONS.partly),
+      older: withNote(QUEUE_DEFINITIONS.older),
+      unknown: withNote(QUEUE_DEFINITIONS.unknown),
+    });
+  });
+
+  it("a floor older than 90 days changes nothing: the reply is the unfloored one, the bound is now - 90 days", async () => {
+    // The suite's own clock, 103.5 days past the floor.
+    install(
+      seed([
+        ...mixedQueue(),
+        { id: "n-60d", externalCreatedAt: null, createdAt: ago(60 * DAY) },
+        // Between the floor and the 90-day edge: still outside (the later bound wins, never the earlier).
+        { id: "e-91d", externalCreatedAt: ago(91 * DAY) },
+        { id: "n-95d", externalCreatedAt: null, createdAt: ago(95 * DAY) },
+      ]),
+    );
+    expect(ago(95 * DAY).getTime()).toBeGreaterThan(FLOOR.getTime());
+    for (const view of ["to-pack", "older"] as const) {
+      db.externalOrder.findMany.mockClear();
+      const res = await get(`?view=${view}`);
+      expect(db.externalOrder.findMany.mock.calls[0][0].where.AND[1]).toEqual(dateShape(ago(90 * DAY)));
+      expect(res.body).toEqual(await unfloored({ mode: view }));
+      expect(res.body.definitions).toEqual(QUEUE_DEFINITIONS);
+      expect(ids(res.body.orders)).not.toContain("e-91d");
+      expect(ids(res.body.orders)).not.toContain("n-95d");
+    }
+    const older = await get("?view=older");
+    expect(ids(older.body.orders)).toEqual(["n-60d", "older-b", "older-a"]);
+  });
+
+  it("[A1-5] the lookups ignore it: order mode answers for a pre-floor order exactly as without a floor, and Show all still lists it", async () => {
+    jest.setSystemTime(fromFloor(3 * DAY));
+    install(seed(floorQueue()));
+    // The lists, on this clock, leave them out...
+    const list = await get();
+    for (const id of ["pre-e-partly", "pre-n-pack", "pre-e-refused"]) expect(ids(list.body.orders)).not.toContain(id);
+    // ...order mode answers for each, classified as before...
+    for (const [id, bucket] of [
+      ["pre-e-partly", "partly"],
+      ["pre-n-pack", "to-pack"],
+      ["pre-e-refused", "unknown"],
+      ["pre-n-older", "to-pack"],
+    ] as const) {
+      const one = await get(`?orderId=${id}`);
+      expect(one.status).toBe(200);
+      expect(one.body).toEqual(await unfloored({ mode: "order", orderId: id }));
+      expect(one.body.order.bucket).toBe(bucket);
+    }
+    // ...and Show all lists them, page for page, as without a floor.
+    const all = await get("?view=all");
+    expect(all.body).toEqual(await unfloored({ mode: "all" }));
+    expect(ids(all.body.orders)).toEqual(expect.arrayContaining(["pre-e-partly", "pre-n-pack", "pre-e-refused", "pre-n-older", "at-floor"]));
+    expect(all.body.orders).toHaveLength(floorQueue().length);
+  });
+
+  it("[A1-4] the no-memberships list reply carries the floor's definitions too", async () => {
+    jest.setSystemTime(fromFloor(30 * DAY));
+    signIn(STRANGER);
+    install(seed(floorQueue()));
+    const res = await get();
+    expect(res.body.scope).toBe("no-memberships");
+    expect(res.body.definitions).toEqual({
+      toPack: QUEUE_DEFINITIONS.toPack,
+      partly: withNote(QUEUE_DEFINITIONS.partly),
+      older: withNote(QUEUE_DEFINITIONS.older),
+      unknown: withNote(QUEUE_DEFINITIONS.unknown),
+    });
   });
 });
 

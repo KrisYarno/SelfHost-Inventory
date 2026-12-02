@@ -30,6 +30,11 @@
  * the Local Delivery and Store Pickup plugin, which places them after
  * `processing`. Its `ldsp-queued` sits before processing, so it is unpaid.
  *
+ * THE QUEUE'S DATES live here too (F3 S1R-a1, spec §15.9): the order-linking
+ * day, the list population's floor and the two windows, so the queue
+ * (`queue.ts`) and the fold definitions (`to-pack-copy.ts`) share one owner
+ * for every date rule.
+ *
  * Every comparison is lowercased. Pure and Next-free: no imports at all.
  */
 
@@ -38,6 +43,19 @@ export const PAID_CUSTOM_STATUSES = ['ready-pickup', 'out-delivery'] as const;
 
 /** b8fed3d: typed references are stamped onto ledger rows from this day (UTC). */
 export const ORDER_LINKING_FROM = '2026-08-14';
+
+/** Kris 2026-12-01, "start at deploy" (spec §15.9): the To pack lists and counts read only orders dated after this. */
+export const QUEUE_STARTS_AT = '2026-12-02T00:00:00.000Z';
+
+/** Kris 2026-12-01 (spec §15.9): `QUEUE_STARTS_AT`'s UTC day, as the fold definitions word it. */
+export const QUEUE_STARTS_LABEL = '2 December 2026';
+
+/** One day, in ms: the queue's day arithmetic (`now - N * DAY_MS`). */
+export const DAY_MS = 86_400_000;
+/** To pack's window: the last 7 days (Kris, round 3). Older holds 8 to 90. */
+export const RECENT_DAYS = 7;
+/** The list population's window: the last 90 days. */
+export const WINDOW_DAYS = 90;
 
 /** `nativeStatus` is non-null in the schema (`ExternalOrder.nativeStatus`). */
 export type StatusPair = { internalStatus: string; nativeStatus: string };
