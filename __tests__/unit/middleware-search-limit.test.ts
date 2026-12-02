@@ -31,6 +31,10 @@
  * packer's To pack list polls it, and every order open reads it, from behind
  * one office IP.
  *
+ * Facelift F3 S1R-b (plan B-1): the ORDER EXPLAIN read, `/api/workbench/explain`,
+ * 60 — the Order details panel reads it on open, on Check again / Try again and
+ * on a new selection while open, never on a poll.
+ *
  * The REAL limiter runs (its in-process store); each test uses its own IP so no
  * bucket bleeds into another. `getToken` answers an approved member, so a request
  * that passes the limiter reaches `NextResponse.next()`.
@@ -212,6 +216,39 @@ describe("the middleware's per-IP limit for the WORKBENCH QUEUE (facelift F3 S1)
   it("its bucket is its own: 240 queue reads leave another path's 30 untouched", async () => {
     const ip = freshIp();
     await send(QUEUE, ip, 240);
+    const other = await send("/api/stocker/minimums", ip, 30);
+    expect(other.filter((status) => status === 429)).toEqual([]);
+  });
+});
+
+describe("the middleware's per-IP limit for the ORDER EXPLAIN read (facelift F3 S1R-b)", () => {
+  const EXPLAIN = "/api/workbench/explain";
+
+  it("the 60th request from one IP passes and the 61st is a 429 carrying the 60 limit", async () => {
+    const ip = freshIp();
+    const statuses = await send(EXPLAIN, ip, 60);
+    expect(statuses.filter((status) => status === 429)).toEqual([]);
+
+    const limited = await request(EXPLAIN, ip);
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("X-RateLimit-Limit")).toBe("60");
+  });
+
+  it("a deeper path under it keeps the default 30 (exact match, not a prefix)", async () => {
+    const ip = freshIp();
+    const statuses = await send(`${EXPLAIN}/x`, ip, 30);
+    expect(statuses.filter((status) => status === 429)).toEqual([]);
+
+    const limited = await request(`${EXPLAIN}/x`, ip);
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("X-RateLimit-Limit")).toBe("30");
+  });
+
+  it("its bucket is its own: 60 explain reads leave the queue's 240 and another path's 30 untouched", async () => {
+    const ip = freshIp();
+    await send(EXPLAIN, ip, 60);
+    const queue = await send("/api/workbench/queue", ip, 240);
+    expect(queue.filter((status) => status === 429)).toEqual([]);
     const other = await send("/api/stocker/minimums", ip, 30);
     expect(other.filter((status) => status === 429)).toEqual([]);
   });

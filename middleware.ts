@@ -74,6 +74,12 @@ const rateLimitedRoutes = ["/api/", "/auth/"];
 //   and the Older fold through it, all on devices behind one office IP. 240. The
 //   route has NO per-user limit, so this bucket is its only throttle (read-only,
 //   at most 1,000 orders classified per call under a 3 s budget).
+// - The ORDER EXPLAIN read (facelift F3 S1R-b, `/api/workbench/explain`): the
+//   Order details panel reads it only on open, on Check again / Try again, and
+//   on a new selection (`selectionSeq`) while it is open, never on a poll or a
+//   focus, from devices behind one office IP. 60. The route has NO per-user
+//   limit, so this bucket is its only throttle (read-only, one order's rows
+//   under a 3 s budget).
 const PER_IP_LIMIT_OVERRIDES: ReadonlyMap<string, number> = new Map([
   ["/api/reconciliation/orders/search", 240],
   ["/api/inventory/adjust", 120],
@@ -84,6 +90,7 @@ const PER_IP_LIMIT_OVERRIDES: ReadonlyMap<string, number> = new Map([
   ["/api/csrf", 240],
   ["/api/locations", 120],
   ["/api/workbench/queue", 240],
+  ["/api/workbench/explain", 60],
 ]);
 
 export async function middleware(request: NextRequest) {
