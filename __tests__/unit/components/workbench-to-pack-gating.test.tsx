@@ -74,6 +74,10 @@ jest.mock("@/hooks/use-workbench-queue", () => ({
   useWorkbenchQueueAll: ({ enabled }: { enabled: boolean }) => (enabled ? allState(allPages) : allState()),
 }));
 
+jest.mock("@/hooks/use-to-pack-companies", () => ({
+  useToPackCompanies: () => ({ ready: true, companies: null, list: [], loadFailed: false, chosen: [], setChosen: () => undefined }),
+}));
+
 import { ToPackList } from "@/components/workbench/to-pack-list";
 import { OrderList } from "@/components/workbench/order-list";
 import { useWorkbench } from "@/hooks/use-workbench";

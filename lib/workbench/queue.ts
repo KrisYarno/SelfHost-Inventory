@@ -39,6 +39,15 @@
  *     done. `counts.partly` counts the partly bucket only and `counts.unknown`
  *     the unknown one; the to-pack listing still carries both, in one date
  *     sort, as before.
+ *     F3 S1R-a2 (spec §15.10; plan A2-2, A2-3): THE COMPANY FILTER. With a
+ *     `companyFilter`, the population (and so every list and count) reads
+ *     only the caller's memberships that exactly equal a requested id
+ *     (`appliedCompanies`, in memory, on the server's own strings). It never
+ *     widens: nothing is read by a requested id, and the memberships read is
+ *     the same `resolveCallerCompanyIds(user, null, client)` as without one.
+ *     When nothing matches, the reply covers every membership. The reply's
+ *     `companyFilter` echoes the applied set and the membership count, or
+ *     null.
  *   - `all`: every status, newest first, 20 a page, each row classified and
  *     given a deduction word. A cursor is checked first: it must name an order
  *     of the caller's own companies, or the page is a 400 (SEC-4). The floor
@@ -167,6 +176,14 @@ export type ReadWorkbenchQueueArgs = {
    * read it.
    */
   startsAt?: Date;
+  /**
+   * F3 S1R-a2 (spec §15.10; plan A2-2): the company ids the caller asked the
+   * `to-pack` and `older` lists to show, parsed by the route. Only the
+   * caller's own memberships that exactly equal one of them are applied; it
+   * never widens, and no read is keyed by it. Absent means every membership.
+   * In `all` or `order` mode, or empty, it is a 400 before any read.
+   */
+  companyFilter?: readonly string[];
 };
 
 // ---------------------------------------------------------------------------
@@ -238,12 +255,44 @@ function normalizedSearch(search: string | undefined): string {
   return trimmed;
 }
 
+/**
+ * F3 S1R-a2 (plan A2-1): the route's two 400s for a company filter that is
+ * not a list filter, verbatim, so the core's belt and the route say the same.
+ * Neither reflects the input.
+ */
+export const COMPANIES_LIST_ONLY_MESSAGE = 'companies is only valid with view=to-pack or view=older';
+export const COMPANIES_EMPTY_MESSAGE = 'companies must name at least one company';
+
+/**
+ * F3 S1R-a2 (plan A2-2, OC-3): THE APPLIED SET. The caller's own memberships
+ * that EXACTLY equal (`===`, in memory) a requested id, as the server's own
+ * strings, sorted ascending; null when none does. A non-member, a company
+ * that does not exist and a case variant of a member's id all match nothing,
+ * the same way, so the reply is no oracle. Nothing here reads the database.
+ */
+function appliedCompanies(memberships: readonly string[], requested: readonly string[]): string[] | null {
+  const applied = memberships.filter((id) => requested.some((wanted) => wanted === id));
+  return applied.length === 0 ? null : Array.from(new Set(applied)).sort();
+}
+
 async function runQueue(
   client: PrismaClient,
   args: ReadWorkbenchQueueArgs,
   deadline: number,
 ): Promise<QueueListReply | QueueAllReply | QueueOrderReply> {
   const generatedAt = args.now.toISOString();
+
+  // F3 S1R-a2 THE CORE BELT (plan A2-2, REV 2.1 FV-8): a company filter is a
+  // list filter only, and never empty. Checked ABOVE the order-mode return, so
+  // it throws before any read, with the route's own 400s.
+  if (args.companyFilter !== undefined) {
+    if (args.mode === 'order' || args.mode === 'all') {
+      throw new AppError(COMPANIES_LIST_ONLY_MESSAGE, 'VALIDATION_ERROR', 400);
+    }
+    if (args.companyFilter.length === 0) {
+      throw new AppError(COMPANIES_EMPTY_MESSAGE, 'VALIDATION_ERROR', 400);
+    }
+  }
 
   // Order mode is checked first (G1-25).
   if (args.mode === 'order') {
@@ -272,10 +321,26 @@ async function runQueue(
       definitions: queueDefinitions(args.now, args.startsAt),
       truncated: false,
       orders: [],
+      companyFilter: null,
     };
   }
+  // F3 S1R-a2 (plan A2-2): a filter narrows the population to the applied
+  // set; one that matches no membership reads them all, and the echo says so
+  // (null). Admins are bound the same way: these are their memberships too.
+  const applied = args.companyFilter === undefined ? null : appliedCompanies(companyIds, args.companyFilter);
   // Only the lists read the floor (F3 S1R-a1): order mode and `all` returned above.
-  return readList(client, args.mode, companyIds, search, args.now, args.startsAt, generatedAt, deadline);
+  return readList(
+    client,
+    args.mode,
+    applied ?? companyIds,
+    search,
+    args.now,
+    args.startsAt,
+    generatedAt,
+    deadline,
+    applied,
+    companyIds.length,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -502,6 +567,12 @@ function byDateThenId(a: Classified, b: Classified): number {
   return a.row.id < b.row.id ? -1 : a.row.id > b.row.id ? 1 : 0;
 }
 
+/**
+ * `companyIds` is the population's scope: the applied set when a filter
+ * matched, else every membership. F3 S1R-a2 (plan REV 2.1 FV-3): `applied`
+ * (null for no filter, or none matched) and the caller's `membershipCount`
+ * make the echo, `companyFilter`, which is never normalised (FV-4).
+ */
 async function readList(
   client: PrismaClient,
   mode: 'to-pack' | 'older',
@@ -511,6 +582,8 @@ async function readList(
   startsAt: Date | undefined,
   generatedAt: string,
   deadline: number,
+  applied: string[] | null,
+  membershipCount: number,
 ): Promise<QueueListReply> {
   const idRows = await client.externalOrder.findMany({
     where: populationWhere(companyIds, now, startsAt),
@@ -570,6 +643,7 @@ async function readList(
     definitions: queueDefinitions(now, startsAt),
     truncated,
     orders: shown.map((entry) => entry.row),
+    companyFilter: applied === null ? null : { ids: [...applied], of: membershipCount },
   };
 }
 

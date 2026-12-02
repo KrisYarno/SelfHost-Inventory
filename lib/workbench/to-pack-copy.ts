@@ -26,6 +26,9 @@
  * while the queue's floor cuts that fold's window. `QUEUE_DEFINITIONS` stays
  * the plain four, and the client's fallback.
  *
+ * F3 S1R-a2 (spec §15.10): the company choice's words and its scope line
+ * (`showingLine`), at the end of this module.
+ *
  * Pure: no React, no Next, no Prisma. Its one import is `order-status.ts`
  * (the floor's day and the queue's day arithmetic), itself import-free, so
  * the client can still import it.
@@ -319,4 +322,61 @@ export function cartRowNote(covered: number, target: number | null, cartQuantity
   const plain = `${covered} already covered for this order`;
   if (target === null || cartQuantity <= target) return plain;
   return target === 0 ? `${plain} · remove it from this cart` : `${plain} · lower this to ${target}`;
+}
+
+// ---------------------------------------------------------------------------
+// The company choice (F3 S1R-a2; spec §15.10, REV 2.5, approved by Kris
+// 2026-12-02 with its copy; plan A2-6, A2-7, REV 2.1 FV-4, FV-9)
+// ---------------------------------------------------------------------------
+
+/** A2-6: the To pack header's button that opens the company checkboxes. */
+export const COMPANIES_BUTTON = 'Companies';
+
+/** FV-9: the disabled last checked box's `aria-description`. */
+export const LAST_COMPANY_STAYS = 'At least one company stays chosen.';
+
+/**
+ * A2-7 (OC-10, G1-5): a read that SENT a company choice came back covering
+ * every company (no company in it is still the user's, or an older server).
+ */
+const COMPANY_CHOICE_NOT_APPLIED = "Couldn't apply your company choice. Showing all of them.";
+
+/** A2-7, FV-9 (OC-11): the company list failed to load while a choice is saved. */
+export const COMPANIES_NOT_LOADED = "Couldn't load your companies.";
+
+/**
+ * The To pack scope line (A2-7), from the To pack read's echo (FV-12), so the
+ * line is always the server's word:
+ *   - an echo naming SOME of the memberships: "Showing {name} only." for one,
+ *     "Showing {k} of {of} companies: {names}." for several, names in the
+ *     list's order, when the loaded list names every echoed id; otherwise
+ *     "Showing {k} of your {of} companies.";
+ *   - an echo naming EVERY membership (`ids.length === of`): nothing (FV-4);
+ *   - no echo (null, or absent from an older server): `COMPANY_CHOICE_NOT_APPLIED`
+ *     when the read sent a choice (`sent`), else nothing.
+ * {k} counts distinct ids. Pure: the caller decides where it may show (never
+ * over Find any order or the search fall-through).
+ */
+export function showingLine(
+  echo: { ids: readonly string[]; of: number } | null | undefined,
+  sent: boolean,
+  list: readonly { id: string; name: string }[],
+): string | null {
+  if (echo === null || echo === undefined) return sent ? COMPANY_CHOICE_NOT_APPLIED : null;
+  const { ids, of } = echo;
+  if (ids.length === of) return null;
+  const echoed = new Set(ids);
+  const named = new Set(list.map((company) => company.id));
+  if (ids.every((id) => named.has(id))) {
+    const names: string[] = [];
+    const seen = new Set<string>();
+    for (const company of list) {
+      if (echoed.has(company.id) && !seen.has(company.id)) {
+        seen.add(company.id);
+        names.push(company.name);
+      }
+    }
+    return names.length === 1 ? `Showing ${names[0]} only.` : `Showing ${names.length} of ${of} companies: ${names.join(', ')}.`;
+  }
+  return `Showing ${echoed.size} of your ${of} companies.`;
 }

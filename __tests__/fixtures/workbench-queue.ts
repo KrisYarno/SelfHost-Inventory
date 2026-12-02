@@ -14,6 +14,11 @@
  * shape an old server sends (rollback skew) is built by `makeS1ListReply`
  * alone, through one documented cast.
  *
+ * F3 S1R-a2 (plan A2-3, REV 2.1 FV-3): the list reply gains `companyFilter`,
+ * required on the type; `makeQueueListReply` defaults it to null (no filter
+ * sent), `makeS1ListReply` drops it with the S1 shape, and `makeA1ListReply`
+ * builds what an S1R-a1 server sends: today's reply without it.
+ *
  * Not a test suite (the root jest config ignores `__tests__/fixtures/`).
  */
 
@@ -99,6 +104,13 @@ export const QUEUE_LIST_REPLY_KEYS = exactKeys<QueueListReply>()([
   "definitions",
   "truncated",
   "orders",
+  "companyFilter",
+] as const);
+
+/** F3 S1R-a2 (A2-3): the echo's keys, when it is not null. */
+export const QUEUE_COMPANY_FILTER_KEYS = exactKeys<NonNullable<QueueListReply["companyFilter"]>>()([
+  "ids",
+  "of",
 ] as const);
 
 export const QUEUE_COUNTS_KEYS = exactKeys<NonNullable<QueueListReply["counts"]>>()([
@@ -208,6 +220,7 @@ export function makeQueueListReply(overrides: Partial<QueueListReply> = {}): Que
     definitions: { ...FIXTURE_DEFINITIONS },
     truncated: false,
     orders,
+    companyFilter: null,
     ...overrides,
   };
 }
@@ -239,7 +252,22 @@ export function makeS1ListReply(overrides: Partial<QueueListReply> = {}): QueueL
     reply.counts === null
       ? null
       : { toPack: reply.counts.toPack, partly: reply.counts.partly + reply.counts.unknown, older: reply.counts.older };
-  return { ...reply, counts, definitions: { ...S1_DEFINITIONS }, orders } as unknown as QueueListReply;
+  // F3 S1R-a2: an S1 server sends no echo either.
+  const s1: Record<string, unknown> = { ...reply, counts, definitions: { ...S1_DEFINITIONS }, orders };
+  delete s1.companyFilter;
+  return s1 as unknown as QueueListReply;
+}
+
+/**
+ * F3 S1R-a2 (plan Skew pins, OC-7): the list reply an S1R-a1 server (`59bcac4`)
+ * sends: today's reply WITHOUT `companyFilter`, which it never sent. The same
+ * documented cast as `makeS1ListReply`: the type requires the key, the a1
+ * shape lacks it, and a reader must narrow at runtime.
+ */
+export function makeA1ListReply(overrides: Partial<QueueListReply> = {}): QueueListReply {
+  const reply: Partial<QueueListReply> = makeQueueListReply(overrides);
+  delete reply.companyFilter;
+  return reply as QueueListReply;
 }
 
 export function makeQueueAllRow(

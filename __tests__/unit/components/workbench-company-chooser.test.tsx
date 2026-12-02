@@ -1,0 +1,508 @@
+/** @jest-environment jsdom */
+//
+// Facelift F3 S1R-a2 (spec §15.10, approved by Kris 2026-12-02 with its copy;
+// plan A2-5 to A2-7, REV 2.1 FV-1, FV-4, FV-7, FV-9, FV-12) — EACH USER
+// CHOOSES WHICH OF THEIR COMPANIES THE TO PACK SCREEN SHOWS.
+//
+//   1. `CompanyChooser` alone (presentational): nothing with fewer than 2
+//      memberships; a "Companies" button opening one checkbox per company in
+//      the list's order; the last checked box disabled, with its
+//      `aria-description`; each change reports the new ids and closes the menu.
+//   2. `showingLine` (pure): every form of the scope line.
+//   3. `ToPackList` UN-MOCKED: the real `useToPackCompanies`, the real queue
+//      hooks and a real QueryClient, with only `fetch`, `next-auth/react` and
+//      localStorage standing in (FV-1). No queue read before the session has
+//      loaded, and the FIRST To pack read already carries the saved choice; a
+//      read without it is never made. Then the control's placement, the lines
+//      in place (between the stale line and the region; never over Find any
+//      order or the fall-through), and a change of choice never showing
+//      another choice's rows (FV-7).
+//
+// The Radix menu needs the pointer shims of the existing menu suites
+// (`__tests__/components/products/product-actions-menu.test.tsx`, FV-9).
+
+import * as React from "react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+
+jest.mock("next-auth/react", () => ({ useSession: jest.fn() }));
+
+import { useSession } from "next-auth/react";
+import { CompanyChooser } from "@/components/workbench/company-chooser";
+import { ToPackList } from "@/components/workbench/to-pack-list";
+import { showingLine } from "@/lib/workbench/to-pack-copy";
+import type { QueueListReply } from "@/types/workbench-queue";
+import {
+  makeA1ListReply,
+  makeNoMembershipsListReply,
+  makeQueueAllReply,
+  makeQueueListReply,
+  makeQueueRow,
+} from "../../fixtures/workbench-queue";
+
+// ---------------------------------------------------------------------------
+// Radix's menu in jsdom (the recipe of product-actions-menu.test.tsx)
+// ---------------------------------------------------------------------------
+
+class PointerEvent extends MouseEvent {
+  pointerType: string;
+  pointerId: number;
+  constructor(type: string, init: PointerEventInit = {}) {
+    super(type, init);
+    this.pointerType = init.pointerType ?? "";
+    this.pointerId = init.pointerId ?? 0;
+  }
+}
+
+beforeAll(() => {
+  Object.defineProperty(window, "PointerEvent", { value: PointerEvent, configurable: true, writable: true });
+  Element.prototype.hasPointerCapture = jest.fn(() => false) as never;
+  Element.prototype.setPointerCapture = jest.fn() as never;
+  Element.prototype.releasePointerCapture = jest.fn() as never;
+  Element.prototype.scrollIntoView = jest.fn() as never;
+});
+afterAll(() => {
+  delete (window as unknown as { PointerEvent?: unknown }).PointerEvent;
+});
+
+// VERBATIM (spec §15.10, plan A2-6, A2-7, FV-9).
+const COMPANIES = "Companies";
+const LAST_STAYS = "At least one company stays chosen.";
+const NOT_APPLIED = "Couldn't apply your company choice. Showing all of them.";
+const NOT_LOADED = "Couldn't load your companies.";
+
+const ADVANCED = { id: "co-a", name: "Advanced Research Pep" };
+const AWAKE = { id: "co-b", name: "Awake" };
+const CEDAR = { id: "co-c", name: "Cedar" };
+
+const companiesButton = () => screen.queryByRole("button", { name: COMPANIES });
+const boxes = () => within(screen.getByRole("menu")).getAllByRole("menuitemcheckbox");
+
+// ===========================================================================
+// 1. CompanyChooser alone
+// ===========================================================================
+
+describe("[A2-6] CompanyChooser: props only", () => {
+  function setup(companies: Array<{ id: string; name: string }>, chosen: string[]) {
+    const onChange = jest.fn();
+    render(<CompanyChooser companies={companies} chosen={chosen} onChange={onChange} />);
+    return onChange;
+  }
+
+  it.each([
+    ["no membership", []],
+    ["one membership", [ADVANCED]],
+  ])("%s: nothing to choose, so nothing renders", (_label, companies) => {
+    const { container } = render(<CompanyChooser companies={companies} chosen={companies.map((c) => c.id)} onChange={jest.fn()} />);
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("two or more: a Companies button opening one checkbox per company, in the list's order, checked when chosen", async () => {
+    const user = userEvent.setup();
+    setup([ADVANCED, AWAKE, CEDAR], ["co-a", "co-c"]);
+    expect(companiesButton()).toHaveAttribute("aria-haspopup", "menu");
+    await user.click(companiesButton()!);
+    expect(boxes().map((box) => box.textContent)).toEqual(["Advanced Research Pep", "Awake", "Cedar"]);
+    expect(boxes().map((box) => box.getAttribute("aria-checked"))).toEqual(["true", "false", "true"]);
+    // Two checked: neither is the last.
+    for (const box of boxes()) expect(box).not.toHaveAttribute("aria-disabled");
+  });
+
+  it("the last checked box is disabled, with its aria-description, and a press on it changes nothing", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    const onChange = setup([ADVANCED, AWAKE], ["co-b"]);
+    await user.click(companiesButton()!);
+    const [advanced, awake] = boxes();
+    expect(awake).toHaveAttribute("aria-checked", "true");
+    expect(awake).toHaveAttribute("aria-disabled", "true");
+    expect(awake).toHaveAttribute("aria-description", LAST_STAYS);
+    expect(advanced).not.toHaveAttribute("aria-disabled");
+    expect(advanced).not.toHaveAttribute("aria-description");
+    await user.click(awake);
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("unchecking reports the rest, in the list's order, and the menu closes (one change, one read)", async () => {
+    const user = userEvent.setup();
+    const onChange = setup([ADVANCED, AWAKE, CEDAR], ["co-c", "co-a", "co-b"]);
+    await user.click(companiesButton()!);
+    await user.click(boxes()[1]);
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith(["co-a", "co-c"]);
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  });
+
+  it("checking adds it, in the list's order", async () => {
+    const user = userEvent.setup();
+    const onChange = setup([ADVANCED, AWAKE, CEDAR], ["co-c"]);
+    await user.click(companiesButton()!);
+    await user.click(boxes()[0]);
+    expect(onChange).toHaveBeenCalledWith(["co-a", "co-c"]);
+  });
+});
+
+// ===========================================================================
+// 2. showingLine, every form
+// ===========================================================================
+
+describe("[A2-7, FV-4] showingLine", () => {
+  const LIST = [ADVANCED, AWAKE, CEDAR];
+
+  it("one company, named: 'Showing {name} only.'", () => {
+    expect(showingLine({ ids: ["co-b"], of: 3 }, true, LIST)).toBe("Showing Awake only.");
+  });
+
+  it("several, named: 'Showing {k} of {of} companies: {names}.', names in the LIST's order", () => {
+    expect(showingLine({ ids: ["co-c", "co-a"], of: 3 }, true, LIST)).toBe(
+      "Showing 2 of 3 companies: Advanced Research Pep, Cedar."
+    );
+  });
+
+  it("an echoed id the list does not name (or no list): 'Showing {k} of your {of} companies.'", () => {
+    expect(showingLine({ ids: ["co-a", "co-z"], of: 3 }, true, LIST)).toBe("Showing 2 of your 3 companies.");
+    expect(showingLine({ ids: ["co-b"], of: 2 }, true, [])).toBe("Showing 1 of your 2 companies.");
+  });
+
+  it("FV-4: every membership echoed is NOTHING to say", () => {
+    expect(showingLine({ ids: ["co-a", "co-b", "co-c"], of: 3 }, true, LIST)).toBeNull();
+    expect(showingLine({ ids: ["co-a"], of: 1 }, true, [ADVANCED])).toBeNull();
+  });
+
+  it("a read that SENT a choice and got no echo (null, or absent from an older server): couldn't apply", () => {
+    expect(showingLine(null, true, LIST)).toBe(NOT_APPLIED);
+    expect(showingLine(undefined, true, LIST)).toBe(NOT_APPLIED);
+  });
+
+  it("no choice sent and no echo: nothing", () => {
+    expect(showingLine(null, false, LIST)).toBeNull();
+    expect(showingLine(undefined, false, LIST)).toBeNull();
+  });
+});
+
+// ===========================================================================
+// 3. ToPackList, un-mocked
+// ===========================================================================
+
+type Session = { data: unknown; status: "loading" | "authenticated" | "unauthenticated" };
+const signedIn = (id: number): Session => ({ data: { user: { id, isAdmin: false } }, status: "authenticated" });
+const LOADING: Session = { data: null, status: "loading" };
+const KEY = (id: number) => `workbench.toPack.companies.${id}`;
+
+type Answer = () => Promise<Response>;
+const ok = (body: unknown): Answer => async () => ({ ok: true, status: 200, json: async () => body }) as unknown as Response;
+const refused = (status: number): Answer => async () =>
+  ({ ok: false, status, json: async () => ({ error: "busy", code: "QUEUE_UNAVAILABLE" }) }) as unknown as Response;
+const never: Answer = () => new Promise<Response>(() => undefined);
+
+const companiesBody = (...rows: Array<{ id: string; name: string }>) => ({
+  companies: rows.map((row) => ({ ...row, slug: row.id, createdAt: "2026-01-01", updatedAt: "2026-01-01" })),
+});
+
+/** One To pack row per company, so a narrowed reply is visible. */
+const ROW_OF: Record<string, ReturnType<typeof makeQueueRow>> = {
+  "co-a": makeQueueRow({ id: "a-1", orderNumber: "1001" }),
+  "co-b": makeQueueRow({ id: "b-1", orderNumber: "2001" }),
+  "co-c": makeQueueRow({ id: "c-1", orderNumber: "3001" }),
+};
+
+let session: Session;
+let memberships: string[];
+let companiesAnswers: Answer[];
+/** A case's own answer for the queue; the default is `serverReply`. */
+let queueAnswer: ((url: URL) => Answer) | null;
+let fetchMock: jest.Mock;
+let client: QueryClient;
+
+/** The server's rule (A2-2), small: the memberships that exactly match, else all of them, echoed. */
+function serverReply(url: URL): QueueListReply {
+  const raw = url.searchParams.get("companies");
+  const applied = raw === null ? [] : memberships.filter((id) => raw.split(",").includes(id)).sort();
+  const scope = applied.length > 0 ? applied : memberships;
+  const orders = url.searchParams.get("view") === "older" ? [] : scope.map((id) => ROW_OF[id]).filter(Boolean);
+  return makeQueueListReply({
+    orders,
+    companyFilter: applied.length > 0 ? { ids: applied, of: memberships.length } : null,
+  });
+}
+
+const queueCalls = () =>
+  fetchMock.mock.calls
+    .map(([u]) => new URL(String(u), "http://x"))
+    .filter((url) => url.pathname === "/api/workbench/queue");
+const listCalls = (view: string) => queueCalls().filter((url) => url.searchParams.get("view") === view);
+
+beforeEach(() => {
+  localStorage.clear();
+  session = signedIn(7);
+  (useSession as jest.Mock).mockImplementation(() => session);
+  memberships = ["co-a", "co-b"];
+  companiesAnswers = [ok(companiesBody(ADVANCED, AWAKE))];
+  queueAnswer = null;
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  fetchMock = jest.fn(async (input: unknown) => {
+    const url = new URL(String(input), "http://x");
+    if (url.pathname === "/api/companies/user") {
+      return (companiesAnswers.length > 1 ? companiesAnswers.shift()! : companiesAnswers[0])();
+    }
+    if (url.pathname === "/api/workbench/queue") {
+      if (queueAnswer !== null) return queueAnswer(url)();
+      if (url.searchParams.get("view") === "all") return ok(makeQueueAllReply({ orders: [] }))();
+      return ok(serverReply(url))();
+    }
+    throw new Error(`unexpected fetch: ${url.pathname}`);
+  });
+  global.fetch = fetchMock as unknown as typeof fetch;
+});
+
+afterEach(() => {
+  client.clear();
+});
+
+type Props = React.ComponentProps<typeof ToPackList>;
+function renderList(over: Partial<Props> = {}) {
+  const props: Props = {
+    selectedOrder: null,
+    onClear: jest.fn(),
+    onOrderSelected: jest.fn(),
+    opening: null,
+    openError: null,
+    onRetryOpen: jest.fn(),
+    noLocation: false,
+    locationList: { isLoading: false, loadFailed: false, count: 2 },
+    stockLoading: false,
+    stockFailed: false,
+    onRetryStock: jest.fn(),
+    ...over,
+  };
+  const tree = () => (
+    <QueryClientProvider client={client}>
+      <ToPackList {...props} />
+    </QueryClientProvider>
+  );
+  const view = render(tree());
+  return { rerender: () => view.rerender(tree()) };
+}
+
+const region = () => screen.getByTestId("to-pack-region");
+const scopeLine = () => screen.queryByTestId("to-pack-scope-line");
+const skeletons = () => region().querySelectorAll(".animate-pulse");
+const save = (ids: string[] | null) => localStorage.setItem(KEY(7), JSON.stringify(ids));
+
+describe("[FV-1] un-mocked: no queue read before the session has loaded; the FIRST To pack read carries the saved choice", () => {
+  it("loading: 0 queue requests and the skeleton; authenticated: the first request carries companies=, and none ever goes without it", async () => {
+    save(["co-b"]);
+    session = LOADING;
+    const { rerender } = renderList();
+    await act(async () => {});
+    expect(queueCalls()).toHaveLength(0);
+    expect(skeletons().length).toBeGreaterThan(0);
+
+    session = signedIn(7);
+    rerender();
+    await waitFor(() => expect(queueCalls().length).toBeGreaterThan(0));
+    const [first] = queueCalls();
+    expect(first.searchParams.get("view")).toBe("to-pack");
+    expect(first.searchParams.get("companies")).toBe("co-b");
+
+    // The company list lands, the choice is intersected again (same ids, same key): still nothing without it.
+    await screen.findByText("Showing Awake only.");
+    expect(screen.getByText("#2001")).toBeInTheDocument();
+    expect(screen.queryByText("#1001")).toBeNull();
+    expect(queueCalls().every((url) => url.searchParams.get("companies") === "co-b")).toBe(true);
+  });
+
+  it("with the company list still loading, the saved choice already rides the first read (the server intersects)", async () => {
+    save(["co-b"]);
+    companiesAnswers = [never];
+    renderList();
+    await waitFor(() => expect(listCalls("to-pack").length).toBe(1));
+    expect(listCalls("to-pack")[0].searchParams.get("companies")).toBe("co-b");
+  });
+
+  it("nothing saved: the first read is today's, with no companies param", async () => {
+    renderList();
+    await waitFor(() => expect(listCalls("to-pack").length).toBe(1));
+    expect(listCalls("to-pack")[0].search).toBe("?view=to-pack");
+  });
+});
+
+describe("[A2-6, FV-9] the Companies button in the header row", () => {
+  it("after Find any order, outside the header text, once the list holds 2 or more memberships", async () => {
+    renderList();
+    await screen.findByRole("button", { name: COMPANIES });
+    const findAny = screen.getByRole("button", { name: "Find any order" });
+    const button = companiesButton()!;
+    expect(findAny.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // Outside the header text's block (OC-2b), and the row may wrap at 390 px.
+    const headerText = screen.getByText("2 to pack").parentElement!;
+    expect(headerText.contains(button)).toBe(false);
+    expect(headerText.parentElement!.className).toContain("flex-wrap");
+  });
+
+  it("hidden with one membership", async () => {
+    memberships = ["co-a"];
+    companiesAnswers = [ok(companiesBody(ADVANCED))];
+    renderList();
+    await screen.findByText("#1001");
+    await act(async () => {});
+    expect(companiesButton()).toBeNull();
+  });
+
+  it("hidden while Find any order is on, and back with To pack", async () => {
+    const user = userEvent.setup();
+    renderList();
+    await screen.findByRole("button", { name: COMPANIES });
+    await user.click(screen.getByRole("button", { name: "Find any order" }));
+    expect(companiesButton()).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Back to To pack" }));
+    expect(companiesButton()).not.toBeNull();
+  });
+
+  it("a change saves the ids, reads the new choice, and never shows another choice's rows meanwhile (FV-7)", async () => {
+    const user = userEvent.setup();
+    renderList();
+    await screen.findByText("#2001");
+    expect(screen.getByText("#1001")).toBeInTheDocument();
+
+    // The next read hangs, so what shows meanwhile is visible.
+    queueAnswer = () => never;
+    await user.click(companiesButton()!);
+    await user.click(within(screen.getByRole("menu")).getByRole("menuitemcheckbox", { name: "Awake" }));
+    expect(localStorage.getItem(KEY(7))).toBe(JSON.stringify(["co-a"]));
+    await waitFor(() => expect(listCalls("to-pack").at(-1)!.searchParams.get("companies")).toBe("co-a"));
+    expect(screen.queryByText("#2001")).toBeNull();
+    expect(screen.queryByText("#1001")).toBeNull();
+    expect(skeletons().length).toBeGreaterThan(0);
+  });
+
+  it("both list reads carry the same choice: the Older fold reads with it too", async () => {
+    const user = userEvent.setup();
+    save(["co-b"]);
+    renderList();
+    await screen.findByText("Showing Awake only.");
+    await user.click(screen.getByRole("button", { name: /^Older than a week/ }));
+    await waitFor(() => expect(listCalls("older")).toHaveLength(1));
+    expect(listCalls("older")[0].searchParams.get("companies")).toBe("co-b");
+  });
+});
+
+describe("[A2-7, FV-9, FV-12] the lines, from the To pack read's echo", () => {
+  it("named, one: 'Showing Awake only.', between the stale line and the region", async () => {
+    save(["co-b"]);
+    renderList();
+    const line = await screen.findByText("Showing Awake only.");
+    expect(line).toBe(scopeLine());
+    expect(line.compareDocumentPosition(region()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // A refresh fails over the rows on screen: the stale line comes first, then the scope line.
+    queueAnswer = () => refused(503);
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ["workbench-queue", "to-pack"] });
+    });
+    const stale = await screen.findByText(/couldn't refresh/);
+    expect(stale.compareDocumentPosition(scopeLine()!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(scopeLine()).toHaveTextContent("Showing Awake only.");
+  });
+
+  it("named, several: names in the list's order", async () => {
+    memberships = ["co-a", "co-b", "co-c"];
+    companiesAnswers = [ok(companiesBody(ADVANCED, AWAKE, CEDAR))];
+    save(["co-c", "co-a"]);
+    renderList();
+    await screen.findByText("Showing 2 of 3 companies: Advanced Research Pep, Cedar.");
+  });
+
+  it("the list failed: the unnamed fallback, and 'Couldn't load your companies.' under the header row (no Retry)", async () => {
+    companiesAnswers = [refused(500)];
+    save(["co-b"]);
+    renderList();
+    await screen.findByText("Showing 1 of your 2 companies.");
+    const notLoaded = await screen.findByText(NOT_LOADED);
+    // Directly under the header row: the row holding Find any order comes right before it.
+    expect(notLoaded.previousElementSibling!.contains(screen.getByRole("button", { name: "Find any order" }))).toBe(true);
+    expect(within(notLoaded.parentElement!).queryByRole("button", { name: /retry/i })).toBeNull();
+    // The choice still went out: the server checks it.
+    expect(listCalls("to-pack")[0].searchParams.get("companies")).toBe("co-b");
+  });
+
+  it("the list failed with NOTHING saved: no 'Couldn't load your companies.' (OC-11)", async () => {
+    companiesAnswers = [refused(500)];
+    renderList();
+    await screen.findByText("#1001");
+    await act(async () => {});
+    expect(screen.queryByText(NOT_LOADED)).toBeNull();
+    expect(scopeLine()).toBeNull();
+  });
+
+  it("FV-4: an echo of every membership says nothing (the list failed, so the saved pair was sent as is)", async () => {
+    companiesAnswers = [refused(500)];
+    save(["co-a", "co-b"]);
+    renderList();
+    await screen.findByText("#1001");
+    await act(async () => {});
+    expect(listCalls("to-pack")[0].searchParams.get("companies")).toBe("co-a,co-b");
+    expect(scopeLine()).toBeNull();
+  });
+
+  it("a choice sent and an echo of null (nothing matched): couldn't apply", async () => {
+    companiesAnswers = [never];
+    save(["co-gone"]);
+    renderList();
+    await screen.findByText(NOT_APPLIED);
+    expect(screen.getByText("#1001")).toBeInTheDocument();
+    expect(screen.getByText("#2001")).toBeInTheDocument();
+  });
+
+  it("[Skew] a choice sent to an S1R-a1 server (no echo at all): couldn't apply", async () => {
+    save(["co-b"]);
+    queueAnswer = (url) =>
+      ok(url.searchParams.get("view") === "all" ? makeQueueAllReply({ orders: [] }) : makeA1ListReply({ orders: [ROW_OF["co-a"], ROW_OF["co-b"]] }));
+    renderList();
+    await screen.findByText(NOT_APPLIED);
+    expect(listCalls("to-pack")[0].searchParams.get("companies")).toBe("co-b");
+  });
+
+  it("no choice and an S1R-a1 server: nothing", async () => {
+    queueAnswer = () => ok(makeA1ListReply({ orders: [ROW_OF["co-a"]] }));
+    renderList();
+    await screen.findByText("#1001");
+    await act(async () => {});
+    expect(scopeLine()).toBeNull();
+  });
+
+  it("no line while the search falls through to 'Found in all orders'", async () => {
+    const user = userEvent.setup();
+    save(["co-b"]);
+    renderList();
+    await screen.findByText("Showing Awake only.");
+    await user.type(screen.getByRole("textbox", { name: "Search order number" }), "9999");
+    await screen.findByText("Found in all orders", {}, { timeout: 3000 });
+    expect(scopeLine()).toBeNull();
+    // Find any order's read is across every company: it never carries the choice.
+    await waitFor(() => expect(listCalls("all").length).toBeGreaterThan(0));
+    expect(listCalls("all").every((url) => !url.searchParams.has("companies"))).toBe(true);
+  });
+
+  it("no line, and no 'Couldn't load' line, while Find any order is on", async () => {
+    const user = userEvent.setup();
+    companiesAnswers = [refused(500)];
+    save(["co-b"]);
+    renderList();
+    await screen.findByText(NOT_LOADED);
+    await screen.findByText("Showing 1 of your 2 companies.");
+    await user.click(screen.getByRole("button", { name: "Find any order" }));
+    expect(scopeLine()).toBeNull();
+    expect(screen.queryByText(NOT_LOADED)).toBeNull();
+    await waitFor(() => expect(listCalls("all").length).toBeGreaterThan(0));
+    expect(listCalls("all").every((url) => !url.searchParams.has("companies"))).toBe(true);
+  });
+
+  it("no line on the no-memberships reply", async () => {
+    save(["co-b"]);
+    queueAnswer = () => ok(makeNoMembershipsListReply());
+    renderList();
+    await screen.findByText("You aren't a member of any store yet. Ask an admin to add you.");
+    expect(scopeLine()).toBeNull();
+  });
+});

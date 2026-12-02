@@ -19,6 +19,12 @@
  * (rollback skew) does not, so every client guard and reader tolerates them
  * ABSENT at runtime. The S1 guards ignore unknown keys, so an S1 tab reads an
  * S1R reply; `__tests__/fixtures/s1-guards-828b2fa.ts` pins that.
+ *
+ * F3 S1R-a2 (plan A2-3, REV 2.1 FV-3): the list reply gains `companyFilter`,
+ * REQUIRED here by the same rule; the client tolerates it absent (an S1 or
+ * S1R-a1 server), and `__tests__/fixtures/s1r-a1-guards-59bcac4.ts` holds the
+ * S1R-a1 list guards an a2 reply must still pass. The Show all and order
+ * replies are unchanged.
  */
 
 import type { DeductionReason, DeductionState, OrderDeduction } from '@/lib/reconciliation/order-deduction-state';
@@ -63,6 +69,16 @@ export type QueueListReply = {
   definitions: { toPack: string; partly: string; older: string; unknown: string };
   truncated: boolean;
   orders: QueueRow[];
+  /**
+   * F3 S1R-a2 (spec §15.10; plan A2-3, REV 2.1 FV-4): what the company choice
+   * narrowed this reply to, in the server's own words. `ids` are the caller's
+   * memberships that exactly matched a requested id, sorted ascending; `of` is
+   * the caller's membership count. null exactly when no filter was sent or
+   * none of it matched (the reply then covers ALL the caller's companies), and
+   * on the no-memberships reply. Never normalised: choosing every membership
+   * echoes `{ ids: all, of }`. An S1 or S1R-a1 server sends no key at all.
+   */
+  companyFilter: { ids: string[]; of: number } | null;
 };
 
 export type QueueAllReply = {

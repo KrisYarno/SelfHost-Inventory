@@ -111,6 +111,10 @@ jest.mock("@/hooks/use-workbench-queue", () => ({
   },
 }));
 
+jest.mock("@/hooks/use-to-pack-companies", () => ({
+  useToPackCompanies: () => ({ ready: true, companies: null, list: [], loadFailed: false, chosen: [], setChosen: () => undefined }),
+}));
+
 import { ToPackList } from "@/components/workbench/to-pack-list";
 import { UnmappedItemsAlert } from "@/components/workbench/unmapped-items-alert";
 import { useWorkbench } from "@/hooks/use-workbench";

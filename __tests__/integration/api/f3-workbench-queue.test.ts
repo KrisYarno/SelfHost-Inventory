@@ -39,6 +39,14 @@
  * before S1R-a1 still reads the classification alone, with the same
  * assertions. A guard case pins that inertness, and the floor's own cases move
  * the clock beside it (`jest.setSystemTime`).
+ *
+ * F3 S1R-a2 (plan A2-1 to A2-3, REV 2.1 FV-3, FV-4, FV-8; spec §15.10): the
+ * `companies` param, its four verbatim 400s in their precedence, last-wins and
+ * the fold; the core's intersection (never widening, no read keyed by a
+ * requested id, admins bound the same), its belts, and the `companyFilter`
+ * echo (null iff no filter or nothing matched; never normalised). The one
+ * authorized edit to a case above: the no-memberships `toEqual` gains
+ * `companyFilter: null`.
  */
 
 jest.mock("@/lib/prisma", () => ({
@@ -81,6 +89,7 @@ import {
   FIXTURE_DEFINITIONS,
   QUEUE_ALL_REPLY_KEYS,
   QUEUE_ALL_ROW_KEYS,
+  QUEUE_COMPANY_FILTER_KEYS,
   QUEUE_COUNTS_KEYS,
   QUEUE_DEDUCTION_KEYS,
   QUEUE_DEFINITIONS_KEYS,
@@ -89,12 +98,14 @@ import {
   QUEUE_ORDER_ROW_KEYS,
   QUEUE_ROW_KEYS,
   QUEUE_STORE_KEYS,
+  makeA1ListReply,
   makeQueueListReply,
   makeQueueOrderReply,
   makeQueueRow,
   makeS1ListReply,
 } from "../../fixtures/workbench-queue";
-import { isQueueOrderReply as s1IsQueueOrderReply } from "../../fixtures/s1-guards-828b2fa";
+import { isListReply as s1IsListReply, isQueueOrderReply as s1IsQueueOrderReply } from "../../fixtures/s1-guards-828b2fa";
+import { isListReply as a1IsListReply } from "../../fixtures/s1r-a1-guards-59bcac4";
 
 // ---------------------------------------------------------------------------
 // The fake database
@@ -518,6 +529,7 @@ describe("scope", () => {
         definitions: FIXTURE_DEFINITIONS,
         truncated: false,
         orders: [],
+        companyFilter: null,
       });
     }
     const all = await get("?view=all");
@@ -1908,5 +1920,339 @@ describe("[F3 S1R-a F6] makeS1ListReply builds the S1 shape the client's rollbac
     const s1: any = makeS1ListReply({ orders: [makeQueueRow(), UNKNOWN] });
     expect(s1.counts).toEqual({ toPack: 1, partly: 1, older: 0 });
     expect((makeS1ListReply({ scope: "no-memberships", counts: null, orders: [] }) as any).counts).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F3 S1R-a2: each user chooses which of their companies To pack shows
+// (plan A2-1 to A2-3, REV 2.1 FV-3, FV-4, FV-8; spec §15.10)
+// ---------------------------------------------------------------------------
+
+/** VERBATIM (plan A2-1): the four 400 sentences. None repeats the input. */
+const ZERO_IDS = "companies must name at least one company";
+const TOO_MANY = "companies must name at most 20 companies";
+const TOO_LONG = "each company id must be 1 to 191 characters";
+const LIST_ONLY = "companies is only valid with view=to-pack or view=older";
+
+/**
+ * The member belongs to co-a and co-b; co-other is a company they are not a
+ * member of. Unfiltered To pack: a-pack, a-partly, b-pack, b-unknown; Older:
+ * a-older, b-older; x-pack never.
+ */
+function a2Queue(): OrderSpec[] {
+  return [
+    { id: "a-pack", companyId: CO_A, externalCreatedAt: ago(1 * DAY) },
+    {
+      id: "a-partly",
+      companyId: CO_A,
+      externalCreatedAt: ago(2 * DAY),
+      items: [{ productId: 1, quantity: 5, fulfilledQty: 2 }],
+      ledger: [{ productId: 1, out: 2 }],
+    },
+    { id: "a-older", companyId: CO_A, externalCreatedAt: ago(10 * DAY) },
+    { id: "b-pack", companyId: CO_B, integrationId: INT_B, externalCreatedAt: ago(1 * DAY + 60_000) },
+    // The matcher refuses a negative quantity: unknown (Couldn't check).
+    { id: "b-unknown", companyId: CO_B, integrationId: INT_B, externalCreatedAt: ago(3 * DAY), items: [{ productId: 3, quantity: -1 }] },
+    { id: "b-older", companyId: CO_B, integrationId: INT_B, externalCreatedAt: ago(20 * DAY) },
+    { id: "x-pack", companyId: CO_OTHER, externalCreatedAt: ago(1 * DAY) },
+  ];
+}
+
+/** Every argument any fake delegate was called with, as one string: a requested id must never appear in it. */
+const everyReadArgument = () =>
+  JSON.stringify(
+    [
+      db.userCompany.findMany,
+      db.userCompany.findFirst,
+      db.externalOrder.findMany,
+      db.externalOrder.findUnique,
+      db.externalOrder.findFirst,
+      db.externalOrderItem.findMany,
+      db.product.findMany,
+      db.$queryRaw,
+    ].map((fn) => fn.mock.calls),
+  );
+
+/** The companies every list read was scoped to (the ids read and every chunk's rows). */
+const scopesRead = () =>
+  db.externalOrder.findMany.mock.calls
+    .map((c) => c[0].where?.companyId)
+    .filter((scope) => scope !== undefined);
+
+describe("[F3 S1R-a2 A2-1] the companies param: the four 400s, verbatim, before any read", () => {
+  const ids21 = Array.from({ length: 21 }, (_, i) => `co-${i}`).join(",");
+  const id192 = "c".repeat(192);
+
+  it.each([
+    ["an empty value", "?companies=", ZERO_IDS],
+    ["only a comma", "?companies=,", ZERO_IDS],
+    ["only a space", "?companies=%20", ZERO_IDS],
+    ["commas and spaces", "?view=older&companies=%20,%20,", ZERO_IDS],
+    ["21 ids", `?companies=${ids21}`, TOO_MANY],
+    ["a 192-character id", `?companies=co-a,${id192}`, TOO_LONG],
+    ["with view=all", "?view=all&companies=co-a", LIST_ONLY],
+    ["with view=all and a cursor", "?view=all&cursor=o1&companies=co-a", LIST_ONLY],
+    ["with orderId", "?orderId=o1&companies=co-a", LIST_ONLY],
+  ])("%s: 400 %j", async (_label, query, message) => {
+    install(seed(a2Queue()));
+    const res = await get(query);
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: message, code: QUEUE_ERROR_CODES.validation });
+    expect(db.userCompany.findMany).not.toHaveBeenCalled();
+    expect(db.externalOrder.findMany).not.toHaveBeenCalled();
+    expect(db.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("a raw value over 4,000 characters is Zod's 400 (FV-8 step 1), not one of the four", async () => {
+    const res = await get(`?companies=${",".repeat(4001)}`);
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe(QUEUE_ERROR_CODES.validation);
+    expect([ZERO_IDS, TOO_MANY, TOO_LONG, LIST_ONLY]).not.toContain(res.body.error);
+    // 4,000 commas pass Zod and reach the parser: zero ids.
+    expect((await get(`?companies=${",".repeat(4000)}`)).body.error).toBe(ZERO_IDS);
+    expect(db.userCompany.findMany).not.toHaveBeenCalled();
+  });
+
+  it("FV-8's precedence: the combination rule, then zero ids, then the count, then the length", async () => {
+    expect((await get("?view=all&companies=")).body.error).toBe(LIST_ONLY);
+    expect((await get("?orderId=o1&companies=,")).body.error).toBe(LIST_ONLY);
+    // 21 ids, one of them too long: the count speaks.
+    expect((await get(`?companies=${ids21},${id192}`)).body.error).toBe(TOO_MANY);
+    // The older combination rules keep their own sentences ahead of it.
+    expect((await get("?orderId=o1&view=to-pack&companies=co-a")).body.error).toBe(
+      "orderId cannot be combined with view or cursor",
+    );
+    expect(db.userCompany.findMany).not.toHaveBeenCalled();
+  });
+
+  it("the bounds themselves are accepted: 20 ids, a 191-character id (each matching nothing: every membership, echo null)", async () => {
+    install(seed(a2Queue()));
+    const ids20 = Array.from({ length: 20 }, (_, i) => `co-${i}`).join(",");
+    for (const query of [`?companies=${ids20}`, `?companies=${"c".repeat(191)}`]) {
+      const res = await get(query);
+      expect(res.status).toBe(200);
+      expect(res.body.companyFilter).toBeNull();
+      expect(ids(res.body.orders).sort()).toEqual(["a-pack", "a-partly", "b-pack", "b-unknown"]);
+    }
+  });
+
+  it("split, trim, drop the empties, fold the duplicates, IN THAT ORDER: 21 entries that fold to 1 are accepted", async () => {
+    install(seed(a2Queue()));
+    const res = await get(`?companies=${Array.from({ length: 21 }, () => "%20co-b%20").join(",")},,`);
+    expect(res.status).toBe(200);
+    expect(res.body.companyFilter).toEqual({ ids: [CO_B], of: 2 });
+    expect(ids(res.body.orders)).toEqual(["b-unknown", "b-pack"]);
+  });
+
+  it("a repeated param is last-wins (Object.fromEntries), documented and pinned", async () => {
+    install(seed(a2Queue()));
+    expect((await get("?companies=co-a&companies=co-b")).body.companyFilter).toEqual({ ids: [CO_B], of: 2 });
+    expect((await get("?companies=co-b&companies=co-a")).body.companyFilter).toEqual({ ids: [CO_A], of: 2 });
+    expect((await get("?companies=&companies=co-b")).status).toBe(200);
+    // The last one is empty: the zero-ids 400, whatever came before it.
+    const last = await get("?companies=co-b&companies=");
+    expect(last.status).toBe(400);
+    expect(last.body.error).toBe(ZERO_IDS);
+  });
+
+  it("absent: unchanged, and the echo is null", async () => {
+    install(seed(a2Queue()));
+    const res = await get();
+    expect(res.status).toBe(200);
+    expect(res.body.companyFilter).toBeNull();
+    expect(res.body.counts).toEqual({ toPack: 2, partly: 1, older: 2, unknown: 1 });
+    expect(ids(res.body.orders)).toEqual(["b-unknown", "a-partly", "b-pack", "a-pack"]);
+    expect(scopesRead()[0]).toEqual({ in: [CO_A, CO_B] });
+  });
+});
+
+describe("[F3 S1R-a2 A2-2, A2-3] the core applies the caller's own memberships that exactly match, and never widens", () => {
+  beforeEach(() => install(seed(a2Queue())));
+
+  it("a member subset narrows the list AND the counts, and the echo is the applied set with `of`", async () => {
+    const b = await get("?companies=co-b");
+    expect(b.status).toBe(200);
+    expect(ids(b.body.orders)).toEqual(["b-unknown", "b-pack"]);
+    expect(b.body.counts).toEqual({ toPack: 1, partly: 0, older: 1, unknown: 1 });
+    expect(b.body.companyFilter).toEqual({ ids: [CO_B], of: 2 });
+    // The population itself is narrowed: the ids read names co-b only.
+    expect(scopesRead()[0]).toEqual({ in: [CO_B] });
+
+    const older = await get("?view=older&companies=co-a");
+    expect(ids(older.body.orders)).toEqual(["a-older"]);
+    expect(older.body.counts).toEqual({ toPack: 1, partly: 1, older: 1, unknown: 0 });
+    expect(older.body.companyFilter).toEqual({ ids: [CO_A], of: 2 });
+  });
+
+  it("FV-4: never normalised. Every membership chosen echoes them all, sorted, with `of` (not null)", async () => {
+    const res = await get("?companies=co-b,co-a");
+    expect(res.body.companyFilter).toEqual({ ids: [CO_A, CO_B], of: 2 });
+    expect(ids(res.body.orders)).toEqual(["b-unknown", "a-partly", "b-pack", "a-pack"]);
+  });
+
+  it("a non-member named WITH a member: only the member's orders, and the non-member is never in the echo", async () => {
+    const res = await get("?companies=co-other,co-a");
+    expect(ids(res.body.orders)).toEqual(["a-partly", "a-pack"]);
+    expect(res.body.companyFilter).toEqual({ ids: [CO_A], of: 2 });
+    expect(JSON.stringify(res.body)).not.toContain(CO_OTHER);
+    expect(everyReadArgument()).not.toContain(CO_OTHER);
+  });
+
+  it.each([
+    ["a non-member alone", "co-other"],
+    ["a company that does not exist", "co-nowhere"],
+    ["an upper-cased member id", "CO-A"],
+    ["a member id with another case inside", "Co-b"],
+  ])("%s: every membership, echo null, and no other company's orders", async (_label, requested) => {
+    const res = await get(`?companies=${requested}`);
+    expect(res.status).toBe(200);
+    expect(res.body.companyFilter).toBeNull();
+    expect(ids(res.body.orders)).toEqual(["b-unknown", "a-partly", "b-pack", "a-pack"]);
+    expect(res.body.counts).toEqual({ toPack: 2, partly: 1, older: 2, unknown: 1 });
+    expect(ids(res.body.orders)).not.toContain("x-pack");
+    // No read is keyed by the requested id (OC-9), in any statement.
+    expect(everyReadArgument()).not.toContain(requested);
+    expect(scopesRead().every((scope) => JSON.stringify(scope) === JSON.stringify({ in: [CO_A, CO_B] }))).toBe(true);
+  });
+
+  it("the memberships read is the caller's own, once, never the explicit-company branch (OC-9)", async () => {
+    await get("?companies=co-other");
+    expect(db.userCompany.findMany).toHaveBeenCalledTimes(1);
+    expect(db.userCompany.findMany).toHaveBeenCalledWith({ where: { userId: MEMBER.id }, select: { companyId: true } });
+    expect(db.userCompany.findFirst).not.toHaveBeenCalled();
+  });
+
+  it("an admin is bound the same: a non-member company gives the admin's own memberships, echo null, never its orders", async () => {
+    signIn(ADMIN);
+    install(seed(a2Queue(), [{ userId: ADMIN.id, companyId: CO_A }]));
+    const res = await get("?companies=co-other");
+    expect(res.status).toBe(200);
+    expect(res.body.companyFilter).toBeNull();
+    expect(ids(res.body.orders)).toEqual(["a-partly", "a-pack"]);
+    expect(everyReadArgument()).not.toContain(CO_OTHER);
+
+    const mixed = await get("?companies=co-other,co-a");
+    expect(mixed.body.companyFilter).toEqual({ ids: [CO_A], of: 1 });
+    expect(ids(mixed.body.orders)).toEqual(["a-partly", "a-pack"]);
+  });
+
+  it("an admin with no memberships is no-memberships with a filter too, echo null", async () => {
+    signIn(ADMIN);
+    install(seed(a2Queue(), []));
+    const res = await get("?companies=co-a");
+    expect(res.body).toMatchObject({ scope: "no-memberships", counts: null, orders: [], companyFilter: null });
+    expect(db.externalOrder.findMany).not.toHaveBeenCalled();
+  });
+
+  it("the search still filters in memory under a filter, and the counts stay the filtered queue's", async () => {
+    const res = await get("?companies=co-b&search=pack");
+    expect(ids(res.body.orders)).toEqual(["b-pack"]);
+    expect(res.body.counts).toEqual({ toPack: 1, partly: 0, older: 1, unknown: 1 });
+  });
+
+  it("the filtered reply's key set is the seam's allowlist, the echo's too", async () => {
+    const res = await get("?companies=co-b");
+    expect(sortedKeys(res.body)).toEqual(sorted(QUEUE_LIST_REPLY_KEYS));
+    expect(sortedKeys(res.body.companyFilter)).toEqual(sorted(QUEUE_COMPANY_FILTER_KEYS));
+  });
+});
+
+describe("[F3 S1R-a2 A2-2, FV-8] the core's belts: a filter in all or order mode, or an empty one, is a 400 before any read", () => {
+  beforeEach(() => install(seed(a2Queue())));
+
+  const delegates = () => [
+    db.userCompany.findMany,
+    db.userCompany.findFirst,
+    db.externalOrder.findMany,
+    db.externalOrder.findUnique,
+    db.externalOrder.findFirst,
+    db.externalOrderItem.findMany,
+    db.product.findMany,
+    db.$queryRaw,
+    db.$transaction,
+  ];
+
+  it.each([
+    ["order mode", { mode: "order" as const, orderId: "a-pack", companyFilter: [CO_A] }, LIST_ONLY],
+    // Above the order-mode branch: the belt speaks before "orderId is required".
+    ["order mode without an orderId", { mode: "order" as const, companyFilter: [CO_A] }, LIST_ONLY],
+    ["all", { mode: "all" as const, companyFilter: [CO_A] }, LIST_ONLY],
+    ["all, empty", { mode: "all" as const, companyFilter: [] }, LIST_ONLY],
+    ["to-pack, empty", { mode: "to-pack" as const, companyFilter: [] }, ZERO_IDS],
+    ["older, empty", { mode: "older" as const, companyFilter: [] }, ZERO_IDS],
+  ])("%s", async (_label, args, message) => {
+    await expect(readWorkbenchQueue(db as any, { user: MEMBER, now: NOW, ...args })).rejects.toMatchObject({
+      statusCode: 400,
+      code: QUEUE_ERROR_CODES.validation,
+      message,
+    });
+    for (const fn of delegates()) expect(fn).not.toHaveBeenCalled();
+  });
+
+  it("the core alone, the filter as asked: the same intersection as through the route", async () => {
+    const reply: any = await readWorkbenchQueue(db as any, {
+      user: MEMBER,
+      now: NOW,
+      mode: "to-pack",
+      companyFilter: ["co-other", CO_B, "CO-A"],
+    });
+    expect(reply.companyFilter).toEqual({ ids: [CO_B], of: 2 });
+    expect(ids(reply.orders)).toEqual(["b-unknown", "b-pack"]);
+    // Without one, the echo is null.
+    const plain: any = await readWorkbenchQueue(db as any, { user: MEMBER, now: NOW, mode: "to-pack" });
+    expect(plain.companyFilter).toBeNull();
+  });
+});
+
+describe("[F3 S1R-a2 Skew] the S1 and S1R-a1 list guards, frozen verbatim, accept every a2 list reply", () => {
+  it("the real route's filtered, unfiltered and no-memberships replies", async () => {
+    install(seed(a2Queue()));
+    const replies = [
+      (await get()).body,
+      (await get("?companies=co-b")).body,
+      (await get("?view=older&companies=co-a,co-b")).body,
+      (await get("?companies=co-other")).body,
+    ];
+    signIn(STRANGER);
+    replies.push((await get("?companies=co-a")).body);
+    expect(replies.map((body) => body.companyFilter)).toEqual([
+      null,
+      { ids: [CO_B], of: 2 },
+      { ids: [CO_A, CO_B], of: 2 },
+      null,
+      null,
+    ]);
+    for (const body of replies) {
+      expect(s1IsListReply(body)).toBe(true);
+      expect(a1IsListReply(body)).toBe(true);
+    }
+  });
+
+  it("the frozen a1 guard is the real a1 guard: it still rejects what a1 rejected (not vacuous)", () => {
+    expect(a1IsListReply({})).toBe(false);
+    expect(a1IsListReply({ ...makeQueueListReply(), counts: { toPack: 1, partly: 0, older: 0, unknown: "1" } })).toBe(false);
+    expect(a1IsListReply({ ...makeQueueListReply(), definitions: null })).toBe(false);
+    expect(a1IsListReply(makeQueueListReply({ orders: [{ ...makeQueueRow(), id: 7 } as any] }))).toBe(false);
+  });
+});
+
+describe("[F3 S1R-a2 FV-3] the builders: makeQueueListReply's echo defaults to null; the S1 and a1 shapes carry none", () => {
+  it("makeQueueListReply: companyFilter null unless a case names it", () => {
+    expect(makeQueueListReply().companyFilter).toBeNull();
+    expect(makeQueueListReply({ companyFilter: { ids: ["c"], of: 2 } }).companyFilter).toEqual({ ids: ["c"], of: 2 });
+  });
+
+  it("makeS1ListReply deletes it, even when the case named one", () => {
+    const s1 = makeS1ListReply({ companyFilter: { ids: ["c"], of: 2 } });
+    expect(Object.prototype.hasOwnProperty.call(s1, "companyFilter")).toBe(false);
+  });
+
+  it("makeA1ListReply is today's reply without it, nothing else moved", () => {
+    const orders = [makeQueueRow()];
+    const a1: any = makeA1ListReply({ orders, companyFilter: { ids: ["c"], of: 2 } });
+    expect(Object.prototype.hasOwnProperty.call(a1, "companyFilter")).toBe(false);
+    const { companyFilter: _echo, ...rest } = makeQueueListReply({ orders });
+    expect(a1).toEqual(rest);
+    expect(a1IsListReply(a1)).toBe(true);
   });
 });

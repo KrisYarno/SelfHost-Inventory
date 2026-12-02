@@ -42,6 +42,17 @@ import type { QueueAllReply, QueueListReply } from "@/types/workbench-queue";
  * fallback (`owedOf`, the rows' own counts, the client's copy of the
  * definition). `__tests__/fixtures/s1-guards-828b2fa.ts` holds the S1 guards,
  * which an S1R reply must still pass (skew (a)).
+ *
+ * F3 S1R-a2 (spec §15.10; plan A2-3, A2-4, REV 2.1 FV-2, FV-4): the list views
+ * take the To pack company choice, `companies` (optional; absent or null is
+ * every company). With none, the key and the URL are byte-identical to
+ * before; with one, its ids (sorted) ride the key, so a change of choice is a
+ * new read and never shows another choice's rows, and the URL carries
+ * `companies=<id>,<id>`. The reply's `companyFilter` echo is accepted ABSENT
+ * (an S1 or S1R-a1 server), null, or `{ ids, of }` with `of` a positive count
+ * and 1 <= ids.length <= of; any other value is an error (I5).
+ * `__tests__/fixtures/s1r-a1-guards-59bcac4.ts` holds the S1R-a1 list guards,
+ * which an a2 reply must still pass.
  */
 
 const QUEUE_POLL_MS = 30_000;
@@ -92,6 +103,25 @@ function isDefinitions(x: unknown): boolean {
   return isRecord(x) && (x.unknown === undefined || typeof x.unknown === "string");
 }
 
+/**
+ * F3 S1R-a2 (plan A2-3, FV-4): the echo, absent (an S1 or S1R-a1 server),
+ * null (every company), or the ids applied out of `of` memberships, with
+ * 1 <= ids.length <= of.
+ */
+function isCompanyFilter(x: unknown): boolean {
+  if (x === undefined || x === null) return true;
+  return (
+    isRecord(x) &&
+    Array.isArray(x.ids) &&
+    x.ids.every((id) => typeof id === "string") &&
+    typeof x.of === "number" &&
+    Number.isSafeInteger(x.of) &&
+    x.of >= 1 &&
+    x.ids.length >= 1 &&
+    x.ids.length <= x.of
+  );
+}
+
 function isListReply(x: unknown): x is QueueListReply {
   return (
     isRecord(x) &&
@@ -101,7 +131,8 @@ function isListReply(x: unknown): x is QueueListReply {
     isDefinitions(x.definitions) &&
     typeof x.truncated === "boolean" &&
     Array.isArray(x.orders) &&
-    x.orders.every(isRenderableRow)
+    x.orders.every(isRenderableRow) &&
+    isCompanyFilter(x.companyFilter)
   );
 }
 
@@ -151,15 +182,30 @@ function pollAfter(failures: number): number {
   return Math.min(QUEUE_POLL_MS * 2 ** failures, QUEUE_POLL_MAX_MS);
 }
 
-export function useWorkbenchQueue({ view, enabled }: { view: ListView; enabled: boolean }) {
+export function useWorkbenchQueue({
+  view,
+  enabled,
+  companies = null,
+}: {
+  view: ListView;
+  enabled: boolean;
+  /** F3 S1R-a2: the To pack company choice; absent or null is every company (FV-2). */
+  companies?: readonly string[] | null;
+}) {
   // Failed reads in a row, counted by the read itself: react-query's own
   // failure count starts again at every fetch, so it cannot see a streak.
   const failuresRef = useRef(0);
+  // F3 S1R-a2 (A2-4): sorted, so one choice is one key whatever its order. An
+  // empty list names no company: it reads as every company, never as a
+  // `companies=` the route refuses (OC-1).
+  const filter = companies !== null && companies.length > 0 ? [...companies].sort() : null;
   const query = useQuery<QueueListReply>({
-    queryKey: ["workbench-queue", view],
+    queryKey: filter === null ? ["workbench-queue", view] : ["workbench-queue", view, { companies: filter }],
     queryFn: async () => {
       try {
-        const reply = await readQueue(new URLSearchParams({ view }), isListReply);
+        const params = new URLSearchParams({ view });
+        if (filter !== null) params.set("companies", filter.join(","));
+        const reply = await readQueue(params, isListReply);
         failuresRef.current = 0;
         return reply;
       } catch (err) {
