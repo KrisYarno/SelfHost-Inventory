@@ -1591,78 +1591,90 @@ export default function WorkbenchPage() {
           </div>
         </div>
 
-        {/* Right Side - Order Panel (Desktop Only) */}
+        {/* Right Side - Order Panel (Desktop Only). It is exactly as tall as
+            the screen, so it must always leave room for Clear and Complete
+            (2026-12-02 hotfix: on a 1080p screen a full To pack list pushed
+            them below the edge, where nothing could scroll to them). The top
+            block (the queue and the current order) is the part that gives:
+            it scrolls when the screen is short; the cart keeps a floor of
+            8rem; the actions never shrink. With room to spare, nothing
+            changes. `min-h-0` lets the stacked tablet layout shrink it too. */}
         {!isMobile && (
-          <div className="w-full lg:w-96 border-t lg:border-t-0 lg:border-l border-border bg-muted/5 flex flex-col">
-            {/* Order Queue */}
-            <OrderQueue />
+          <div
+            data-testid="order-panel"
+            className="w-full lg:w-96 border-t lg:border-t-0 lg:border-l border-border bg-muted/5 flex min-h-0 flex-col"
+          >
+            <div data-testid="order-panel-top" className="min-h-0 shrink overflow-y-auto">
+              {/* Order Queue */}
+              <OrderQueue />
 
-            {/* Order Header with Order Source Toggle */}
-            <div className="p-4 border-b bg-background">
-              <h2 className="text-lg font-semibold mb-3">Current Order</h2>
+              {/* Order Header with Order Source Toggle */}
+              <div className="p-4 border-b bg-background">
+                <h2 className="text-lg font-semibold mb-3">Current Order</h2>
 
-              {/* Order Source Tabs — F3 S1 (plan M3-4): To pack first, Manual
-                  second (values unchanged), rendered once the mode is resolved. */}
-              {modeReady && (
-                <Tabs
-                  value={orderSource}
-                  onValueChange={handleOrderSourceChange}
-                >
-                  <TabsList className="w-full mb-3">
-                    <TabsTrigger value="wc-order" className="flex-1">To pack</TabsTrigger>
-                    <TabsTrigger value="manual" className="flex-1">Manual</TabsTrigger>
-                  </TabsList>
+                {/* Order Source Tabs — F3 S1 (plan M3-4): To pack first, Manual
+                    second (values unchanged), rendered once the mode is resolved. */}
+                {modeReady && (
+                  <Tabs
+                    value={orderSource}
+                    onValueChange={handleOrderSourceChange}
+                  >
+                    <TabsList className="w-full mb-3">
+                      <TabsTrigger value="wc-order" className="flex-1">To pack</TabsTrigger>
+                      <TabsTrigger value="manual" className="flex-1">Manual</TabsTrigger>
+                    </TabsList>
 
-                  {/* Manual tab: preserve existing text input */}
-                  <TabsContent value="manual">
-                    <div className="space-y-2">
-                      <Label htmlFor="order-reference">Order Reference</Label>
-                      <Input
-                        id="order-reference"
-                        placeholder="Enter order number..."
-                        value={orderReference}
-                        onChange={(e) => setOrderReference(e.target.value)}
-                        className="font-mono"
-                      />
-                    </div>
-                  </TabsContent>
-
-                  {/* To pack tab: the queue (F3 S1, plan M3-3) */}
-                  <TabsContent value="wc-order">
-                    <ToPackList
-                      onOrderSelected={openExternalOrder}
-                      selectedOrder={selectedExternalOrder}
-                      onClear={clearExternalOrder}
-                      opening={openingLive ? opening : null}
-                      openError={openError}
-                      onRetryOpen={retryOpen}
-                      noLocation={selectedLocationId === null}
-                      locationList={locationList}
-                      stockLoading={!stockArrived && !stockFailed}
-                      stockFailed={stockFailed}
-                      onRetryStock={refetchProducts}
-                    />
-                    {unmappedExternalItems.length > 0 && (
-                      <div className="mt-2">
-                        <UnmappedItemsAlert
-                          items={unmappedExternalItems}
-                          integrationId={selectedExternalOrder?.integrationId}
-                          onItemMapped={refetchExternalOrder}
+                    {/* Manual tab: preserve existing text input */}
+                    <TabsContent value="manual">
+                      <div className="space-y-2">
+                        <Label htmlFor="order-reference">Order Reference</Label>
+                        <Input
+                          id="order-reference"
+                          placeholder="Enter order number..."
+                          value={orderReference}
+                          onChange={(e) => setOrderReference(e.target.value)}
+                          className="font-mono"
                         />
                       </div>
-                    )}
-                  </TabsContent>
-                </Tabs>
-              )}
+                    </TabsContent>
+
+                    {/* To pack tab: the queue (F3 S1, plan M3-3) */}
+                    <TabsContent value="wc-order">
+                      <ToPackList
+                        onOrderSelected={openExternalOrder}
+                        selectedOrder={selectedExternalOrder}
+                        onClear={clearExternalOrder}
+                        opening={openingLive ? opening : null}
+                        openError={openError}
+                        onRetryOpen={retryOpen}
+                        noLocation={selectedLocationId === null}
+                        locationList={locationList}
+                        stockLoading={!stockArrived && !stockFailed}
+                        stockFailed={stockFailed}
+                        onRetryStock={refetchProducts}
+                      />
+                      {unmappedExternalItems.length > 0 && (
+                        <div className="mt-2">
+                          <UnmappedItemsAlert
+                            items={unmappedExternalItems}
+                            integrationId={selectedExternalOrder?.integrationId}
+                            onItemMapped={refetchExternalOrder}
+                          />
+                        </div>
+                      )}
+                    </TabsContent>
+                  </Tabs>
+                )}
+              </div>
             </div>
 
             {/* Order Items — read-only while the order is being updated (FR2-1). */}
-            <div className="flex-1 overflow-hidden">
+            <div data-testid="order-panel-cart" className="flex-1 min-h-32 overflow-hidden">
               <OrderList readOnly={orderUpdating} />
             </div>
 
-            {/* Order Actions */}
-            <div className="p-4 border-t bg-background space-y-3">
+            {/* Order Actions — never shrink: Clear and Complete stay on screen. */}
+            <div data-testid="order-panel-actions" className="shrink-0 p-4 border-t bg-background space-y-3">
               <div className="flex items-center justify-between text-sm">
                 <span className="text-muted-foreground">Total items:</span>
                 <span className="font-medium">{getTotalItems()}</span>
