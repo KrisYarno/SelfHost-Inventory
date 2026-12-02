@@ -20,9 +20,18 @@
 //
 // The Radix menu needs the pointer shims of the existing menu suites
 // (`__tests__/components/products/product-actions-menu.test.tsx`, FV-9).
+//
+// F3 S1R-a2 FR1, still un-mocked: a saved choice that lost EVERY company says
+// "Couldn't apply ..." with 2 or more memberships, sends no `companies=`, and
+// a choice clears it (CR-1); the button and "Couldn't load your companies."
+// hide over the search fall-through (CR-4); the button goes when the session
+// has no user key (OC-5, with the real hook); the chevron is `aria-hidden`
+// and the header text takes `basis-48` only beside the button (CR-7 (5), (4)).
+// The gates only a stubbed hook can isolate (OC-5's `canChoose` alone, the
+// empty-choice belt) are in `workbench-company-chooser-gates.test.tsx`.
 
 import * as React from "react";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
@@ -31,6 +40,7 @@ jest.mock("next-auth/react", () => ({ useSession: jest.fn() }));
 import { useSession } from "next-auth/react";
 import { CompanyChooser } from "@/components/workbench/company-chooser";
 import { ToPackList } from "@/components/workbench/to-pack-list";
+import { useToPackCompanies } from "@/hooks/use-to-pack-companies";
 import { showingLine } from "@/lib/workbench/to-pack-copy";
 import type { QueueListReply } from "@/types/workbench-queue";
 import {
@@ -140,6 +150,13 @@ describe("[A2-6] CompanyChooser: props only", () => {
     await user.click(boxes()[0]);
     expect(onChange).toHaveBeenCalledWith(["co-a", "co-c"]);
   });
+
+  it("[FR1 CR-7 (5)] the chevron is decoration: aria-hidden, so the button's name is 'Companies' alone", () => {
+    setup([ADVANCED, AWAKE], ["co-a"]);
+    const chevron = companiesButton()!.querySelector("svg");
+    expect(chevron).not.toBeNull();
+    expect(chevron).toHaveAttribute("aria-hidden", "true");
+  });
 });
 
 // ===========================================================================
@@ -177,6 +194,17 @@ describe("[A2-7, FV-4] showingLine", () => {
   it("no choice sent and no echo: nothing", () => {
     expect(showingLine(null, false, LIST)).toBeNull();
     expect(showingLine(undefined, false, LIST)).toBeNull();
+  });
+
+  it("[FR1 CR-1] a saved choice that lost every company (none sent) and no echo: couldn't apply", () => {
+    expect(showingLine(null, false, LIST, true)).toBe(NOT_APPLIED);
+    expect(showingLine(undefined, false, LIST, true)).toBe(NOT_APPLIED);
+    expect(showingLine(null, false, LIST, false)).toBeNull();
+  });
+
+  it("[FR1 CR-1] `lost` never changes a line drawn from an echo", () => {
+    expect(showingLine({ ids: ["co-b"], of: 3 }, false, LIST, true)).toBe("Showing Awake only.");
+    expect(showingLine({ ids: ["co-a", "co-b", "co-c"], of: 3 }, false, LIST, true)).toBeNull();
   });
 });
 
@@ -504,5 +532,167 @@ describe("[A2-7, FV-9, FV-12] the lines, from the To pack read's echo", () => {
     renderList();
     await screen.findByText("You aren't a member of any store yet. Ask an admin to add you.");
     expect(scopeLine()).toBeNull();
+  });
+});
+
+// ===========================================================================
+// 4. F3 S1R-a2 FR1, un-mocked
+// ===========================================================================
+
+/** An earlier visit read the company list: the cache holds it (the real hook, the same client). */
+async function warmList() {
+  const hook = renderHook(() => useToPackCompanies(), {
+    wrapper: ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  });
+  await waitFor(() => expect(hook.result.current.list.length).toBeGreaterThan(0));
+  hook.unmount();
+  fetchMock.mockClear();
+}
+
+const companiesSent = () => queueCalls().filter((url) => url.searchParams.has("companies"));
+
+describe("[FR1 CR-1] a saved choice that lost EVERY company says so", () => {
+  beforeEach(() => {
+    memberships = ["co-a", "co-b", "co-c"];
+    companiesAnswers = [ok(companiesBody(ADVANCED, AWAKE, CEDAR))];
+  });
+
+  it("3 memberships: 'Couldn't apply ...', no companies= is sent, the rows are every company; a choice clears it", async () => {
+    const user = userEvent.setup();
+    await warmList();
+    save(["co-gone", "co-lost"]);
+    renderList();
+    const line = await screen.findByText(NOT_APPLIED);
+    expect(line).toBe(scopeLine());
+    for (const order of ["#1001", "#2001", "#3001"]) expect(screen.getByText(order)).toBeInTheDocument();
+    expect(listCalls("to-pack").length).toBeGreaterThan(0);
+    expect(companiesSent()).toEqual([]);
+    // The line is a read: the saved choice is never rewritten by it.
+    expect(localStorage.getItem(KEY(7))).toBe(JSON.stringify(["co-gone", "co-lost"]));
+
+    // Every box is checked (the filter is every company); a choice clears the line.
+    await user.click(companiesButton()!);
+    expect(boxes().map((box) => box.getAttribute("aria-checked"))).toEqual(["true", "true", "true"]);
+    await user.click(within(screen.getByRole("menu")).getByRole("menuitemcheckbox", { name: "Cedar" }));
+    expect(localStorage.getItem(KEY(7))).toBe(JSON.stringify(["co-a", "co-b"]));
+    await screen.findByText("Showing 2 of 3 companies: Advanced Research Pep, Awake.");
+    expect(screen.queryByText(NOT_APPLIED)).toBeNull();
+    expect(listCalls("to-pack").at(-1)!.searchParams.get("companies")).toBe("co-a,co-b");
+  });
+
+  it("2 memberships (the chooser's own bound): the line shows", async () => {
+    memberships = ["co-a", "co-b"];
+    companiesAnswers = [ok(companiesBody(ADVANCED, AWAKE))];
+    await warmList();
+    save(["co-gone"]);
+    renderList();
+    await screen.findByText(NOT_APPLIED);
+    expect(companiesButton()).not.toBeNull();
+    expect(companiesSent()).toEqual([]);
+  });
+
+  it("1 membership left: no line (the chooser is hidden, so nothing could clear it), and every company's rows", async () => {
+    memberships = ["co-a"];
+    companiesAnswers = [ok(companiesBody(ADVANCED))];
+    await warmList();
+    save(["co-gone"]);
+    renderList();
+    await screen.findByText("#1001");
+    await act(async () => {});
+    expect(listCalls("to-pack").length).toBeGreaterThan(0);
+    expect(companiesSent()).toEqual([]);
+    expect(companiesButton()).toBeNull();
+    expect(scopeLine()).toBeNull();
+    expect(screen.queryByText(NOT_APPLIED)).toBeNull();
+  });
+
+  it("not over Find any order", async () => {
+    const user = userEvent.setup();
+    await warmList();
+    save(["co-gone"]);
+    renderList();
+    await screen.findByText(NOT_APPLIED);
+    await user.click(screen.getByRole("button", { name: "Find any order" }));
+    expect(screen.queryByText(NOT_APPLIED)).toBeNull();
+  });
+});
+
+describe("[FR1 CR-4] over the search fall-through ('Found in all orders'), the Companies button and 'Couldn't load' hide too", () => {
+  const headerText = () => screen.getByText("2 to pack").parentElement!;
+
+  it("the Companies button hides (and the header text's basis-48 with it), and comes back when the search clears", async () => {
+    const user = userEvent.setup();
+    renderList();
+    await screen.findByRole("button", { name: COMPANIES });
+    const search = screen.getByRole("textbox", { name: "Search order number" });
+    await user.type(search, "9999");
+    await screen.findByText("Found in all orders", {}, { timeout: 3000 });
+    expect(companiesButton()).toBeNull();
+    expect(headerText()).not.toHaveClass("basis-48");
+
+    await user.clear(search);
+    await waitFor(() => expect(screen.queryByText("Found in all orders")).toBeNull(), { timeout: 3000 });
+    expect(companiesButton()).not.toBeNull();
+    expect(headerText()).toHaveClass("basis-48");
+  });
+
+  it("'Couldn't load your companies.' hides while the search falls through", async () => {
+    const user = userEvent.setup();
+    companiesAnswers = [refused(500)];
+    save(["co-b"]);
+    renderList();
+    await screen.findByText(NOT_LOADED);
+    await screen.findByText("#2001");
+    await user.type(screen.getByRole("textbox", { name: "Search order number" }), "9999");
+    await screen.findByText("Found in all orders", {}, { timeout: 3000 });
+    expect(screen.queryByText(NOT_LOADED)).toBeNull();
+  });
+});
+
+describe("[FR1 OC-5] the Companies button only with a signed-in user's key (the real hook)", () => {
+  it("shown once signed in; gone while the session loads again, and once signed out", async () => {
+    const { rerender } = renderList();
+    await screen.findByRole("button", { name: COMPANIES });
+
+    session = { data: { user: { id: 7, isAdmin: false } }, status: "loading" };
+    rerender();
+    expect(companiesButton()).toBeNull();
+
+    session = { data: null, status: "unauthenticated" };
+    rerender();
+    expect(companiesButton()).toBeNull();
+  });
+});
+
+describe("[FR1 CR-7 (4)] the header text takes basis-48 only when the Companies button shows", () => {
+  it("2 memberships: the button, and basis-48", async () => {
+    renderList();
+    await screen.findByRole("button", { name: COMPANIES });
+    expect(screen.getByText("2 to pack").parentElement).toHaveClass("min-w-0", "flex-1", "basis-48");
+  });
+
+  it("1 membership: no button, and no basis-48", async () => {
+    memberships = ["co-a"];
+    companiesAnswers = [ok(companiesBody(ADVANCED))];
+    renderList();
+    await screen.findByText("1 to pack");
+    await waitFor(() => expect(fetchMock.mock.calls.some(([u]) => String(u).startsWith("/api/companies/user"))).toBe(true));
+    await act(async () => {});
+    expect(companiesButton()).toBeNull();
+    const headerText = screen.getByText("1 to pack").parentElement;
+    expect(headerText).toHaveClass("min-w-0", "flex-1");
+    expect(headerText).not.toHaveClass("basis-48");
+  });
+
+  it("while Find any order is on: no button, and no basis-48 on the header row's text block", async () => {
+    const user = userEvent.setup();
+    renderList();
+    await screen.findByRole("button", { name: COMPANIES });
+    const textBlock = screen.getByText("2 to pack").parentElement!;
+    await user.click(screen.getByRole("button", { name: "Find any order" }));
+    expect(companiesButton()).toBeNull();
+    expect(textBlock).not.toHaveClass("basis-48");
   });
 });

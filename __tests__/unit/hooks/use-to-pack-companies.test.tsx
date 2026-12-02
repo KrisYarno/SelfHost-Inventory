@@ -18,6 +18,12 @@
 // "No queue read before ready" is pinned end to end, un-mocked, in
 // `__tests__/unit/components/workbench-company-chooser.test.tsx` (FV-1).
 //
+// F3 S1R-a2 FR1: the list is cached PER USER and not read without a user id
+// (OC-2); `canChoose` only with a signed-in user's key (OC-5); `choiceLost`
+// when a saved choice names none of the loaded list's companies, never
+// written (CR-1); a string id keys storage, a numeric id that is not a safe
+// integer gives no key (CR-7 (9)).
+//
 // A REAL QueryClient over a fetch router; jsdom's own localStorage, watched.
 
 import { act, renderHook, waitFor } from "@testing-library/react";
@@ -85,7 +91,7 @@ afterEach(() => {
 });
 
 /** Saves a raw value under a user's key, as a browser would hold it, then forgets the write. */
-function save(id: number, raw: string) {
+function save(id: number | string, raw: string) {
   localStorage.setItem(KEY(id), raw);
   setItem.mockClear();
 }
@@ -360,5 +366,199 @@ describe("only setChosen writes", () => {
     act(() => result.current.setChosen(["co-b"]));
     expect(choiceWrites()).toEqual([[KEY(42), JSON.stringify(["co-b"])]]);
     expect(localStorage.getItem(KEY(42))).not.toContain("Awake");
+  });
+});
+
+// ===========================================================================
+// F3 S1R-a2 FR1
+// ===========================================================================
+
+describe("[FR1 OC-2] the list is cached per user, and not read without one", () => {
+  const listEntries = () => client.getQueryCache().findAll({ queryKey: ["user-companies"] });
+
+  it("two users in one QueryClient get separate cache entries, and each sees only its own list", async () => {
+    answers = [ok(THREE), ok(TWO)];
+    const { result, rerender } = renderChoice();
+    await waitFor(() => expect(result.current.list).toHaveLength(3));
+
+    session = signedIn(8);
+    rerender();
+    // The last user's list never stands in for the new user's: nothing until 8's own read lands.
+    expect(result.current.list).toEqual([]);
+    await waitFor(() => expect(result.current.list).toHaveLength(2));
+    expect(companyCalls().map(([u]) => u)).toEqual([
+      "/api/companies/user?membershipsOnly=1",
+      "/api/companies/user?membershipsOnly=1",
+    ]);
+    expect(listEntries()).toHaveLength(2);
+    expect(listEntries().map((query) => query.queryKey)).toEqual(
+      expect.arrayContaining([
+        ["user-companies", { membershipsOnly: true, userId: "7" }],
+        ["user-companies", { membershipsOnly: true, userId: "8" }],
+      ]),
+    );
+
+    // Back to 7: its own entry, from the cache (still fresh), with no new read.
+    session = signedIn(7);
+    rerender();
+    expect(result.current.list).toHaveLength(3);
+    expect(companyCalls()).toHaveLength(2);
+  });
+
+  it.each<[string, Session]>([
+    ["loading", LOADING],
+    ["signed out", SIGNED_OUT],
+    ["a session with no user id", { data: { user: { isAdmin: false } }, status: "authenticated" }],
+  ])("%s: the list is not read (no entry, no load failure); once signed in, it is", async (_label, s) => {
+    session = s;
+    const { result, rerender } = renderChoice();
+    await act(async () => {});
+    expect(companyCalls()).toHaveLength(0);
+    expect(result.current.list).toEqual([]);
+    expect(result.current.loadFailed).toBe(false);
+
+    session = signedIn(7);
+    rerender();
+    await loaded(result);
+    expect(companyCalls()).toHaveLength(1);
+  });
+
+  it("the ['user-companies'] prefix still matches the per-user entry: an invalidation by prefix reads it again", async () => {
+    answers = [ok(THREE), ok(TWO)];
+    const { result } = renderChoice();
+    await loaded(result);
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["user-companies"] });
+    });
+    await waitFor(() => expect(result.current.list).toHaveLength(2));
+    expect(companyCalls()).toHaveLength(2);
+  });
+});
+
+describe("[FR1 OC-5] canChoose: only with a signed-in user's key", () => {
+  it.each<[string, Session, boolean]>([
+    ["signed in, a numeric id", signedIn(7), true],
+    ["signed in, a string id", signedIn("u-7"), true],
+    ["loading", LOADING, false],
+    ["signed out", SIGNED_OUT, false],
+    ["a session with no user id", { data: { user: { isAdmin: false } }, status: "authenticated" }, false],
+    ["a session with no user", { data: {}, status: "authenticated" }, false],
+    ["a numeric id that is not a safe integer", signedIn(2 ** 53), false],
+  ])("%s: %s", (_label, s, expected) => {
+    answers = [never];
+    session = s;
+    const { result } = renderChoice();
+    expect(result.current.canChoose).toBe(expected);
+  });
+
+  it("a list already read, then the session loading again: no choosing, and no list held for nobody", async () => {
+    const { result, rerender } = renderChoice();
+    await loaded(result);
+    expect(result.current.canChoose).toBe(true);
+
+    session = { data: { user: { id: 7, isAdmin: false } }, status: "loading" };
+    rerender();
+    expect(result.current.canChoose).toBe(false);
+    expect(result.current.list).toEqual([]);
+
+    session = SIGNED_OUT;
+    rerender();
+    expect(result.current.canChoose).toBe(false);
+    expect(result.current.list).toEqual([]);
+  });
+});
+
+describe("[FR1 CR-7 (9)] the user id as the storage key", () => {
+  it("a string user id keys storage: read and written under workbench.toPack.companies.<id>", async () => {
+    session = signedIn("u-abc");
+    save("u-abc", JSON.stringify(["co-b"]));
+    const { result } = renderChoice();
+    expect(result.current.companies).toEqual(["co-b"]);
+    expect(choiceReads().map(([key]) => key)).toEqual(expect.arrayContaining([KEY("u-abc")]));
+    await loaded(result);
+    act(() => result.current.setChosen(["co-a"]));
+    expect(choiceWrites()).toEqual([[KEY("u-abc"), JSON.stringify(["co-a"])]]);
+  });
+
+  it.each<[string, unknown]>([
+    ["2^53 (not a safe integer)", 2 ** 53],
+    ["a fraction", 1.5],
+    ["NaN", NaN],
+    ["Infinity", Infinity],
+    ["an empty string", ""],
+  ])("%s: no key, so no storage read, no write, no filter and no list read", async (_label, id) => {
+    answers = [never];
+    save(String(id), JSON.stringify(["co-b"]));
+    session = signedIn(id);
+    const { result } = renderChoice();
+    expect(result.current.companies).toBeNull();
+    act(() => result.current.setChosen(["co-a"]));
+    await act(async () => {});
+    expect(choiceReads()).toEqual([]);
+    expect(choiceWrites()).toEqual([]);
+    expect(companyCalls()).toHaveLength(0);
+  });
+});
+
+describe("[FR1 CR-1] choiceLost: a saved choice that names none of the loaded list's companies", () => {
+  it("false before the list loads (the saved ids ride as they are); true once it has loaded; never written", async () => {
+    save(7, JSON.stringify(["co-gone", "co-lost"]));
+    const { result, renders } = renderChoice();
+    expect(renders[0].choiceLost).toBe(false);
+    expect(renders[0].companies).toEqual(["co-gone", "co-lost"]);
+    await loaded(result);
+    expect(result.current.choiceLost).toBe(true);
+    expect(result.current.companies).toBeNull();
+    expect(result.current.chosen).toEqual(["co-a", "co-b", "co-c"]);
+    expect(choiceWrites()).toEqual([]);
+    expect(localStorage.getItem(KEY(7))).toBe(JSON.stringify(["co-gone", "co-lost"]));
+  });
+
+  it.each<[string, string | null]>([
+    ["nothing saved", null],
+    ["one saved id still in the list", JSON.stringify(["co-gone", "co-b"])],
+    ["every membership saved (the filter is null, but nothing was lost)", JSON.stringify(["co-a", "co-b", "co-c"])],
+  ])("false: %s", async (_label, raw) => {
+    if (raw !== null) save(7, raw);
+    const { result } = renderChoice();
+    await loaded(result);
+    expect(result.current.choiceLost).toBe(false);
+  });
+
+  it("false while the list has failed: the list never loaded, and the saved ids still ride", async () => {
+    save(7, JSON.stringify(["co-gone"]));
+    answers = [failed];
+    const { result } = renderChoice();
+    await waitFor(() => expect(result.current.loadFailed).toBe(true));
+    expect(result.current.choiceLost).toBe(false);
+    expect(result.current.companies).toEqual(["co-gone"]);
+  });
+
+  it("recomputed every render: lost, then the company comes back, then false again; nothing written", async () => {
+    save(7, JSON.stringify(["co-a"]));
+    answers = [ok(companiesBody(["co-b", "Awake"], ["co-c", "Cedar"])), ok(THREE)];
+    const { result } = renderChoice();
+    await loaded(result);
+    expect(result.current.choiceLost).toBe(true);
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ["user-companies"] });
+    });
+    await waitFor(() => expect(result.current.list).toHaveLength(3));
+    expect(result.current.choiceLost).toBe(false);
+    expect(result.current.companies).toEqual(["co-a"]);
+    expect(choiceWrites()).toEqual([]);
+  });
+
+  it.each<[string, string[], string | null]>([
+    ["choosing some", ["co-b"], JSON.stringify(["co-b"])],
+    ["choosing every company (saved as null)", ["co-a", "co-b", "co-c"], "null"],
+  ])("any setChosen write clears it: %s", async (_label, ids, written) => {
+    save(7, JSON.stringify(["co-gone"]));
+    const { result } = renderChoice();
+    await loaded(result);
+    expect(result.current.choiceLost).toBe(true);
+    act(() => result.current.setChosen(ids));
+    expect(choiceWrites()).toEqual([[KEY(7), written]]);
+    expect(result.current.choiceLost).toBe(false);
   });
 });

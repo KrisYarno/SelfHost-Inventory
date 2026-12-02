@@ -82,6 +82,11 @@ import type { DeductionWord, QueueListReply, QueueRow } from "@/types/workbench-
  * apply your company choice. ...") is the To pack read's echo, between the
  * stale line and the region, only over the To pack lists. Find any order and
  * the search fall-through stay across every company (A2-8).
+ *
+ * F3 S1R-a2 FR1: the button and "Couldn't load your companies." hide over the
+ * search fall-through too (CR-4), and the button needs a signed-in user's key
+ * (OC-5); a saved choice that lost every company says "Couldn't apply ..."
+ * with 2 or more memberships, until the user chooses again (CR-1).
  */
 
 interface ToPackListProps {
@@ -729,13 +734,21 @@ export function ToPackList({
   // search moved, a fold closed), it still says why, at the top of the list.
   const orphanError = openError !== null && !shown.has(openError.orderId) ? openError : null;
   const header = showAll ? null : headerFor(reply);
-  // F3 S1R-a2 (A2-6): with 2 or more memberships, and never over Find any order.
-  const chooserShown = !showAll && companyChoice.list.length >= 2;
+  // F3 S1R-a2 (A2-6): with 2 or more memberships, and never over Find any
+  // order. FR1: nor over the search fall-through (CR-4: its rows are across
+  // every company), and only with a signed-in user's key (OC-5).
+  const chooserShown =
+    !showAll && !fallThrough && companyChoice.canChoose && companyChoice.list.length >= 2;
   // A2-7 (FV-12): the To pack read's own echo. The data on screen is the read
   // of the current key, so it sent a choice exactly when `companies` names one
   // (the queue hook sends none for an empty list).
   const sentChoice = companies !== null && companies.length > 0;
-  const scopeLine = reply === undefined ? null : showingLine(reply.companyFilter, sentChoice, companyChoice.list);
+  // FR1 (CR-1): a saved choice that lost EVERY company sent none, and says so
+  // too, but only with 2 or more memberships: below that the chooser is
+  // hidden, and the user could never clear the line (any choice clears it).
+  const lostChoice = companyChoice.choiceLost && companyChoice.list.length >= 2;
+  const scopeLine =
+    reply === undefined ? null : showingLine(reply.companyFilter, sentChoice, companyChoice.list, lostChoice);
 
   return (
     <div className="space-y-2">
@@ -773,8 +786,8 @@ export function ToPackList({
       </div>
       {/* FV-9 (OC-11): the list failed while a choice is saved (the saved ids
           still apply: the server checks them). No Retry: it reads again on
-          the next mount. */}
-      {!showAll && companyChoice.loadFailed && companies !== null && (
+          the next mount. FR1 (CR-4): not over the search fall-through. */}
+      {!showAll && !fallThrough && companyChoice.loadFailed && companies !== null && (
         <p className="text-xs text-muted-foreground">{COMPANIES_NOT_LOADED}</p>
       )}
 
@@ -814,9 +827,10 @@ export function ToPackList({
         </p>
       )}
 
-      {/* G1-9, OC-3: the list scrolls inside its own bounded region, so the
-          cart and Complete keep the rest of the screen (the phone: 55% of the
-          viewport; the desktop panel: 40%). */}
+      {/* G1-9, OC-3: the list scrolls inside its own bounded region (the
+          phone: 55% of the viewport; the desktop panel: 40%), so it never
+          takes the whole panel. FR1 (PANEL-5): what keeps Clear and Complete
+          on screen is the page's Order Panel layout, not this cap. */}
       <div data-testid="to-pack-region" className="max-h-[55dvh] space-y-1 overflow-y-auto md:max-h-[40vh]">
         {orphanError && <OpenErrorLine error={orphanError} onRetry={onRetryOpen} />}
         {content}

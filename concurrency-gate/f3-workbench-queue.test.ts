@@ -91,7 +91,11 @@ const ago = (ms: number) => new Date(NOW.getTime() - ms);
 const COMPANY = "f3q-company";
 const INT_A = "f3q-int-a";
 const INT_B = "f3q-int-b";
-/** FR1 (SEC-4): a company nobody here belongs to, with one order whose id is offered as a cursor. */
+/**
+ * FR1 (SEC-4): a company that MEMBER, NON_MEMBER and ADMIN do not belong to,
+ * with one order whose id is offered as a cursor. Since F3 S1R-a2, MULTI
+ * (9304) belongs to it (S1R-a2 FR1, CR-8: the wording only).
+ */
 const COMPANY_X = "f3q-company-x";
 const INT_X = "f3q-int-x";
 const COMPANY_IDS = [COMPANY, COMPANY_X];
@@ -345,7 +349,8 @@ async function seedFixture(): Promise<void> {
       { id: COMPANY_X, name: "F3Q Company X", slug: "f3q-company-x" },
     ],
   });
-  // Only the member belongs; the non-member and the admin have no memberships at all.
+  // Of the S1 users only the member belongs (to COMPANY); the non-member and the
+  // admin have no memberships at all. MULTI's two follow (S1R-a2 FR1, CR-8).
   await client.userCompany.createMany({ data: [{ userId: MEMBER.id, companyId: COMPANY }] });
   // F3 S1R-a2: MULTI belongs to both companies (no other user's memberships move).
   await client.userCompany.createMany({

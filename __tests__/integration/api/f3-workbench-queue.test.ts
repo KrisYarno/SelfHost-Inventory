@@ -47,6 +47,11 @@
  * echo (null iff no filter or nothing matched; never normalised). The one
  * authorized edit to a case above: the no-memberships `toEqual` gains
  * `companyFilter: null`.
+ *
+ * F3 S1R-a2 FR1 (CR-5): the company id is never served in a ROW; a filtered
+ * reply's echo carries the caller's own applied ids by design, so the PII
+ * block gains filtered cases that scan the body with the echo nulled (the
+ * CO_A marker kept) and pin the echo to the applied memberships.
  */
 
 jest.mock("@/lib/prisma", () => ({
@@ -182,7 +187,10 @@ const SECRET_MARKERS = [
   "STORE-URL-SECRET",
   "PLATFORM-SECRET",
   "WRITE-KEY-SECRET",
-  // The company id is selected for the membership check and never served.
+  // The company id is selected for the membership check and never served in a
+  // ROW. A filtered list reply's `companyFilter` echoes the caller's own
+  // applied ids BY DESIGN (A2-3), so the filtered PII cases scan the body with
+  // the echo nulled, and check the echo on its own (FR1 CR-5).
   CO_A,
 ];
 
@@ -1687,6 +1695,31 @@ describe("PII: every reply's key set is the seam's exact allowlist, in all four 
     expect(sortedKeys(body)).toEqual(sorted(QUEUE_ORDER_REPLY_KEYS));
     expectRow(body.order, QUEUE_ORDER_ROW_KEYS);
     expectNoSecrets(body);
+  });
+
+  // F3 S1R-a2 FR1 (CR-5): a FILTERED list reply. Its rows and every other key
+  // carry no secret, the company id included; the echo is the one place a
+  // company id is served, and it is exactly the caller's applied memberships
+  // (a non-member named beside them never appears).
+  it.each([
+    ["to-pack", "?companies=co-other,co-a"],
+    ["older", "?view=older&companies=co-other,co-a"],
+  ])("%s, filtered: the allowlist, no secret outside the echo (CO_A kept), and the echo is the applied memberships", async (_view, query) => {
+    const { status, body } = await get(query);
+    expect(status).toBe(200);
+    expect(sortedKeys(body)).toEqual(sorted(QUEUE_LIST_REPLY_KEYS));
+    expect(sortedKeys(body.companyFilter)).toEqual(sorted(QUEUE_COMPANY_FILTER_KEYS));
+    expect(body.orders.length).toBeGreaterThan(0);
+    for (const row of body.orders) expectRow(row, QUEUE_ROW_KEYS);
+    expect(SECRET_MARKERS).toContain(CO_A);
+    expectNoSecrets({ ...body, companyFilter: null });
+
+    // The caller's own memberships that the request named: MEMBER is in co-a and co-b, and asked for co-other and co-a.
+    const memberships = (await db.userCompany.findMany.mock.results[0].value) as Array<{ companyId: string }>;
+    const applied = memberships.map((m) => m.companyId).filter((id) => ["co-other", CO_A].includes(id)).sort();
+    expect(applied).toEqual([CO_A]);
+    expect(body.companyFilter).toEqual({ ids: applied, of: 2 });
+    expect(JSON.stringify(body)).not.toContain(CO_OTHER);
   });
 
   it("the fixtures really carry the PII the replies must not (the scan is not vacuous)", async () => {

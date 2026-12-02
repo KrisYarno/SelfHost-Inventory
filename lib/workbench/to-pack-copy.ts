@@ -353,16 +353,20 @@ export const COMPANIES_NOT_LOADED = "Couldn't load your companies.";
  *     "Showing {k} of your {of} companies.";
  *   - an echo naming EVERY membership (`ids.length === of`): nothing (FV-4);
  *   - no echo (null, or absent from an older server): `COMPANY_CHOICE_NOT_APPLIED`
- *     when the read sent a choice (`sent`), else nothing.
+ *     when the read sent a choice (`sent`), or (FR1, CR-1) when a saved
+ *     choice names none of the user's companies any more, so none was sent
+ *     (`lost`; spec §15.10's "a company the user no longer belongs to"), else
+ *     nothing. `lost` never changes a line drawn from an echo.
  * {k} counts distinct ids. Pure: the caller decides where it may show (never
- * over Find any order or the search fall-through).
+ * over Find any order or the search fall-through) and when `lost` may speak.
  */
 export function showingLine(
   echo: { ids: readonly string[]; of: number } | null | undefined,
   sent: boolean,
   list: readonly { id: string; name: string }[],
+  lost = false,
 ): string | null {
-  if (echo === null || echo === undefined) return sent ? COMPANY_CHOICE_NOT_APPLIED : null;
+  if (echo === null || echo === undefined) return sent || lost ? COMPANY_CHOICE_NOT_APPLIED : null;
   const { ids, of } = echo;
   if (ids.length === of) return null;
   const echoed = new Set(ids);

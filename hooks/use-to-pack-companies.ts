@@ -1,8 +1,8 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useSession } from "next-auth/react";
-import { useUserCompanies } from "@/hooks/use-external-orders";
 import { getJSON, setJSON } from "@/lib/safe-storage";
 
 /**
@@ -19,10 +19,14 @@ import { getJSON, setJSON } from "@/lib/safe-storage";
  *     ids are sanitised (FV-5): trimmed, empty ones, ones over 191 characters
  *     and ones holding a comma dropped, duplicates folded; none left, or more
  *     than 20, is no choice.
- *   - THE LIST is the user's own memberships (`useUserCompanies(true)`, never
- *     the admin all-companies fallback), name-ascending as the route returns
- *     it, as `{ id, name }`. A body that is not `{ companies: [{ id, name }] }`
- *     is a load failure; a list already read stays through a failed refresh.
+ *   - THE LIST is the user's own memberships (the same memberships-only read
+ *     as `useUserCompanies(true)`, never the admin all-companies fallback),
+ *     name-ascending as the route returns it, as `{ id, name }`. A body that is
+ *     not `{ companies: [{ id, name }] }` is a load failure; a list already
+ *     read stays through a failed refresh. FR1 (OC-2): it is cached PER USER
+ *     (`['user-companies', { membershipsOnly: true, userId }]`, so the
+ *     `['user-companies']` prefix still matches it) and not read at all
+ *     without a user id, so one user's list never stands in for another's.
  *   - THE EFFECTIVE FILTER (`companies`), recomputed every render (never
  *     pruned once): with the list loaded, the saved ids that are still in it;
  *     null when nothing is saved, when none is still in it, or when they are
@@ -35,7 +39,12 @@ import { getJSON, setJSON } from "@/lib/safe-storage";
  *   - `ready` is false only while the session is loading: until then no queue
  *     read may go out, so none goes out without the choice.
  *   - No user id (signed out, or a session without one): no filter, and
- *     storage is neither read nor written.
+ *     storage is neither read nor written. FR1 (OC-5): `canChoose` says the
+ *     hook has a user key, so the chooser shows only for a signed-in user.
+ *   - FR1 (CR-1): `choiceLost` says a saved choice names none of the loaded
+ *     list's companies any more (spec §15.10's "a company the user no longer
+ *     belongs to"). The filter is then null, and the To pack screen says it
+ *     could not apply the choice; it is still never rewritten here.
  */
 
 /** The most ids one choice may name, and the longest id: the route's own bounds. */
@@ -43,6 +52,10 @@ const MAX_CHOSEN = 20;
 const MAX_ID_LENGTH = 191;
 
 const KEY_PREFIX = "workbench.toPack.companies.";
+
+/** The memberships-only company read, and its cache life: `useUserCompanies(true)`'s own. */
+const LIST_URL = "/api/companies/user?membershipsOnly=1";
+const LIST_STALE_MS = 5 * 60 * 1000;
 
 export type ToPackCompany = { id: string; name: string };
 
@@ -59,6 +72,10 @@ type ToPackCompanies = {
   chosen: string[];
   /** Saves a choice: the sorted ids, or null when they are every list id. The only write. */
   setChosen: (ids: readonly string[]) => void;
+  /** FR1 (OC-5): the session has a user id, so a choice can be read and saved. */
+  canChoose: boolean;
+  /** FR1 (CR-1): a choice is saved, the list has loaded, and none of the saved ids is in it. */
+  choiceLost: boolean;
 };
 
 /** FV-5: a saved value as ids, or null when it names no usable choice. */
@@ -114,7 +131,19 @@ export function useToPackCompanies(): ToPackCompanies {
     return sanitizeStoredCompanies(getJSON<unknown>(key, null));
   }, [key, written]);
 
-  const companiesQuery = useUserCompanies(true);
+  // FR1 (OC-2): the list is cached per user, and never read without one.
+  const companiesQuery = useQuery<unknown>({
+    queryKey: ["user-companies", { membershipsOnly: true, userId }],
+    queryFn: async () => {
+      const response = await fetch(LIST_URL);
+      if (!response.ok) {
+        throw new Error("Failed to fetch user companies");
+      }
+      return response.json();
+    },
+    enabled: userId !== null,
+    staleTime: LIST_STALE_MS,
+  });
   // A list once read stays the list through a failed background refresh; a
   // failure is a failed read with nothing usable held, or a malformed body.
   const parsed = companiesQuery.data === undefined ? null : parseCompanyList(companiesQuery.data);
@@ -124,10 +153,12 @@ export function useToPackCompanies(): ToPackCompanies {
 
   // Recomputed every render from the saved choice and the current list.
   let companies: string[] | null = stored;
+  let choiceLost = false;
   if (stored !== null && loaded) {
     const memberships = new Set(list.map((company) => company.id));
     const kept = stored.filter((id) => memberships.has(id));
     companies = kept.length === 0 || kept.length === memberships.size ? null : kept;
+    choiceLost = kept.length === 0;
   }
 
   const setChosen = (ids: readonly string[]) => {
@@ -147,5 +178,7 @@ export function useToPackCompanies(): ToPackCompanies {
     loadFailed,
     chosen: companies ?? list.map((company) => company.id),
     setChosen,
+    canChoose: key !== null,
+    choiceLost,
   };
 }
