@@ -215,9 +215,11 @@ export function useToPackCompanies(): ToPackCompanies {
   const companiesQuery = useQuery<unknown>({
     queryKey: ["user-companies", { membershipsOnly: true, userId }],
     queryFn: async () => {
-      // FD2-1: the list read gives up like the queue reads do, so a hung read
-      // cannot hold the scope line (to-pack-list's `lineHeld`) forever; it
-      // settles as a failure and the unnamed line shows.
+      // FD2-1: each attempt gives up after the queue reads' 15 s, so a hung
+      // read cannot hold the scope line (to-pack-list's `lineHeld`) forever.
+      // Unlike the queue reads it keeps the app default `retry: 1` (FD3-1), so
+      // the worst hold is two attempts, about 31 s; then it settles as a
+      // failure and the unnamed line shows.
       const response = await fetch(LIST_URL, { signal: timeoutSignal(QUEUE_READ_TIMEOUT_MS) });
       if (!response.ok) {
         throw new Error("Failed to fetch user companies");
