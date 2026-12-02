@@ -106,6 +106,10 @@ jest.mock("@/hooks/use-workbench-queue", () => ({
   },
 }));
 
+jest.mock("@/hooks/use-to-pack-companies", () => ({
+  useToPackCompanies: () => ({ ready: true, companies: null, list: [], loadFailed: false, chosen: [], setChosen: () => undefined }),
+}));
+
 import { ToPackList, formatAge } from "@/components/workbench/to-pack-list";
 
 // ---------------------------------------------------------------------------

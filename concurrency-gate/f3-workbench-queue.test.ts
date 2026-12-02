@@ -23,7 +23,14 @@
  * between the seeded orders' dates cuts the earlier ones from both lists and
  * every count on real MySQL, while order mode and Show all ignore it. It
  * passes the floor straight to the core (no route here), so no other case
- * moves.
+ * moves. F3 S1R-a2 (plan Pins "Real MySQL", OC-12; spec §15.10) adds a NEW
+ * user, 9304, a member of BOTH companies, and a case where a company filter
+ * narrows both lists and every count to the caller's own matching
+ * memberships on real rows, echoes what it applied (never normalised), and
+ * falls back to every membership (echo null) for a non-member, a company that
+ * does not exist and a case variant (MySQL's collation would match one; the
+ * core's in-memory `===` does not, and nothing is read by the requested id).
+ * MEMBER's memberships and pins do not move.
  *
  * NOTHING HERE WRITES THROUGH THE APP. `readWorkbenchQueue` is read-only; the
  * fixture goes in by direct `createMany` on this file's own client (no route,
@@ -39,7 +46,9 @@
  * single row is written. It fails closed otherwise (the `concurrency-3.test.ts`
  * ritual).
  *
- * ISOLATION (plan REV 3, R2-14): users 9301-9303, products 9301-9316 (FR1 adds
+ * ISOLATION (plan REV 3, R2-14): users 9301-9304 (S1R-a2 adds 9304; re-grepped
+ * 2026-12-02: no other gate file seeds a USER 9304, and the other 9304s are a
+ * product here and a ledger row id in `seed.ts`, other tables), products 9301-9316 (FR1 adds
  * 9313-9314, the WPC bundle's parts, FR4 adds 9315, QA-1's kit part, and
  * S1R-a adds 9316, the refused order's product; no other gate file names any
  * of them, re-grepped 2026-11-30), and
@@ -82,7 +91,11 @@ const ago = (ms: number) => new Date(NOW.getTime() - ms);
 const COMPANY = "f3q-company";
 const INT_A = "f3q-int-a";
 const INT_B = "f3q-int-b";
-/** FR1 (SEC-4): a company nobody here belongs to, with one order whose id is offered as a cursor. */
+/**
+ * FR1 (SEC-4): a company that MEMBER, NON_MEMBER and ADMIN do not belong to,
+ * with one order whose id is offered as a cursor. Since F3 S1R-a2, MULTI
+ * (9304) belongs to it (S1R-a2 FR1, CR-8: the wording only).
+ */
 const COMPANY_X = "f3q-company-x";
 const INT_X = "f3q-int-x";
 const COMPANY_IDS = [COMPANY, COMPANY_X];
@@ -91,7 +104,9 @@ const INTEGRATION_IDS = [INT_A, INT_B, INT_X];
 const MEMBER = { id: 9301, isAdmin: false };
 const NON_MEMBER = { id: 9302, isAdmin: false };
 const ADMIN = { id: 9303, isAdmin: true };
-const USER_IDS = [MEMBER.id, NON_MEMBER.id, ADMIN.id];
+/** F3 S1R-a2 (OC-12): a member of BOTH companies, for the company filter. */
+const MULTI = { id: 9304, isAdmin: false };
+const USER_IDS = [MEMBER.id, NON_MEMBER.id, ADMIN.id, MULTI.id];
 
 const P = {
   none: 9301,
@@ -334,8 +349,16 @@ async function seedFixture(): Promise<void> {
       { id: COMPANY_X, name: "F3Q Company X", slug: "f3q-company-x" },
     ],
   });
-  // Only the member belongs; the non-member and the admin have no memberships at all.
+  // Of the S1 users only the member belongs (to COMPANY); the non-member and the
+  // admin have no memberships at all. MULTI's two follow (S1R-a2 FR1, CR-8).
   await client.userCompany.createMany({ data: [{ userId: MEMBER.id, companyId: COMPANY }] });
+  // F3 S1R-a2: MULTI belongs to both companies (no other user's memberships move).
+  await client.userCompany.createMany({
+    data: [
+      { userId: MULTI.id, companyId: COMPANY },
+      { userId: MULTI.id, companyId: COMPANY_X },
+    ],
+  });
   await client.integration.createMany({
     data: [
       { id: INT_A, companyId: COMPANY, platform: "WOOCOMMERCE", name: "F3Q Store A", storeUrl: "https://f3q-a.invalid" },
@@ -1021,6 +1044,74 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
     const allFloored = wire(await read(MEMBER, { mode: "all", startsAt }));
     expect(allFloored).toEqual(wire(await read(MEMBER, { mode: "all" })));
     expect(ids(allFloored.orders)).toEqual(expect.arrayContaining(["f3q-elsewhere", "f3q-old8", "f3q-refused"]));
+  });
+
+  test("F3 S1R-a2 (spec §15.10): on real MySQL, a company filter narrows both lists and every count to the caller's own matching memberships, echoes what it applied, and never widens", async () => {
+    const member = wire(await read(MEMBER, { mode: "to-pack" }));
+    expect(member.companyFilter).toBeNull();
+
+    // MULTI, unfiltered: both companies. COMPANY_X adds f3q-foreign (an
+    // unmapped line, nothing taken: to-pack, 20 h) and the QA-1 kit (partly,
+    // 30 h) to the member's queue.
+    const all = wire(await read(MULTI, { mode: "to-pack" }));
+    expect(all.companyFilter).toBeNull();
+    expect(all.counts).toEqual({ toPack: 4, partly: 5, older: 1, unknown: 1 });
+    expect(sorted(ids(all.orders))).toEqual(sorted([...ids(member.orders), "f3q-foreign", QA1_ORDER]));
+    expect(sorted(Object.keys(all))).toEqual(sorted(QUEUE_LIST_REPLY_KEYS));
+
+    // Filtered to COMPANY: exactly the member's queue, rows and counts, with the echo.
+    const onlyCompany = wire(await read(MULTI, { mode: "to-pack", companyFilter: [COMPANY] }));
+    expect(onlyCompany.companyFilter).toEqual({ ids: [COMPANY], of: 2 });
+    expect({ ...onlyCompany, companyFilter: null }).toEqual(member);
+
+    // Filtered to COMPANY_X: its two orders only, and the counts follow, in both lists.
+    const onlyX = wire(await read(MULTI, { mode: "to-pack", companyFilter: [COMPANY_X] }));
+    expect(onlyX.companyFilter).toEqual({ ids: [COMPANY_X], of: 2 });
+    expect(ids(onlyX.orders)).toEqual([QA1_ORDER, "f3q-foreign"]);
+    expect(onlyX.counts).toEqual({ toPack: 1, partly: 1, older: 0, unknown: 0 });
+    const olderX = wire(await read(MULTI, { mode: "older", companyFilter: [COMPANY_X] }));
+    expect(olderX.orders).toEqual([]);
+    expect(olderX.counts).toEqual(onlyX.counts);
+    expect(olderX.companyFilter).toEqual({ ids: [COMPANY_X], of: 2 });
+
+    // Every membership chosen: never normalised (FV-4), and the unfiltered queue.
+    const both = wire(await read(MULTI, { mode: "to-pack", companyFilter: [COMPANY_X, COMPANY] }));
+    expect(both.companyFilter).toEqual({ ids: [COMPANY, COMPANY_X], of: 2 });
+    expect({ ...both, companyFilter: null }).toEqual(all);
+
+    // A case variant: MySQL's case-insensitive collation WOULD match it if any
+    // read were keyed by it; the core's in-memory === does not, so the reply
+    // is every membership, echo null, identical to the unfiltered one.
+    expect(wire(await read(MULTI, { mode: "to-pack", companyFilter: [COMPANY_X.toUpperCase()] }))).toEqual(all);
+
+    // The member names COMPANY_X, a real company that is not theirs: their own
+    // queue, echo null; COMPANY_X's orders never appear. A company that does
+    // not exist reads the same way (no oracle).
+    const memberX = wire(await read(MEMBER, { mode: "to-pack", companyFilter: [COMPANY_X] }));
+    expect(memberX).toEqual(member);
+    expect(ids(memberX.orders)).not.toContain("f3q-foreign");
+    expect(ids(memberX.orders)).not.toContain(QA1_ORDER);
+    expect(wire(await read(MEMBER, { mode: "to-pack", companyFilter: ["f3q-no-such-company"] }))).toEqual(member);
+    // Named WITH their own: only theirs, and the other is never in the echo.
+    const memberMixed = wire(await read(MEMBER, { mode: "to-pack", companyFilter: [COMPANY_X, COMPANY] }));
+    expect(memberMixed.companyFilter).toEqual({ ids: [COMPANY], of: 1 });
+    expect({ ...memberMixed, companyFilter: null }).toEqual(member);
+
+    // An admin with no memberships is bound like everyone: no-memberships, whatever it names.
+    const admin = wire(await read(ADMIN, { mode: "to-pack", companyFilter: [COMPANY, COMPANY_X] }));
+    expect(admin).toMatchObject({ scope: "no-memberships", counts: null, orders: [], companyFilter: null });
+
+    // Show all and one order refuse a filter (the core's belt), before any read.
+    for (const args of [
+      { mode: "all" as const, companyFilter: [COMPANY] },
+      { mode: "order" as const, orderId: "f3q-none", companyFilter: [COMPANY] },
+    ]) {
+      await expect(read(MULTI, args)).rejects.toMatchObject({
+        statusCode: 400,
+        code: "VALIDATION_ERROR",
+        message: "companies is only valid with view=to-pack or view=older",
+      });
+    }
   });
 
   test("the fixture leaves nothing behind (no table-wide count another file pins can move)", async () => {

@@ -14,6 +14,10 @@
 //     `counts.unknown`, no `definitions.unknown`, no `owedUnits`) is still a
 //     reply; each of those keys, when sent, has its own shape; and the S1
 //     list guards, frozen at 828b2fa, accept every S1R reply.
+//   - F3 S1R-a2 (plan A2-3, A2-4, FV-2, FV-4): the company choice rides the key
+//     (sorted) and the URL only when set, so the old key and URL pins above
+//     stand byte-identical; the echo's guard; the S1 and S1R-a1 (59bcac4)
+//     list guards, frozen verbatim, accept every a2 reply.
 //
 // A REAL QueryClient over a fetch router, and fake timers for the clock.
 
@@ -23,6 +27,8 @@ import * as React from "react";
 
 import { useWorkbenchQueue, useWorkbenchQueueAll } from "@/hooks/use-workbench-queue";
 import {
+  makeA1ListReply,
+  makeNoMembershipsListReply,
   makeQueueAllReply,
   makeQueueAllRow,
   makeQueueDeduction,
@@ -31,6 +37,7 @@ import {
   makeS1ListReply,
 } from "../../fixtures/workbench-queue";
 import { isAllReply as s1IsAllReply, isListReply as s1IsListReply } from "../../fixtures/s1-guards-828b2fa";
+import { isAllReply as a1IsAllReply, isListReply as a1IsListReply } from "../../fixtures/s1r-a1-guards-59bcac4";
 
 type Answer = () => Promise<Response>;
 const ok = (body: unknown): Answer => async () => ({ ok: true, status: 200, json: async () => body }) as unknown as Response;
@@ -485,5 +492,154 @@ describe("[F3 S1R-a skew (a), list half] the 828b2fa list guards, frozen verbati
     expect(s1IsListReply({ ...makeQueueListReply(), orders: [{ id: "x", orderNumber: "1" }] })).toBe(false);
     expect(s1IsListReply({ ...makeQueueListReply(), definitions: null })).toBe(false);
     expect(s1IsAllReply({ ...makeQueueAllReply(), hasMore: "no" })).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F3 S1R-a2 (plan A2-3, A2-4, REV 2.1 FV-2, FV-4; skew): the company choice
+// ---------------------------------------------------------------------------
+
+describe("[F3 S1R-a2 A2-4] the company choice in the key and the URL", () => {
+  it.each(["to-pack", "older"] as const)("%s, companies null: the key and the URL are today's, byte for byte", async (view) => {
+    const { result } = renderHook(() => useWorkbenchQueue({ view, enabled: true, companies: null }), { wrapper });
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(client.getQueryCache().findAll().map((q) => q.queryKey)).toEqual([["workbench-queue", view]]);
+    expect(queueCalls().map(({ url }) => url.search)).toEqual([`?view=${view}`]);
+  });
+
+  it.each(["to-pack", "older"] as const)("%s, a filter: its ids SORTED in the key and the URL", async (view) => {
+    const { result } = renderHook(() => useWorkbenchQueue({ view, enabled: true, companies: ["co-b", "co-a"] }), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(client.getQueryCache().findAll().map((q) => q.queryKey)).toEqual([
+      ["workbench-queue", view, { companies: ["co-a", "co-b"] }],
+    ]);
+    const [call] = queueCalls();
+    expect(call.url.search).toBe(`?view=${view}&companies=co-a%2Cco-b`);
+    expect(call.url.searchParams.get("companies")).toBe("co-a,co-b");
+  });
+
+  it("one choice is one key, whatever its order; another choice is another read", async () => {
+    const { rerender, result } = renderHook(
+      ({ companies }: { companies: string[] | null }) => useWorkbenchQueue({ view: "to-pack", enabled: true, companies }),
+      { wrapper, initialProps: { companies: ["b", "a"] as string[] | null } },
+    );
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    rerender({ companies: ["a", "b"] });
+    await act(async () => {});
+    expect(viewCalls("to-pack")).toHaveLength(1);
+    rerender({ companies: ["a"] });
+    await waitFor(() => expect(viewCalls("to-pack")).toHaveLength(2));
+    expect(viewCalls("to-pack")[1].url.searchParams.get("companies")).toBe("a");
+    rerender({ companies: null });
+    await waitFor(() => expect(viewCalls("to-pack")).toHaveLength(3));
+    expect(viewCalls("to-pack")[2].url.search).toBe("?view=to-pack");
+  });
+
+  it("an empty list names no company: every company (no `companies=`, which the route refuses)", async () => {
+    const { result } = renderHook(() => useWorkbenchQueue({ view: "to-pack", enabled: true, companies: [] }), { wrapper });
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(client.getQueryCache().findAll().map((q) => q.queryKey)).toEqual([["workbench-queue", "to-pack"]]);
+    expect(queueCalls()[0].url.search).toBe("?view=to-pack");
+  });
+
+  it("the caller does not see its own array sorted in place", async () => {
+    const mine = ["z", "a"];
+    const { result } = renderHook(() => useWorkbenchQueue({ view: "to-pack", enabled: true, companies: mine }), { wrapper });
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(mine).toEqual(["z", "a"]);
+  });
+
+  it("['workbench-queue'] prefix invalidations still reach a filtered read", async () => {
+    const { invalidateInventoryCaches } = jest.requireActual<typeof import("@/hooks/use-inventory-mutations")>(
+      "@/hooks/use-inventory-mutations"
+    );
+    const { result } = renderHook(() => useWorkbenchQueue({ view: "to-pack", enabled: true, companies: ["co-a"] }), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    await act(async () => {
+      await invalidateInventoryCaches(client);
+    });
+    expect(viewCalls("to-pack")).toHaveLength(2);
+    expect(viewCalls("to-pack")[1].url.searchParams.get("companies")).toBe("co-a");
+  });
+
+  it("disabled with a filter: nothing is read", async () => {
+    renderHook(() => useWorkbenchQueue({ view: "to-pack", enabled: false, companies: ["co-a"] }), { wrapper });
+    await act(async () => {});
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("[F3 S1R-a2 A2-3, FV-4] the echo: absent, null, or { ids, of } with 1 <= ids.length <= of; anything else is an error", () => {
+  it.each<[string, unknown]>([
+    ["null (no filter, or nothing matched)", null],
+    ["one of two", { ids: ["co-a"], of: 2 }],
+    ["every membership (never normalised)", { ids: ["co-a", "co-b"], of: 2 }],
+    ["one of one", { ids: ["co-a"], of: 1 }],
+  ])("%s is a reply", async (_label, companyFilter) => {
+    answers = [ok({ ...makeQueueListReply(), companyFilter })];
+    const { result } = renderHook(() => useWorkbenchQueue({ view: "to-pack", enabled: true }), { wrapper });
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(result.current.data!.companyFilter).toEqual(companyFilter);
+  });
+
+  it("ABSENT (an S1R-a1 server's reply) is a reply", async () => {
+    const a1 = makeA1ListReply({ orders: [makeQueueRow(), PARTLY_ROW, UNKNOWN_ROW] });
+    expect(Object.prototype.hasOwnProperty.call(a1, "companyFilter")).toBe(false);
+    answers = [ok(a1)];
+    const { result } = renderHook(() => useWorkbenchQueue({ view: "to-pack", enabled: true, companies: ["co-a"] }), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(result.current.isError).toBe(false);
+  });
+
+  it.each<[string, unknown]>([
+    ["no ids", { ids: [], of: 2 }],
+    ["more ids than memberships", { ids: ["a", "b", "c"], of: 2 }],
+    ["of 0", { ids: ["a"], of: 0 }],
+    ["a negative of", { ids: ["a"], of: -1 }],
+    ["a fractional of", { ids: ["a"], of: 1.5 }],
+    ["of as a string", { ids: ["a"], of: "2" }],
+    ["of missing", { ids: ["a"] }],
+    ["ids missing", { of: 2 }],
+    ["an id that is not a string", { ids: [7], of: 2 }],
+    ["ids as a string", { ids: "a", of: 2 }],
+    ["a string", "all"],
+    ["an array", ["co-a"]],
+    ["false", false],
+  ])("%s is an error, never a list", async (_label, companyFilter) => {
+    answers = [ok({ ...makeQueueListReply(), companyFilter })];
+    const { result } = renderHook(() => useWorkbenchQueue({ view: "to-pack", enabled: true }), { wrapper });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.data).toBeUndefined();
+  });
+});
+
+describe("[F3 S1R-a2 Skew] the S1 (828b2fa) and S1R-a1 (59bcac4) list guards, frozen verbatim, accept every a2 reply", () => {
+  it("filtered, unfiltered and no-memberships", () => {
+    const replies = [
+      makeQueueListReply({ orders: [makeQueueRow(), PARTLY_ROW, UNKNOWN_ROW] }),
+      makeQueueListReply({ orders: [makeQueueRow()], companyFilter: { ids: ["co-a"], of: 2 } }),
+      makeQueueListReply({ orders: [makeQueueRow()], companyFilter: { ids: ["co-a", "co-b"], of: 2 } }),
+      makeNoMembershipsListReply(),
+    ];
+    for (const reply of replies) {
+      expect(s1IsListReply(reply)).toBe(true);
+      expect(a1IsListReply(reply)).toBe(true);
+    }
+  });
+
+  it("the frozen a1 guards are the real a1 guards (not vacuous)", () => {
+    expect(a1IsListReply({})).toBe(false);
+    expect(a1IsListReply({ ...makeQueueListReply(), orders: [{ id: "x", orderNumber: "1" }] })).toBe(false);
+    expect(a1IsListReply({ ...makeQueueListReply(), definitions: { ...makeQueueListReply().definitions, unknown: 5 } })).toBe(
+      false
+    );
+    expect(a1IsAllReply({ ...makeQueueAllReply(), hasMore: "no" })).toBe(false);
+    expect(a1IsAllReply(makeQueueAllReply())).toBe(true);
   });
 });

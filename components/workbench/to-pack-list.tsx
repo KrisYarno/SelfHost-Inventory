@@ -8,6 +8,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { toneClasses } from "@/components/ui/tone-classes";
 import { StoreBadge } from "@/components/orders/store-badge";
 import { useDebounce } from "@/hooks/use-debounce";
+import { useToPackCompanies } from "@/hooks/use-to-pack-companies";
 import { useWorkbench } from "@/hooks/use-workbench";
 import { SESSION_ENDED_SENTENCE, useWorkbenchQueue, useWorkbenchQueueAll } from "@/hooks/use-workbench-queue";
 import { noLocationSentence, type LocationListState } from "@/lib/locations/no-location-sentence";
@@ -18,6 +19,7 @@ import {
   ANSWER_WORD_FOR_GATE,
   BACK_TO_TO_PACK,
   BEFORE_LINKING,
+  COMPANIES_NOT_LOADED,
   COULDNT_CHECK,
   EMPTY_TO_PACK,
   FIND_ANY_ORDER,
@@ -28,10 +30,12 @@ import {
   STRIP_LABEL,
   describePartly,
   itemsNotSetUp,
+  showingLine,
   stripAriaLabel,
   stripText,
   unitsText,
 } from "@/lib/workbench/to-pack-copy";
+import { CompanyChooser } from "@/components/workbench/company-chooser";
 import { orderGates } from "@/components/workbench/order-list";
 import { cn } from "@/lib/utils";
 import type { SelectedExternalOrder, UnmappedExternalItem } from "@/types/workbench";
@@ -67,6 +71,29 @@ import type { DeductionWord, QueueListReply, QueueRow } from "@/types/workbench-
  * shows its string (the gating table pins it). An S1 server's reply (rollback
  * skew: no `counts.unknown`, no `definitions.unknown`, no `owedUnits`) renders
  * with the client's own definition, counts from the rows and "Some taken out".
+ *
+ * F3 S1R-a2 (spec §15.10; plan A2-5 to A2-7, REV 2.1 FV-1, FV-7, FV-9, FV-12):
+ * each user chooses which of their companies the To pack lists show.
+ * `useToPackCompanies` (called once, here) owns the choice; both list reads
+ * get the same `companies` and wait for it (`ready`), so no read goes out
+ * without it, and the skeleton shows until then. The Companies button sits in
+ * the header row after Find any order, outside the header text, and is hidden
+ * while Find any order is on. The scope line ("Showing ...", or "Couldn't
+ * apply your company choice. ...") is the To pack read's echo, between the
+ * stale line and the region, only over the To pack lists. Find any order and
+ * the search fall-through stay across every company (A2-8).
+ *
+ * F3 S1R-a2 FR1: the button and "Couldn't load your companies." hide over the
+ * search fall-through too (CR-4), and the button needs a signed-in user's key
+ * (OC-5); a saved choice that lost every company says "Couldn't apply ..."
+ * with 2 or more memberships, until the user chooses again (CR-1).
+ *
+ * F3 S1R-a2 FR2: a line drawn from a filtered read's echo waits until the
+ * company list has loaded or failed (QA-2, FD1-2, FD1-3), so a lost choice
+ * never flashes "Couldn't apply ..." before the list decides it; and when no
+ * user was ever known in this mount (the session failed or stalled first),
+ * the unfiltered reads say "Couldn't apply ..." if this browser holds a saved
+ * choice (QA-1), with no wait: no list is read without a user.
  */
 
 interface ToPackListProps {
@@ -276,10 +303,21 @@ export function ToPackList({
   // FR1 CR-6: the opened order's skipped lines, for the banner's "not set up" count.
   const skippedLines = useWorkbench((s) => s.unmappedExternalItems);
 
+  // F3 S1R-a2 (A2-5): the company choice's one owner. Neither list read goes
+  // out before it is `ready` (the session has loaded, or FR2: 15 s passed), so
+  // while a user is known the first one already carries the saved choice
+  // (FV-1, as FR2 amends it).
+  const companyChoice = useToPackCompanies();
+  const { companies } = companyChoice;
+
   // No reads behind the banner: the list is not on screen while an order is.
   const listing = selectedOrder === null;
-  const toPack = useWorkbenchQueue({ view: "to-pack", enabled: listing });
-  const older = useWorkbenchQueue({ view: "older", enabled: listing && olderRead });
+  const toPack = useWorkbenchQueue({ view: "to-pack", enabled: listing && companyChoice.ready, companies });
+  const older = useWorkbenchQueue({
+    view: "older",
+    enabled: listing && companyChoice.ready && olderRead,
+    companies,
+  });
 
   const reply = toPack.data?.scope === "ok" ? toPack.data : undefined;
   const mainRows = reply ? reply.orders.filter((row) => row.bucket === "to-pack") : [];
@@ -704,12 +742,39 @@ export function ToPackList({
   // search moved, a fold closed), it still says why, at the top of the list.
   const orphanError = openError !== null && !shown.has(openError.orderId) ? openError : null;
   const header = showAll ? null : headerFor(reply);
+  // F3 S1R-a2 (A2-6): with 2 or more memberships, and never over Find any
+  // order. FR1: nor over the search fall-through (CR-4: its rows are across
+  // every company), and only with a signed-in user's key (OC-5).
+  const chooserShown =
+    !showAll && !fallThrough && companyChoice.canChoose && companyChoice.list.length >= 2;
+  // A2-7 (FV-12): the To pack read's own echo. The data on screen is the read
+  // of the current key, so it sent a choice exactly when `companies` names one
+  // (the queue hook sends none for an empty list).
+  const sentChoice = companies !== null && companies.length > 0;
+  // FR1 (CR-1): a saved choice that lost EVERY company sent none, and says so
+  // too, but only with 2 or more memberships: below that the chooser is
+  // hidden, and the user could never clear the line (any choice clears it).
+  const lostChoice = companyChoice.choiceLost && companyChoice.list.length >= 2;
+  // FR2 (QA-2, FD1-2, FD1-3): what an echo says depends on the list (the
+  // names, and whether a lost choice may speak), so while the read sent a
+  // choice the line waits for the list to load or fail.
+  const lineHeld = sentChoice && !companyChoice.listSettled;
+  // FR2 (QA-1): no user was ever known here, so the saved choice this browser
+  // holds was not sent either; the read's echo is null, and the line says so.
+  const notSent = lostChoice || companyChoice.choiceUnavailable;
+  const scopeLine =
+    reply === undefined || lineHeld
+      ? null
+      : showingLine(reply.companyFilter, sentChoice, companyChoice.list, notSent);
 
   return (
     <div className="space-y-2">
-      {/* The header, the search and Find any order sit above the list and never scroll. */}
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0 flex-1">
+      {/* The header, the search and Find any order sit above the list and never scroll.
+          F3 S1R-a2 (FV-9): the row wraps; with the Companies button beside Find
+          any order, the text keeps a 12rem basis so at 390 px the two buttons
+          go under it together, and the help text never truncates. */}
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className={cn("min-w-0 flex-1", chooserShown && "basis-48")}>
           {header && (
             <>
               <p className="text-sm font-semibold">{header.title}</p>
@@ -717,16 +782,31 @@ export function ToPackList({
             </>
           )}
         </div>
-        <Button
-          variant="outline"
-          size="sm"
-          className="shrink-0"
-          aria-pressed={showAll}
-          onClick={() => setShowAll((on) => !on)}
-        >
-          {showAll ? BACK_TO_TO_PACK : FIND_ANY_ORDER}
-        </Button>
+        <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            className="shrink-0"
+            aria-pressed={showAll}
+            onClick={() => setShowAll((on) => !on)}
+          >
+            {showAll ? BACK_TO_TO_PACK : FIND_ANY_ORDER}
+          </Button>
+          {chooserShown && (
+            <CompanyChooser
+              companies={companyChoice.list}
+              chosen={companyChoice.chosen}
+              onChange={companyChoice.setChosen}
+            />
+          )}
+        </div>
       </div>
+      {/* FV-9 (OC-11): the list failed while a choice is saved (the saved ids
+          still apply: the server checks them). No Retry: it reads again on
+          the next mount. FR1 (CR-4): not over the search fall-through. */}
+      {!showAll && !fallThrough && companyChoice.loadFailed && companies !== null && (
+        <p className="text-xs text-muted-foreground">{COMPANIES_NOT_LOADED}</p>
+      )}
 
       <div className="relative">
         <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
@@ -757,10 +837,17 @@ export function ToPackList({
 
       {!showAll && reply?.truncated && <p className="text-xs text-muted-foreground">{TRUNCATED_SENTENCE}</p>}
       {!showAll && !fallThrough && reply !== undefined && staleLine(toPack, reply.generatedAt)}
+      {/* F3 S1R-a2 (A2-7): the scope line, over the To pack lists only. */}
+      {!showAll && !fallThrough && scopeLine !== null && (
+        <p data-testid="to-pack-scope-line" className="text-xs text-muted-foreground">
+          {scopeLine}
+        </p>
+      )}
 
-      {/* G1-9, OC-3: the list scrolls inside its own bounded region, so the
-          cart and Complete keep the rest of the screen (the phone: 55% of the
-          viewport; the desktop panel: 40%). */}
+      {/* G1-9, OC-3: the list scrolls inside its own bounded region (the
+          phone: 55% of the viewport; the desktop panel: 40%), so it never
+          takes the whole panel. FR1 (PANEL-5): what keeps Clear and Complete
+          on screen is the page's Order Panel layout, not this cap. */}
       <div data-testid="to-pack-region" className="max-h-[55dvh] space-y-1 overflow-y-auto md:max-h-[40vh]">
         {orphanError && <OpenErrorLine error={orphanError} onRetry={onRetryOpen} />}
         {content}
