@@ -1591,18 +1591,20 @@ export default function WorkbenchPage() {
           </div>
         </div>
 
-        {/* Right Side - Order Panel (Desktop Only). It is exactly as tall as
-            the screen, so it must always leave room for Clear and Complete
-            (2026-12-02 hotfix: on a 1080p screen a full To pack list pushed
-            them below the edge, where nothing could scroll to them). The top
-            block (the queue and the current order) is the part that gives:
-            it scrolls when the screen is short; the cart keeps a floor of
-            8rem; the actions never shrink. With room to spare, nothing
-            changes. `min-h-0` lets the stacked tablet layout shrink it too. */}
+        {/* Right Side - Order Panel (Desktop Only). It fills the space under
+            the page header and no more, so it must always leave room for Clear
+            and Complete (2026-12-02 hotfix: on a 1080p screen a full To pack
+            list pushed them below the edge, where nothing could scroll to
+            them). The top block (the queue and the current order) is the part
+            that gives: it scrolls when the screen is short; the cart keeps a
+            floor of 8rem; the actions never shrink. With room to spare,
+            nothing changes. `min-h-0` lets the stacked tablet layout shrink it
+            too; its own `overflow-y-auto` is the last resort when even the
+            cart's floor and the actions do not fit (a very high zoom). */}
         {!isMobile && (
           <div
             data-testid="order-panel"
-            className="w-full lg:w-96 border-t lg:border-t-0 lg:border-l border-border bg-muted/5 flex min-h-0 flex-col"
+            className="w-full lg:w-96 border-t lg:border-t-0 lg:border-l border-border bg-muted/5 flex min-h-0 flex-col overflow-y-auto"
           >
             <div data-testid="order-panel-top" className="min-h-0 shrink overflow-y-auto">
               {/* Order Queue */}

@@ -15,7 +15,9 @@
 // may shrink and scroll (min-h-0, overflow-y-auto); the cart keeps a floor
 // (min-h-32) and takes the spare room (flex-1); the actions never shrink
 // (shrink-0) and are not inside the scrolling block; the panel itself may
-// shrink (min-h-0) so the stacked tablet layout fits too.
+// shrink (min-h-0) so the stacked tablet layout fits too, and scrolls itself
+// only when even the cart's floor and the actions do not fit (very high zoom;
+// review G1-3).
 
 import * as React from "react";
 import { render, screen, waitFor, within } from "@testing-library/react";
@@ -91,11 +93,11 @@ beforeEach(() => {
 afterAll(() => setWidth(1024));
 
 describe("hotfix 2026-12-02 — the desktop order panel always leaves room for Clear and Complete", () => {
-  it("the panel may shrink, and holds exactly three blocks in order: top, cart, actions", async () => {
+  it("the panel may shrink (and scrolls only as a last resort), and holds exactly three blocks in order: top, cart, actions", async () => {
     renderPage();
     await waitFor(() => expect(screen.getByTestId("to-pack-list-stub")).toBeInTheDocument());
     const panel = screen.getByTestId("order-panel");
-    expect(panel).toHaveClass("flex", "flex-col", "min-h-0", "lg:w-96");
+    expect(panel).toHaveClass("flex", "flex-col", "min-h-0", "overflow-y-auto", "lg:w-96");
     expect(Array.from(panel.children)).toEqual([
       screen.getByTestId("order-panel-top"),
       screen.getByTestId("order-panel-cart"),
