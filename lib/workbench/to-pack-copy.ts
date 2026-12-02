@@ -21,8 +21,17 @@
  * figure is `elsewhereByProduct[p]` and its instruction the line's
  * `neededQuantity`.
  *
- * Pure: no React, no Next, no Prisma, no imports. The client imports it.
+ * F3 S1R-a1 (spec §15.9): the definitions a list reply carries come from
+ * `queueDefinitions(now, startsAt)`, which adds `QUEUE_STARTS_NOTE` to a fold
+ * while the queue's floor cuts that fold's window. `QUEUE_DEFINITIONS` stays
+ * the plain four, and the client's fallback.
+ *
+ * Pure: no React, no Next, no Prisma. Its one import is `order-status.ts`
+ * (the floor's day and the queue's day arithmetic), itself import-free, so
+ * the client can still import it.
  */
+
+import { DAY_MS, QUEUE_STARTS_LABEL, RECENT_DAYS, WINDOW_DAYS } from '@/lib/workbench/order-status';
 
 /**
  * §15.2, verbatim. The plain-word rule: "deduct" becomes "take out of stock",
@@ -56,6 +65,41 @@ export const FOLD_LABELS = Object.freeze({
 /** §15.1: "Show all orders" becomes "Find any order"; its way back is unchanged. */
 export const FIND_ANY_ORDER = 'Find any order';
 export const BACK_TO_TO_PACK = 'Back to To pack';
+
+// ---------------------------------------------------------------------------
+// The queue starts at deploy (F3 S1R-a1; spec §15.9, REV 2.4, Kris 2026-12-01)
+// ---------------------------------------------------------------------------
+
+/**
+ * §15.9 "Truthful copy", verbatim: "Orders from before 2 December 2026 aren't
+ * listed here. Use Find any order to see one." Built from the floor's label
+ * and the control's own name, so neither can drift from the note.
+ */
+export const QUEUE_STARTS_NOTE = `Orders from before ${QUEUE_STARTS_LABEL} aren't listed here. Use ${FIND_ANY_ORDER} to see one.`;
+
+/**
+ * The four fold definitions a list reply carries, for `now` and the queue's
+ * floor (`startsAt`, absent for no floor). While the floor is later than a
+ * fold's window start, that fold's definition ends with a space and
+ * `QUEUE_STARTS_NOTE`: To pack's window starts `RECENT_DAYS` ago, and Partly
+ * done, Older and Couldn't check read the `WINDOW_DAYS` population. The day
+ * arithmetic is the queue's (`now - N * DAY_MS`), so the note shows exactly
+ * while the floor cuts orders the window would list. With no floor, or a
+ * floor at or before both window starts, the strings are `QUEUE_DEFINITIONS`
+ * exactly. A fresh object every call: `QUEUE_DEFINITIONS` is never handed out.
+ */
+export function queueDefinitions(now: Date, startsAt?: Date): Record<keyof typeof QUEUE_DEFINITIONS, string> {
+  const floor = startsAt === undefined ? null : startsAt.getTime();
+  const cuts = (days: number) => floor !== null && floor > now.getTime() - days * DAY_MS;
+  const recentNote = cuts(RECENT_DAYS) ? ` ${QUEUE_STARTS_NOTE}` : '';
+  const windowNote = cuts(WINDOW_DAYS) ? ` ${QUEUE_STARTS_NOTE}` : '';
+  return {
+    toPack: QUEUE_DEFINITIONS.toPack + recentNote,
+    partly: QUEUE_DEFINITIONS.partly + windowNote,
+    older: QUEUE_DEFINITIONS.older + windowNote,
+    unknown: QUEUE_DEFINITIONS.unknown + windowNote,
+  };
+}
 
 /** §15.3 line 1: the row's action word (it said "Select"). */
 export const OPEN_WORD = 'Open';

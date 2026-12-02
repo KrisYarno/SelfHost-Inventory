@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { apiHandler, requireApproved } from '@/lib/api-utils';
 import { AppError } from '@/lib/error-handling';
 import prisma from '@/lib/prisma';
+import { QUEUE_STARTS_AT } from '@/lib/workbench/order-status';
 import { QUEUE_SEARCH_MAX, readWorkbenchQueue } from '@/lib/workbench/queue';
 import { QUEUE_ERROR_CODES } from '@/types/workbench-queue';
 
@@ -41,7 +42,9 @@ function assertQueueQuery(query: QueueQuery): void {
  *   ?view=to-pack (default)  the last 7 days' to-pack orders plus every partly
  *                            or unknown order from the last 90 days, with the
  *                            three counts and their definitions;
- *   ?view=older              the 8-to-90-day to-pack orders, same counts;
+ *   ?view=older              the 8-to-90-day to-pack orders, same counts
+ *                            (both lists and their counts read only orders
+ *                            dated after `QUEUE_STARTS_AT`: F3 S1R-a1, §15.9);
  *   ?view=all&cursor=        every status, newest first, 20 a page;
  *   ?orderId=<id>            one order, whatever its status or age, with its
  *                            per-product "deducted elsewhere" facts.
@@ -69,6 +72,11 @@ export const GET = apiHandler(async (request: NextRequest) => {
     cursor: query.cursor,
     orderId: query.orderId,
     now,
+    // F3 S1R-a1 (spec §15.9; Kris 2026-12-01, "start at deploy"): the lists'
+    // floor. Passed in every mode on purpose: only the To pack and Older lists
+    // read it (`readList` in queue.ts), so order mode and Show all still reach
+    // every order, whatever its date.
+    startsAt: new Date(QUEUE_STARTS_AT),
   });
 
   return NextResponse.json(reply);

@@ -12,6 +12,10 @@
 //   - the plurals (F8);
 //   - FR1 (OC-2): `stripText`, the strip's per-reason "what happened + what to
 //     do", never the fold's definition or the row's line; `stripAriaLabel`.
+//   - F3 S1R-a1 (A1-4; spec §15.9): `QUEUE_STARTS_NOTE` verbatim, and
+//     `queueDefinitions(now, startsAt)`: the note on To pack only while the
+//     floor is inside the last 7 days, on the three 90-day folds while it is
+//     inside the last 90, and `QUEUE_DEFINITIONS` exactly otherwise.
 
 import * as fs from "fs";
 import * as path from "path";
@@ -27,6 +31,7 @@ import {
   FOLD_LABELS,
   OPEN_WORD,
   QUEUE_DEFINITIONS,
+  QUEUE_STARTS_NOTE,
   SOME_ALREADY_TAKEN_OUT,
   SOME_TAKEN_OUT,
   STRIP_LABEL,
@@ -36,6 +41,7 @@ import {
   itemsNotSetUp,
   owedOf,
   partlyLine,
+  queueDefinitions,
   stripAriaLabel,
   stripText,
   unitsText,
@@ -85,6 +91,8 @@ describe("the fixed words, verbatim (§15.1 to §15.3; plan A4, F8)", () => {
       ...Object.values(ANSWER_WORD_FOR_GATE),
       ...Object.values(QUEUE_DEFINITIONS),
       ...Object.values(STRIP_TEXT),
+      // F3 S1R-a1: the floor's note.
+      QUEUE_STARTS_NOTE,
     ].join(" | ");
     expect(text).not.toMatch(/deduct|bundle parts counted|fulfill via Order Details|\bline\b/i);
   });
@@ -270,9 +278,92 @@ describe("stripText — what 'Why is this here?' expands to (FR1, OC-2; new stri
 });
 
 describe("the module is pure (plan A3)", () => {
-  it("imports nothing", () => {
+  // F3 S1R-a1 (A1-4), CHANGED: this read "imports nothing". The floor's note
+  // is built from `QUEUE_STARTS_LABEL` and the folds share the queue's day
+  // arithmetic, both owned by `order-status.ts` (A1-1). The pin now allows
+  // exactly that one import and holds the purity one level down: the module
+  // it imports imports nothing, so the client can still import this one.
+  it("imports only the import-free order-status module", () => {
     const text = fs.readFileSync(path.join(__dirname, "../../../../lib/workbench/to-pack-copy.ts"), "utf8");
-    expect(text).not.toMatch(/^\s*import\s/m);
+    const imports = text.split("\n").filter((line) => /^\s*import\s/.test(line));
+    expect(imports).toEqual([
+      "import { DAY_MS, QUEUE_STARTS_LABEL, RECENT_DAYS, WINDOW_DAYS } from '@/lib/workbench/order-status';",
+    ]);
     expect(text).not.toMatch(/require\(/);
+    expect(text).not.toMatch(/\bimport\(/);
+    const imported = fs.readFileSync(path.join(__dirname, "../../../../lib/workbench/order-status.ts"), "utf8");
+    expect(imported).not.toMatch(/^\s*import\s/m);
+    expect(imported).not.toMatch(/require\(/);
+  });
+});
+
+describe("[F3 S1R-a1] the queue starts at deploy: the floor's note (A1-4; spec §15.9)", () => {
+  const NOW = new Date("2026-12-05T12:00:00.000Z");
+  const DAY = 86_400_000;
+  const daysAgo = (days: number, ms = 0) => new Date(NOW.getTime() - days * DAY + ms);
+  const noted = (definition: string) => `${definition} ${QUEUE_STARTS_NOTE}`;
+
+  it("the note, verbatim", () => {
+    expect(QUEUE_STARTS_NOTE).toBe("Orders from before 2 December 2026 aren't listed here. Use Find any order to see one.");
+  });
+
+  it("no floor: QUEUE_DEFINITIONS exactly, as a fresh object", () => {
+    const definitions = queueDefinitions(NOW);
+    expect(definitions).toEqual(QUEUE_DEFINITIONS);
+    expect(definitions).not.toBe(QUEUE_DEFINITIONS);
+    expect(Object.isFrozen(definitions)).toBe(false);
+    expect(queueDefinitions(NOW, undefined)).toEqual(QUEUE_DEFINITIONS);
+  });
+
+  it("a floor 3 days ago: all four folds carry the note", () => {
+    expect(queueDefinitions(NOW, daysAgo(3))).toEqual({
+      toPack: noted(QUEUE_DEFINITIONS.toPack),
+      partly: noted(QUEUE_DEFINITIONS.partly),
+      older: noted(QUEUE_DEFINITIONS.older),
+      unknown: noted(QUEUE_DEFINITIONS.unknown),
+    });
+  });
+
+  it("a floor 30 days ago: only the three 90-day folds carry it; To pack's 7 days are whole", () => {
+    expect(queueDefinitions(NOW, daysAgo(30))).toEqual({
+      toPack: QUEUE_DEFINITIONS.toPack,
+      partly: noted(QUEUE_DEFINITIONS.partly),
+      older: noted(QUEUE_DEFINITIONS.older),
+      unknown: noted(QUEUE_DEFINITIONS.unknown),
+    });
+  });
+
+  it("a floor 100 days ago: none (the note retires by itself)", () => {
+    expect(queueDefinitions(NOW, daysAgo(100))).toEqual(QUEUE_DEFINITIONS);
+  });
+
+  it("a floor still ahead (a deploy before the floor's day): all four carry it", () => {
+    const definitions = queueDefinitions(NOW, daysAgo(-1));
+    for (const key of Object.keys(QUEUE_DEFINITIONS) as Array<keyof typeof QUEUE_DEFINITIONS>) {
+      expect(definitions[key]).toBe(noted(QUEUE_DEFINITIONS[key]));
+    }
+  });
+
+  // The queue's own edges: an order at exactly now - N days is outside the
+  // window (`gt`), so a floor exactly there cuts nothing, and 1 ms later it does.
+  it.each<[string, Date, boolean, boolean]>([
+    ["exactly 7 days ago: To pack whole, the 90-day folds noted", daysAgo(7), false, true],
+    ["1 ms inside the 7 days: To pack noted", daysAgo(7, 1), true, true],
+    ["exactly 90 days ago: none", daysAgo(90), false, false],
+    ["1 ms inside the 90 days: the 90-day folds noted", daysAgo(90, 1), false, true],
+  ])("the edges: a floor %s", (_label, startsAt, toPackNoted, windowNoted) => {
+    const definitions = queueDefinitions(NOW, startsAt);
+    expect(definitions.toPack).toBe(toPackNoted ? noted(QUEUE_DEFINITIONS.toPack) : QUEUE_DEFINITIONS.toPack);
+    for (const key of ["partly", "older", "unknown"] as const) {
+      expect(definitions[key]).toBe(windowNoted ? noted(QUEUE_DEFINITIONS[key]) : QUEUE_DEFINITIONS[key]);
+    }
+  });
+
+  it("the four keys, always; QUEUE_DEFINITIONS itself is never changed", () => {
+    for (const startsAt of [undefined, daysAgo(3), daysAgo(30), daysAgo(100)]) {
+      expect(Object.keys(queueDefinitions(NOW, startsAt)).sort()).toEqual(["older", "partly", "toPack", "unknown"]);
+    }
+    expect(Object.isFrozen(QUEUE_DEFINITIONS)).toBe(true);
+    expect(QUEUE_DEFINITIONS.toPack).toBe("Paid orders from the last 7 days. No stock taken out in this app is linked to them yet.");
   });
 });

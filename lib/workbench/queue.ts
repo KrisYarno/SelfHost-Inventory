@@ -18,9 +18,16 @@
  *   - `order`: one order by id, whatever its status or age. It is read inside
  *     the classification transaction; a missing order and an order outside the
  *     caller's memberships are the SAME 404, decided before any classification
- *     (G1-25). Admins skip the membership check.
+ *     (G1-25). Admins skip the membership check. The floor (`startsAt`) is
+ *     never read here.
  *   - `to-pack` and `older`: ONE 90-day classification of the paid population
- *     serves both lists and all three counts. The database reads a superset
+ *     serves both lists and all three counts. F3 S1R-a1 (spec §15.9): when
+ *     the caller passes a floor (`startsAt`; the route passes
+ *     `QUEUE_STARTS_AT`), the population starts at the LATER of now - 90 days
+ *     and the floor, on both arms of the date shape, so an order dated at or
+ *     before the floor is in no list and no count; the 7-day split and the
+ *     buckets are unchanged, and the definitions say so while the floor cuts
+ *     a fold's window (`queueDefinitions`). The database reads a superset
  *     (internal processing/fulfilled OR a paid native status; plan REV 4, ruling
  *     B) and `isEligibleStatus` then decides in memory, so a cancelled native
  *     status wins over a paid internal one, and internal `pending` with native
@@ -34,7 +41,9 @@
  *     sort, as before.
  *   - `all`: every status, newest first, 20 a page, each row classified and
  *     given a deduction word. A cursor is checked first: it must name an order
- *     of the caller's own companies, or the page is a 400 (SEC-4).
+ *     of the caller's own companies, or the page is a 400 (SEC-4). The floor
+ *     is never read here either: Find any order reaches every order, whatever
+ *     its date.
  *
  * ONE ORDER, EVERYWHERE (F3 S1 FR1, SEC-9): every read sorts by
  * `QUEUE_ORDER_BY`, the date, then the row's own creation time, then the id,
@@ -66,11 +75,14 @@ import { MAX_MATCH_ORDERS, getOrderMatches } from '@/lib/reconciliation/match-pr
 import { orderDeductionState, type OrderDeduction } from '@/lib/reconciliation/order-deduction-state';
 import { deepFreeze } from '@/lib/reconciliation/pii';
 import {
+  DAY_MS,
   ORDER_LINKING_FROM,
   PAID_NATIVE,
+  RECENT_DAYS,
+  WINDOW_DAYS,
   isEligibleStatus,
 } from '@/lib/workbench/order-status';
-import { QUEUE_DEFINITIONS } from '@/lib/workbench/to-pack-copy';
+import { queueDefinitions } from '@/lib/workbench/to-pack-copy';
 import type {
   DeductionWord,
   QueueAllReply,
@@ -98,9 +110,8 @@ export const QUEUE_ALL_PAGE_SIZE = 20;
 /** The longest search the queue accepts (OC-8). */
 export const QUEUE_SEARCH_MAX = 100;
 
-const DAY_MS = 86_400_000;
-const RECENT_DAYS = 7;
-const WINDOW_DAYS = 90;
+// The day arithmetic (`DAY_MS`, `RECENT_DAYS`, `WINDOW_DAYS`) is
+// `order-status.ts`'s, shared with the fold definitions (F3 S1R-a1).
 
 /** The internal statuses the population reads as paid; `PAID_NATIVE` is the other arm. */
 const POPULATION_INTERNAL_STATUSES = ['processing', 'fulfilled'];
@@ -149,6 +160,13 @@ export type ReadWorkbenchQueueArgs = {
   cursor?: string;
   orderId?: string;
   now: Date;
+  /**
+   * F3 S1R-a1 (spec §15.9): the list population's floor. The `to-pack` and
+   * `older` lists and their counts read only orders dated after the later of
+   * it and now - 90 days. Absent means no floor. Order mode and `all` never
+   * read it.
+   */
+  startsAt?: Date;
 };
 
 // ---------------------------------------------------------------------------
@@ -251,12 +269,13 @@ async function runQueue(
       generatedAt,
       counts: null,
       countsAreLowerBounds: false,
-      definitions: { ...QUEUE_DEFINITIONS },
+      definitions: queueDefinitions(args.now, args.startsAt),
       truncated: false,
       orders: [],
     };
   }
-  return readList(client, args.mode, companyIds, search, args.now, generatedAt, deadline);
+  // Only the lists read the floor (F3 S1R-a1): order mode and `all` returned above.
+  return readList(client, args.mode, companyIds, search, args.now, args.startsAt, generatedAt, deadline);
 }
 
 // ---------------------------------------------------------------------------
@@ -447,9 +466,18 @@ async function readOneOrder(
  * paid status by either arm (internal processing/fulfilled, or a native status
  * in `PAID_NATIVE`), and COALESCE(externalCreatedAt, createdAt) after
  * now - 90 days. `isEligibleStatus` is the final word, in memory (ruling B).
+ *
+ * F3 S1R-a1 (spec §15.9): with a floor, the lower bound is the LATER of
+ * now - 90 days and `startsAt`, on both arms of the date shape. A floor older
+ * than 90 days changes nothing.
  */
-function populationWhere(companyIds: readonly string[], now: Date): Prisma.ExternalOrderWhereInput {
-  const windowStart = new Date(now.getTime() - WINDOW_DAYS * DAY_MS);
+function populationWhere(
+  companyIds: readonly string[],
+  now: Date,
+  startsAt: Date | undefined,
+): Prisma.ExternalOrderWhereInput {
+  const windowStartMs = now.getTime() - WINDOW_DAYS * DAY_MS;
+  const windowStart = new Date(startsAt === undefined ? windowStartMs : Math.max(windowStartMs, startsAt.getTime()));
   return {
     companyId: { in: [...companyIds] },
     AND: [
@@ -480,11 +508,12 @@ async function readList(
   companyIds: readonly string[],
   search: string,
   now: Date,
+  startsAt: Date | undefined,
   generatedAt: string,
   deadline: number,
 ): Promise<QueueListReply> {
   const idRows = await client.externalOrder.findMany({
-    where: populationWhere(companyIds, now),
+    where: populationWhere(companyIds, now, startsAt),
     select: { id: true },
     orderBy: QUEUE_ORDER_BY,
     take: QUEUE_ROW_CEILING + 1,
@@ -538,7 +567,7 @@ async function readList(
     generatedAt,
     counts,
     countsAreLowerBounds: truncated,
-    definitions: { ...QUEUE_DEFINITIONS },
+    definitions: queueDefinitions(now, startsAt),
     truncated,
     orders: shown.map((entry) => entry.row),
   };

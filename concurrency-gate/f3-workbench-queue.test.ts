@@ -19,6 +19,11 @@
  * matcher REFUSES (a mapped line of quantity -1): it is Couldn't check, counted
  * in `counts.unknown` and never in `counts.partly`, and still listed; and the
  * owner's `owedUnits` rides every row (none 2, partly 3, WPC 0, tolerance 0).
+ * F3 S1R-a1 (plan A1-2, spec §15.9) adds a case where a floor (`startsAt`)
+ * between the seeded orders' dates cuts the earlier ones from both lists and
+ * every count on real MySQL, while order mode and Show all ignore it. It
+ * passes the floor straight to the core (no route here), so no other case
+ * moves.
  *
  * NOTHING HERE WRITES THROUGH THE APP. `readWorkbenchQueue` is read-only; the
  * fixture goes in by direct `createMany` on this file's own client (no route,
@@ -975,6 +980,47 @@ describe("the To pack queue on real MySQL (plan M1-7)", () => {
     expect(listed["f3q-partly"]).toBe(3);
     expect(listed["f3q-none"]).toBe(2);
     expect(listed["f3q-refused"]).toBeNull();
+  });
+
+  test("F3 S1R-a1 (spec §15.9): on real MySQL, a floor between the seeded dates cuts the earlier orders from both lists and every count; order mode and Show all ignore it", async () => {
+    const { QUEUE_DEFINITIONS, QUEUE_STARTS_NOTE } = await import("@/lib/workbench/to-pack-copy");
+    // 50 hours ago: after f3q-elsewhere (60 h), f3q-untracked (84 h),
+    // f3q-override (90 h), f3q-old8 (8 d) and f3q-refused (10 d); before
+    // f3q-partly (48 h) and every newer listed order.
+    const startsAt = ago(50 * HOUR);
+
+    const plain = wire(await read(MEMBER, { mode: "to-pack" }));
+    const floored = wire(await read(MEMBER, { mode: "to-pack", startsAt }));
+    expect(plain.counts).toEqual({ toPack: 3, partly: 4, older: 1, unknown: 1 });
+    // The counts drop to match: the three earlier partly rows, the 8-day
+    // Older row and the 10-day refused row are gone.
+    expect(floored.counts).toEqual({ toPack: 3, partly: 1, older: 0, unknown: 0 });
+    expect(ids(floored.orders)).toEqual(["f3q-partly", "f3q-none", "f3q-out-delivery", "f3q-pend-proc"]);
+    // Classified as before: the kept rows are exactly the unfloored rows dated
+    // after the floor, field for field.
+    expect(floored.orders).toEqual(plain.orders.filter((o: any) => Date.parse(o.createdAt) > startsAt.getTime()));
+
+    const older = wire(await read(MEMBER, { mode: "older", startsAt }));
+    expect(older.orders).toEqual([]);
+    expect(older.counts).toEqual(floored.counts);
+
+    // The floor is inside To pack's 7 days: every definition says so; without it, none does.
+    const keys = ["toPack", "partly", "older", "unknown"] as const;
+    for (const key of keys) {
+      expect(floored.definitions[key]).toBe(`${QUEUE_DEFINITIONS[key]} ${QUEUE_STARTS_NOTE}`);
+      expect(plain.definitions[key]).toBe(QUEUE_DEFINITIONS[key]);
+    }
+
+    // Order mode and Show all never read the floor: a pre-floor order answers,
+    // and every page lists, exactly as without it.
+    for (const orderId of ["f3q-elsewhere", "f3q-old8", "f3q-refused"]) {
+      expect(wire(await read(MEMBER, { mode: "order", orderId, startsAt }))).toEqual(
+        wire(await read(MEMBER, { mode: "order", orderId })),
+      );
+    }
+    const allFloored = wire(await read(MEMBER, { mode: "all", startsAt }));
+    expect(allFloored).toEqual(wire(await read(MEMBER, { mode: "all" })));
+    expect(ids(allFloored.orders)).toEqual(expect.arrayContaining(["f3q-elsewhere", "f3q-old8", "f3q-refused"]));
   });
 
   test("the fixture leaves nothing behind (no table-wide count another file pins can move)", async () => {
