@@ -1200,8 +1200,23 @@ export default function WorkbenchPage() {
    * observable: it returns a promise that resolves when its read settles
    * (whether or not its answer still counts) and never rejects, and the panel
    * holds Check again while it is in flight. Its side effects are this
-   * check's, unchanged: a failed read stamps the unknown deduction, a changed
-   * one turns on the changed-since-open refusal.
+   * check's: a failed read stamps the unknown deduction, a changed one turns
+   * on the changed-since-open refusal.
+   *
+   * F3 S1R-b FR2 (QA-2; the orchestrator's ruling, amending R2-2): A FAILED
+   * RE-CHECK NEVER REMOVES A REFUSAL IT CANNOT DISPROVE. When the read gives
+   * no usable reply for this order (it would stamp the unknown `read-failed`
+   * deduction) and the order selected NOW (the store's, at answer time) is
+   * this one and `orderGates` refuses it (cancelled, fully taken out, or
+   * changed since open), nothing is re-stamped: the order keeps ALL its
+   * current facts. A failed read carries no statuses (`orderFactsFrom`), so
+   * the deduction is the only fact it could have replaced, and the unknown
+   * one would have lifted the refusal and re-enabled Complete. Everything
+   * else is unchanged: a successful read always re-stamps (a refused order
+   * whose facts come back can lift its refusal; a newly changed one gains
+   * it); a failed read on an unrefused order still stamps the unknown
+   * deduction (fail closed); the answer is recorded (`answeredSeq`) either
+   * way, so "Checking #N…" ends; the promise resolves and never rejects.
    */
   const [answeredSeq, setAnsweredSeq] = useState<number | null>(null);
   const checkReadSeqRef = useRef(0);
@@ -1215,7 +1230,16 @@ export default function WorkbenchPage() {
       setAnsweredSeq(null);
       return readOrderDeduction(orderId).then((reply) => {
         if (!pageAliveRef.current || mine !== checkReadSeqRef.current) return;
-        restampOrderFacts(seq, orderId, orderFactsFrom(reply, orderId));
+        // FR2 (QA-2): a check that cannot disprove a refusal never removes it.
+        // A failed read and an answer the server could not work out both give
+        // the unknown deduction; on a refused order (cancelled, fully taken
+        // out, or changed since open) they keep its facts as they are. A known
+        // answer always re-stamps, so a refusal can still lift or appear.
+        const facts = orderFactsFrom(reply, orderId);
+        const current = useWorkbench.getState().selectedExternalOrder;
+        const keepRefusal =
+          facts.deduction.state === "unknown" && current?.id === orderId && orderGates(current).refusal !== null;
+        if (!keepRefusal) restampOrderFacts(seq, orderId, facts);
         setAnsweredSeq(seq);
       });
     },

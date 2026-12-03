@@ -60,8 +60,9 @@ import type { SelectedExternalOrder } from "@/types/workbench";
  *     twice), and the body's read goes out as it mounts, so both halves are
  *     current. Check again (and the summary's Retry) does both again; each is
  *     held while either read is in flight. The re-check's side effects are the
- *     Complete dialog's own: a failed read stamps the unknown deduction, a
- *     changed one turns on the changed-since-open refusal.
+ *     Complete dialog's own: a failed read stamps the unknown deduction (FR2
+ *     QA-2: unless the order is refused, which keeps its facts), a changed one
+ *     turns on the changed-since-open refusal.
  *   - THE BODY mounts only while open: Items (no read; it always renders),
  *     "What was taken out" (`useOrderExplain`, keyed by the order and the
  *     store's `selectionSeq`), and the footer.
@@ -226,11 +227,16 @@ function howOf(movement: ExplainMovement): string {
   return movement.pathSource === "derived" && path !== "unknown" ? `${phrase}${WORKED_OUT_FROM_LOG}` : phrase;
 }
 
-/** "[when] · [who] · [how]" (R2-10). A time that does not parse says nothing rather than "Invalid Date". */
+/**
+ * "[when] · [who] · [how]" (R2-10). A time that does not parse says nothing rather than "Invalid Date".
+ * FR2 (FD1-3): a username that is blank after trimming reads "name not recorded" too, a
+ * client-side belt (the server already sends `movedBy: null` for one).
+ */
 function movementLine(movement: ExplainMovement): string {
   const at = new Date(movement.at);
   const when = Number.isNaN(at.getTime()) ? null : at.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
-  const who = movement.movedBy?.username ?? NAME_NOT_RECORDED;
+  const username = movement.movedBy?.username;
+  const who = typeof username === "string" && username.trim() !== "" ? username : NAME_NOT_RECORDED;
   return [when, who, howOf(movement)].filter((part): part is string => part !== null).join(" · ");
 }
 
@@ -371,12 +377,13 @@ function OrderDetailsBody({
           {takenOut}
         </section>
       </div>
-      {/* R2-11: the footer, pinned. "Checked at" only while a reply is shown (FV-5 (a)). */}
+      {/* R2-11: the footer, pinned. "Checked at" only while a reply is shown (FV-5 (a)) AND the
+          order's re-check is not in flight (FR2 QA-3): the time stands for both reads. */}
       <div
         data-testid="order-details-footer"
         className="mt-auto flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-border pb-[env(safe-area-inset-bottom)] pt-3 text-xs text-muted-foreground"
       >
-        {shown !== null && (
+        {shown !== null && !rechecking && (
           <>
             <span>
               {checkedAt(

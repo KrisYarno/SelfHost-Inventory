@@ -14,10 +14,19 @@
 //   - R2-2, the panel's side effects, pinned: a failed re-check stamps the
 //     unknown deduction (the "Couldn't check" acknowledgement and the banner
 //     pill), and a changed one turns on the changed-since-open refusal, exactly
-//     as the Complete dialog's own check does.
+//     as the Complete dialog's own check does;
+//   - FR2 (QA-2; the orchestrator's ruling, amending R2-2): A FAILED RE-CHECK
+//     NEVER REMOVES A REFUSAL IT CANNOT DISPROVE. On an order `orderGates`
+//     refuses (fully taken out, changed since open, cancelled) a failed read
+//     re-stamps nothing: the refusal, its sentence, the facts and the disabled
+//     Complete all stay, and the answer still ends "Checking #N…" (the
+//     dialog's `checkingOrder`, captured from its stub). The controls: a
+//     failed read on an unrefused order still stamps the unknown deduction,
+//     and a SUCCESSFUL read on a refused order re-stamps (its refusal can
+//     lift). The Q/A's reproduction is ported with its expectation inverted.
 
 import * as React from "react";
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 jest.mock("next/navigation", () => ({
@@ -75,7 +84,18 @@ jest.mock("@/components/workbench/to-pack-list", () => {
     },
   };
 });
-jest.mock("@/components/workbench/complete-order-dialog", () => ({ CompleteOrderDialog: () => null }));
+type DialogProps = { open?: boolean; checkingOrder?: boolean };
+/**
+ * FR2: the Complete dialog's latest props (it renders nothing here).
+ * `checkingOrder` is the page's `answeredSeq` made visible: "Checking #N…".
+ */
+let dialogProps: DialogProps | null;
+jest.mock("@/components/workbench/complete-order-dialog", () => ({
+  CompleteOrderDialog: (props: DialogProps) => {
+    dialogProps = props;
+    return null;
+  },
+}));
 jest.mock("@/components/workbench/order-queue", () => ({ OrderQueue: () => null }));
 jest.mock("@/components/workbench/mobile-cart-sheet", () => ({ MobileCartSheet: () => null }));
 
@@ -185,6 +205,7 @@ const flush = () => act(async () => {});
 beforeEach(() => {
   jest.clearAllMocks();
   listRenders = [];
+  dialogProps = null;
   held = [];
   setWidth(1024);
   fetchMock = jest.fn(async (input: unknown) => {
@@ -358,5 +379,255 @@ describe("[FV-2] it is the page's recheckOrderFacts, and it resolves when its re
     expect(first).toEqual({ settled: true, rejected: false });
     // The superseded failure stamped nothing: the latest answer stands.
     expect(useWorkbench.getState().selectedExternalOrder?.deduction).toEqual({ ...latest, elsewhereByProduct: {} });
+  });
+});
+
+// ===========================================================================
+// FR2 (QA-2): a failed re-check never removes a refusal it cannot disprove
+// ===========================================================================
+
+const ALREADY_DONE = "Done: everything for this order was taken out. View only.";
+const CANCELLED = "This order was cancelled. There's nothing to take out.";
+
+const FULL_NOW = makeQueueDeduction({ state: "full", orderedUnits: 2, takenUnits: 2, elsewhereUnits: 2, owedUnits: 0 });
+const PARTLY: OrderDeduction = {
+  state: "partly",
+  reasons: ["owed"],
+  orderedUnits: 2,
+  takenUnits: 1,
+  owedUnits: 1,
+  elsewhereUnits: 1,
+  elsewhereByProduct: { 501: 1 },
+  untrackedLines: 0,
+};
+
+/** An order-mode reply for ord-1 carrying this deduction. */
+const replyWith = (deduction: ReturnType<typeof makeQueueDeduction>, elsewhereByProduct: Record<number, number> = {}) =>
+  okResponse(
+    makeQueueOrderReply({ id: "ord-1", orderNumber: "9001", internalStatus: "processing", nativeStatus: "processing", deduction, elsewhereByProduct })
+  );
+const unavailable503 = () => ({ ok: false, status: 503, json: async () => ({ code: "QUEUE_UNAVAILABLE" }) }) as unknown as Response;
+
+const completeButton = () => screen.getByRole("button", { name: /Complete & Fulfill/ });
+const selected = () => useWorkbench.getState().selectedExternalOrder;
+const refusalNow = () => orderGates(selected()).refusal;
+
+/** Issues the page's re-check (as the panel does), answers it, and lets it land. */
+async function recheckAnswered(answer: (h: Held) => void) {
+  let state!: { settled: boolean; rejected: boolean };
+  act(() => {
+    state = track(recheck()("ord-1"));
+  });
+  const h = held[held.length - 1];
+  await act(async () => {
+    answer(h);
+  });
+  await flush();
+  return state;
+}
+
+describe("[FR2 QA-2] a failed re-check keeps a refused order's facts", () => {
+  it("(a) fully taken out, then a 503: the refusal stays, Complete stays disabled, the deduction stays 'full', and the answer ends 'Checking'", async () => {
+    renderPage();
+    await flush();
+    // The Complete dialog opens on the unrefused order; its own check answers 'full'.
+    expect(completeButton()).toBeEnabled();
+    act(() => {
+      fireEvent.click(completeButton());
+    });
+    expect(dialogProps?.open).toBe(true);
+    expect(dialogProps?.checkingOrder).toBe(true);
+    await act(async () => {
+      held[0].resolve(replyWith(FULL_NOW, { 501: 2 }));
+    });
+    await flush();
+    const stampedFull = selected()?.deduction;
+    expect(stampedFull?.state).toBe("full");
+    expect(refusalNow()).toBe(ALREADY_DONE);
+    expect(completeButton()).toBeDisabled();
+    expect(dialogProps?.checkingOrder).toBe(false);
+
+    // The panel's re-check goes out ("Checking" again), and fails with a 503.
+    let state!: { settled: boolean; rejected: boolean };
+    act(() => {
+      state = track(recheck()("ord-1"));
+    });
+    expect(queueCalls()).toHaveLength(2);
+    expect(dialogProps?.checkingOrder).toBe(true);
+    await act(async () => {
+      held[1].resolve(unavailable503());
+    });
+    await flush();
+    expect(state).toEqual({ settled: true, rejected: false });
+    expect(selected()?.deduction).toBe(stampedFull);
+    expect(selected()?.deduction?.state).toBe("full");
+    expect(refusalNow()).toBe(ALREADY_DONE);
+    expect(screen.getByText(ALREADY_DONE)).toBeInTheDocument();
+    expect(completeButton()).toBeDisabled();
+    // answeredSeq is set: the dialog is no longer "Checking #N…".
+    expect(dialogProps?.checkingOrder).toBe(false);
+  });
+
+  it("(b) changed since open, then a fetch that throws: the changed refusal stays, Complete disabled", async () => {
+    renderPage();
+    await flush();
+    const changed = makeQueueDeduction({ state: "partly", reasons: ["owed"], orderedUnits: 2, takenUnits: 1, elsewhereUnits: 0, owedUnits: 1 });
+    await recheckAnswered((h) => h.resolve(replyWith(changed)));
+    const stampedChanged = selected()?.deduction;
+    expect(refusalNow()).toBe(CHANGED_SINCE_OPEN);
+    expect(completeButton()).toBeDisabled();
+
+    const state = await recheckAnswered((h) => h.reject(new TypeError("Failed to fetch")));
+    expect(state).toEqual({ settled: true, rejected: false });
+    expect(selected()?.deduction).toBe(stampedChanged);
+    expect(refusalNow()).toBe(CHANGED_SINCE_OPEN);
+    expect(screen.getByText(CHANGED_SINCE_OPEN)).toBeInTheDocument();
+    expect(completeButton()).toBeDisabled();
+  });
+
+  it.each<[string, (h: Held) => void]>([
+    ["a 503", (h) => h.resolve(unavailable503())],
+    ["a fetch that throws", (h) => h.reject(new TypeError("Failed to fetch"))],
+    ["a malformed body", (h) => h.resolve(okResponse({ success: true }))],
+  ])("(c) cancelled, then %s: still refused, and every fact kept (no unknown deduction)", async (_label, fail) => {
+    act(() => {
+      useWorkbench.getState().clearOrder();
+      useWorkbench
+        .getState()
+        .selectExternalOrder({ ...ORDER, internalStatus: "cancelled", nativeStatus: "cancelled" } as ExternalOrder, ROWS, 1, OPENED);
+    });
+    renderPage();
+    await flush();
+    const before = selected();
+    expect(refusalNow()).toBe(CANCELLED);
+    expect(completeButton()).toBeDisabled();
+
+    const state = await recheckAnswered(fail);
+    expect(state).toEqual({ settled: true, rejected: false });
+    expect(selected()).toBe(before);
+    expect(selected()?.deduction).toEqual(OPENED);
+    expect(selected()).toMatchObject({ status: "cancelled", nativeStatus: "cancelled" });
+    expect(refusalNow()).toBe(CANCELLED);
+    expect(completeButton()).toBeDisabled();
+  });
+
+  it("(d) control: a 'partly' order with no refusal, then a 503: the unknown read-failed deduction is stamped, as before", async () => {
+    act(() => {
+      useWorkbench.getState().clearOrder();
+      useWorkbench.getState().selectExternalOrder(ORDER, ROWS, 1, PARTLY);
+    });
+    renderPage();
+    await flush();
+    expect(refusalNow()).toBeNull();
+
+    const state = await recheckAnswered((h) => h.resolve(unavailable503()));
+    expect(state).toEqual({ settled: true, rejected: false });
+    expect(selected()?.deduction).toEqual(UNKNOWN_DEDUCTION("read-failed"));
+    expect(refusalNow()).toBeNull();
+    expect(orderGates(selected()).acknowledgements.map((a) => a.sentence)).toContain(UNKNOWN_ACK);
+    expect(completeButton()).toBeEnabled();
+  });
+
+  it("(g) a 'full' order, then a re-check the SERVER answers unknown (match-error): it cannot disprove the refusal, so the facts are kept", async () => {
+    act(() => {
+      useWorkbench.getState().clearOrder();
+      useWorkbench.getState().selectExternalOrder(ORDER, ROWS, 1, PARTLY);
+    });
+    renderPage();
+    await flush();
+    await recheckAnswered((h) => h.resolve(replyWith(FULL_NOW, { 501: 2 })));
+    const stampedFull = selected()?.deduction;
+    expect(refusalNow()).toBe(ALREADY_DONE);
+
+    const serverUnknown = makeQueueDeduction({
+      state: "unknown",
+      reasons: ["match-error"],
+      orderedUnits: 0,
+      takenUnits: 0,
+      elsewhereUnits: 0,
+      owedUnits: null,
+    });
+    const state = await recheckAnswered((h) => h.resolve(replyWith(serverUnknown)));
+    expect(state).toEqual({ settled: true, rejected: false });
+    expect(selected()?.deduction).toBe(stampedFull);
+    expect(refusalNow()).toBe(ALREADY_DONE);
+    expect(completeButton()).toBeDisabled();
+  });
+
+  it("(e) control: a 'full' order, then a SUCCESSFUL re-check answering 'partly': the refusal lifts", async () => {
+    act(() => {
+      useWorkbench.getState().clearOrder();
+      useWorkbench.getState().selectExternalOrder(ORDER, ROWS, 1, PARTLY);
+    });
+    renderPage();
+    await flush();
+    await recheckAnswered((h) => h.resolve(replyWith(FULL_NOW, { 501: 2 })));
+    expect(refusalNow()).toBe(ALREADY_DONE);
+    expect(completeButton()).toBeDisabled();
+
+    // The facts the order was opened with come back.
+    const partlyNow = makeQueueDeduction({ state: "partly", reasons: ["owed"], orderedUnits: 2, takenUnits: 1, owedUnits: 1, elsewhereUnits: 1 });
+    const state = await recheckAnswered((h) => h.resolve(replyWith(partlyNow, { 501: 1 })));
+    expect(state).toEqual({ settled: true, rejected: false });
+    expect(selected()?.deduction).toEqual(PARTLY);
+    expect(refusalNow()).toBeNull();
+    expect(screen.queryByText(ALREADY_DONE)).toBeNull();
+    expect(completeButton()).toBeEnabled();
+  });
+});
+
+// The Q/A's reproduction (scratchpad s1r-b/qa/__tests__/refusal-erased.test.tsx),
+// ported verbatim with its expectation inverted: the refusal is KEPT.
+describe("[FR2 QA-2 (f)] the Q/A's reproduction, inverted", () => {
+  // Stock for this order was ALREADY fully taken out through a cart that named it (ledger), the Woo line not fulfilled.
+  const FULL: OrderDeduction = { state: "full", reasons: [], orderedUnits: 2, takenUnits: 2, owedUnits: 0, elsewhereUnits: 2, elsewhereByProduct: { 501: 2 }, untrackedLines: 0 };
+  let queueAnswer: () => Promise<Response>;
+  beforeEach(() => {
+    setWidth(1280);
+    fetchMock = jest.fn(async (input: unknown) => {
+      if (String(input).startsWith("/api/workbench/queue")) return queueAnswer();
+      return { ok: true, status: 200, json: async () => ({}) } as unknown as Response;
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+    act(() => {
+      useWorkbench.getState().clearOrder();
+      useWorkbench.getState().selectExternalOrder(ORDER, ROWS, 1, FULL);
+    });
+  });
+
+  it("QA probe: a Done (full) order is view-only; ONE failed Details re-check keeps it view-only", async () => {
+    render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><WorkbenchPage /></QueryClientProvider>);
+    await act(async () => {});
+    const before = { refusal: orderGates(useWorkbench.getState().selectedExternalOrder).refusal, disabled: completeButton().hasAttribute("disabled"), cart: useWorkbench.getState().orderItems.length };
+    // The Details click's re-check (the list's onRecheckOrderFacts), answered by a 503 (QUEUE_UNAVAILABLE under load).
+    queueAnswer = async () => ({ ok: false, status: 503, json: async () => ({ code: "QUEUE_UNAVAILABLE" }) }) as unknown as Response;
+    const recheckOf = listRenders[listRenders.length - 1].props.onRecheckOrderFacts!;
+    await act(async () => { await recheckOf("ord-1"); });
+    await act(async () => {});
+    const g = orderGates(useWorkbench.getState().selectedExternalOrder);
+    const after = { refusal: g.refusal, acks: g.acknowledgements.map((a) => a.key), disabled: completeButton().hasAttribute("disabled"), state: useWorkbench.getState().selectedExternalOrder?.deduction?.state };
+    expect(before).toEqual({ refusal: ALREADY_DONE, disabled: true, cart: 1 });
+    // Inverted: the Q/A saw {"refusal":null,"acks":["unknown"],"disabled":false,"state":"unknown"}.
+    expect(after).toEqual({ refusal: ALREADY_DONE, acks: [], disabled: true, state: "full" });
+    expect(useWorkbench.getState().orderItems).toHaveLength(1);
+  });
+
+  it("QA probe: the changed-since-open refusal is kept through a failed Details re-check", async () => {
+    render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><WorkbenchPage /></QueryClientProvider>);
+    await act(async () => {});
+    act(() => {
+      const s = useWorkbench.getState();
+      s.restampOrderFacts(s.selectionSeq, "ord-1", { deduction: { ...FULL, state: "partly", reasons: ["owed"], takenUnits: 1, owedUnits: 1, elsewhereUnits: 3 } as OrderDeduction });
+    });
+    await act(async () => {});
+    const before = { refusal: orderGates(useWorkbench.getState().selectedExternalOrder).refusal, disabled: completeButton().hasAttribute("disabled") };
+    queueAnswer = async () => { throw new TypeError("Failed to fetch"); };
+    const recheckOf = listRenders[listRenders.length - 1].props.onRecheckOrderFacts!;
+    await act(async () => { await recheckOf("ord-1"); });
+    await act(async () => {});
+    const after = { refusal: orderGates(useWorkbench.getState().selectedExternalOrder).refusal, disabled: completeButton().hasAttribute("disabled") };
+    expect(before).toEqual({ refusal: CHANGED_SINCE_OPEN, disabled: true });
+    // Inverted: the Q/A saw {"refusal":null,"disabled":false}.
+    expect(after).toEqual({ refusal: CHANGED_SINCE_OPEN, disabled: true });
   });
 });

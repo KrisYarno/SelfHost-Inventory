@@ -18,7 +18,11 @@
 //   - a reply for another order never renders (R2-3);
 //   - the footer (R2-11, FV-5): no "Checked at" before a reply; the time's
 //     format; Check again re-checks and re-reads, held while either read runs;
-//     a refetch keeps the list; a failed one replaces it;
+//     a refetch keeps the list; a failed one replaces it; FR2 (QA-3): no
+//     "Checked at" while the order's re-check is in flight, even with the
+//     movements in;
+//   - FR2 (FD1-3): a username blank after trimming reads "name not recorded"
+//     (the client's belt; the server sends `movedBy: null` for one);
 //   - THE GATING TABLE (spec §15.7, plan FV-1): every new panel string a field
 //     gates names that field, and each way the field is off never shows it.
 //
@@ -521,6 +525,20 @@ describe("[R2-10, K-2, R2-8] What was taken out: each movement", () => {
     expect(second.querySelector("p")?.textContent).toContain(" · name not recorded · ");
   });
 
+  it("[FR2 FD1-3] a username that is blank after trimming reads 'name not recorded' (the client's belt)", async () => {
+    await withMovements([
+      makeExplainMovement({ batchId: "b-1", movedBy: { username: "" } }),
+      makeExplainMovement({ batchId: "b-2", movedBy: { username: "   " } }),
+      makeExplainMovement({ batchId: "b-3", movedBy: { username: "\t\n " } }),
+      makeExplainMovement({ batchId: "b-4", movedBy: { username: "kris" } }),
+    ]);
+    const heads = movementLines().map((li) => li.querySelector("p")?.textContent ?? "");
+    expect(heads).toHaveLength(4);
+    for (const head of heads.slice(0, 3)) expect(head).toContain(" · name not recorded · ");
+    expect(heads[3]).toContain(" · kris · ");
+    expect(heads[3]).not.toContain("name not recorded");
+  });
+
   it("the product line forms: taken out, put back, both", async () => {
     await withMovements([
       makeExplainMovement({
@@ -690,6 +708,28 @@ describe("[R2-11, FV-5] the footer", () => {
     expect(checkAgain()).toBeDisabled();
     await act(async () => finish());
     await waitFor(() => expect(checkAgain()).toBeEnabled());
+  });
+
+  it("[FR2 QA-3] no 'Checked at' while the order's re-check is in flight, even with the movements in; shown once it settles", async () => {
+    let finish!: () => void;
+    const recheck: Recheck = jest.fn((_orderId: string) => new Promise<void>((resolve) => (finish = resolve)));
+    const { user } = await openPanel(order(), { recheck });
+    // The explain read has landed; the open's re-check has not.
+    expect(within(takenOut()).getByText("Test Product: 2 taken out")).toBeInTheDocument();
+    expect(footer().textContent).not.toContain("Checked at");
+    await act(async () => finish());
+    await waitFor(() => expect(footer().textContent).toContain("Checked at"));
+    expect(footer().textContent).toBe(`Checked at ${hhmm(explainUpdatedAt())} (this device's clock)·Check again`);
+
+    // Check again: the movements land again while its re-check is held.
+    await user.click(checkAgain());
+    expect(recheck).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(explainCalls()).toHaveLength(2));
+    await waitFor(() => expect(client.isFetching({ queryKey: ["workbench-explain", "ord-1", 0] })).toBe(0));
+    expect(within(takenOut()).getByText("Test Product: 2 taken out")).toBeInTheDocument();
+    expect(footer().textContent).not.toContain("Checked at");
+    await act(async () => finish());
+    await waitFor(() => expect(footer().textContent).toContain("Checked at"));
   });
 
   it("a re-check that rejects (against its contract) still releases Check again", async () => {
@@ -883,7 +923,7 @@ const GATING: GatingRow[] = [
   },
   {
     text: "name not recorded",
-    field: "movement.movedBy === null",
+    field: "movement.movedBy === null, or its username blank after trimming (FR2 FD1-3, the client's belt)",
     shown: panelReading(ok(makeExplainReply({ orderId: "ord-1", movements: [makeExplainMovement({ movedBy: null })] }))),
     hidden: [["a username", panelReading(ok(makeExplainReply({ orderId: "ord-1", movements: [makeExplainMovement({ movedBy: { username: "kris" } })] })))]],
   },

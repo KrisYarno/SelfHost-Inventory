@@ -18,11 +18,14 @@
  * 1`), so "no timer pending" afterwards is not vacuous.
  *
  * (a)'S WITNESSES, stated (probed while this suite was written):
- *   - the `process.on("unhandledRejection")` listener below is a WITNESS, not
- *     the proof: the test environment's `process` is jest's copy, and a
- *     deliberately unhandled rejection reached it 0 times. The proof is
- *     jest-circus (30), which listens on the real process and FAILS the
- *     running test on any unhandled rejection (the same probe failed).
+ *   - the proof that no `unhandledRejection` fires is jest-circus (30), which
+ *     listens on the real process and FAILS the running test on any unhandled
+ *     rejection (a deliberately unhandled rejection failed the probe). FR2
+ *     (FD1-2) removed the `process.on("unhandledRejection")` listener this
+ *     case used to carry: the test environment's `process` is jest's copy, a
+ *     deliberately unhandled rejection reached it 0 times, so its assertion
+ *     could never fail. The case still lets the late rejection land (two real
+ *     turns) while the test runs, so jest-circus sees it if it escapes.
  *   - the helper's `.catch` on the loser is belt and braces: `Promise.race`
  *     itself hangs a rejection handler on every element, so a race loser
  *     with no `.catch` raises no unhandled rejection either (probed). No
@@ -59,38 +62,33 @@ afterEach(() => {
 
 describe("runWithinBudget (lib/workbench/read-budget.ts)", () => {
   it("(a) the timer wins, then the losing work rejects: the mapped error, and NO unhandledRejection", async () => {
-    const unhandled = jest.fn();
-    process.on("unhandledRejection", unhandled);
-    try {
-      let rejectLoser!: (err: unknown) => void;
-      const loser = new Promise<never>((_resolve, reject) => (rejectLoser = reject));
-      const loserCatch = jest.spyOn(loser, "catch");
-      const result = runWithinBudget(() => loser, onUnavailable);
-      const outcome = result.then(
-        () => "resolved",
-        (err: unknown) => err,
-      );
-      expect(jest.getTimerCount()).toBe(1);
-      // The helper's own handler on the loser (the spelling pin; see the header).
-      expect(loserCatch).toHaveBeenCalledTimes(1);
+    let rejectLoser!: (err: unknown) => void;
+    const loser = new Promise<never>((_resolve, reject) => (rejectLoser = reject));
+    const loserCatch = jest.spyOn(loser, "catch");
+    const result = runWithinBudget(() => loser, onUnavailable);
+    const outcome = result.then(
+      () => "resolved",
+      (err: unknown) => err,
+    );
+    expect(jest.getTimerCount()).toBe(1);
+    // The helper's own handler on the loser (the spelling pin; see the header).
+    expect(loserCatch).toHaveBeenCalledTimes(1);
 
-      await jest.advanceTimersByTimeAsync(READ_BUDGET_MS);
-      const err = await outcome;
-      expect(err).toBeInstanceOf(AppError);
-      expect(err).toMatchObject({ code: "TEST_UNAVAILABLE", statusCode: 503 });
-      expect(errorLines()).toEqual([`${PREFIX} unavailable (QueueBudgetExceeded)`]);
-      expect(jest.getTimerCount()).toBe(0);
+    await jest.advanceTimersByTimeAsync(READ_BUDGET_MS);
+    const err = await outcome;
+    expect(err).toBeInstanceOf(AppError);
+    expect(err).toMatchObject({ code: "TEST_UNAVAILABLE", statusCode: 503 });
+    expect(errorLines()).toEqual([`${PREFIX} unavailable (QueueBudgetExceeded)`]);
+    expect(jest.getTimerCount()).toBe(0);
 
-      // The loser rejects AFTER the race settled: nobody is left to hear it.
-      rejectLoser(new Error("the losing statement failed late"));
-      await realTurn();
-      await realTurn();
-      expect(unhandled).not.toHaveBeenCalled();
-      // Nothing more is logged for it either.
-      expect(errorLines()).toEqual([`${PREFIX} unavailable (QueueBudgetExceeded)`]);
-    } finally {
-      process.off("unhandledRejection", unhandled);
-    }
+    // The loser rejects AFTER the race settled: nobody is left to hear it.
+    // Two real turns while this test still runs: an escaped rejection would
+    // reach jest-circus here and fail it (the proof; see the header).
+    rejectLoser(new Error("the losing statement failed late"));
+    await realTurn();
+    await realTurn();
+    // Nothing more is logged for it either.
+    expect(errorLines()).toEqual([`${PREFIX} unavailable (QueueBudgetExceeded)`]);
   });
 
   it.each<[string, (err: AppError) => (deadline: number) => Promise<never>]>([
