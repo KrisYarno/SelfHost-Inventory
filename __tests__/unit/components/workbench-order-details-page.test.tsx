@@ -24,6 +24,14 @@
 //     failed read on an unrefused order still stamps the unknown deduction,
 //     and a SUCCESSFUL read on a refused order re-stamps (its refusal can
 //     lift). The Q/A's reproduction is ported with its expectation inverted.
+//   - FR3 (FD2-2): what the re-check RESOLVES. `true` only when its answer was
+//     a known deduction for this order and was stamped; `false` for a failed
+//     read, a server-unknown answer, a kept refusal, a superseded check, a
+//     selection that moved, and a page that is gone. (The panel shows
+//     "Checked at" only after a `true`: `workbench-order-details.test.tsx`.)
+//   - FR3 (FD2-3): a cancelled order whose re-check SUCCEEDS with a new status
+//     and a server-unknown deduction keeps every fact: the same object, still
+//     cancelled, still refused.
 
 import * as React from "react";
 import { act, fireEvent, render, screen } from "@testing-library/react";
@@ -71,7 +79,7 @@ jest.mock("@/hooks/use-inventory-products", () => ({
   }),
 }));
 
-type ListProps = { onRecheckOrderFacts?: (orderId: string) => Promise<void> };
+type ListProps = { onRecheckOrderFacts?: (orderId: string) => Promise<boolean> };
 /** Every render's props, newest last, with whether that render sat in the desktop Order Panel. */
 let listRenders: Array<{ props: ListProps; inOrderPanel: () => boolean }>;
 jest.mock("@/components/workbench/to-pack-list", () => {
@@ -189,7 +197,7 @@ const recheck = () => {
 };
 
 /** Tracks a promise's settling without awaiting it. */
-function track(p: Promise<void>) {
+function track(p: Promise<unknown>) {
   const state = { settled: false, rejected: false };
   p.then(
     () => (state.settled = true),
@@ -629,5 +637,174 @@ describe("[FR2 QA-2 (f)] the Q/A's reproduction, inverted", () => {
     expect(before).toEqual({ refusal: CHANGED_SINCE_OPEN, disabled: true });
     // Inverted: the Q/A saw {"refusal":null,"disabled":false}.
     expect(after).toEqual({ refusal: CHANGED_SINCE_OPEN, disabled: true });
+  });
+});
+
+// ===========================================================================
+// FR3 (FD2-2): what the re-check resolves
+// ===========================================================================
+
+describe("[FR3 FD2-2] the re-check resolves true only for a known answer it stamped", () => {
+  /** Issues the page's re-check (as the panel does) and returns its promise, unawaited. */
+  const issue = () => {
+    let p!: Promise<boolean>;
+    act(() => {
+      p = recheck()("ord-1");
+    });
+    return p;
+  };
+  /** Answers the latest held queue read and lets it land. */
+  const answerLatest = async (answer: (h: Held) => void) => {
+    const h = held[held.length - 1];
+    await act(async () => {
+      answer(h);
+    });
+    await flush();
+  };
+  const KNOWN_NONE = makeQueueDeduction({ state: "none", orderedUnits: 2, takenUnits: 0, elsewhereUnits: 0 });
+
+  it("a known answer on an unrefused order: true, and it was stamped", async () => {
+    renderPage();
+    await flush();
+    const p = issue();
+    await answerLatest((h) => h.resolve(replyWith(KNOWN_NONE)));
+    await expect(p).resolves.toBe(true);
+    expect(selected()?.deduction).toEqual({ ...KNOWN_NONE, elsewhereByProduct: {} });
+  });
+
+  it("a known answer on a refused order is stamped too: true (the refusal stands or lifts by the facts)", async () => {
+    renderPage();
+    await flush();
+    await recheckAnswered((h) => h.resolve(replyWith(FULL_NOW, { 501: 2 })));
+    expect(refusalNow()).toBe(ALREADY_DONE);
+    const p = issue();
+    await answerLatest((h) => h.resolve(replyWith(FULL_NOW, { 501: 2 })));
+    await expect(p).resolves.toBe(true);
+    expect(refusalNow()).toBe(ALREADY_DONE);
+  });
+
+  it.each<[string, (h: Held) => void]>([
+    ["a 503", (h) => h.resolve(unavailable503())],
+    ["a fetch that throws", (h) => h.reject(new TypeError("Failed to fetch"))],
+    ["a malformed body", (h) => h.resolve(okResponse({ success: true }))],
+    [
+      "a reply for another order",
+      (h) =>
+        h.resolve(
+          okResponse(makeQueueOrderReply({ id: "ord-2", orderNumber: "9002", internalStatus: "processing", nativeStatus: "processing", deduction: KNOWN_NONE, elsewhereByProduct: {} }))
+        ),
+    ],
+  ])("%s on an unrefused order: false (the unknown deduction is stamped, but nothing was checked)", async (_label, fail) => {
+    renderPage();
+    await flush();
+    const p = issue();
+    await answerLatest(fail);
+    await expect(p).resolves.toBe(false);
+    expect(selected()?.deduction).toEqual(UNKNOWN_DEDUCTION("read-failed"));
+  });
+
+  it("the server answers unknown (match-error) on an unrefused order: false (stamped, and still not a check)", async () => {
+    renderPage();
+    await flush();
+    const serverUnknown = makeQueueDeduction({ state: "unknown", reasons: ["match-error"], orderedUnits: 0, takenUnits: 0, elsewhereUnits: 0, owedUnits: null });
+    const p = issue();
+    await answerLatest((h) => h.resolve(replyWith(serverUnknown)));
+    await expect(p).resolves.toBe(false);
+    expect(selected()?.deduction).toMatchObject({ state: "unknown", reasons: ["match-error"] });
+  });
+
+  it("a failed read on a refused order (its facts kept): false", async () => {
+    renderPage();
+    await flush();
+    await recheckAnswered((h) => h.resolve(replyWith(FULL_NOW, { 501: 2 })));
+    const stampedFull = selected()?.deduction;
+    const p = issue();
+    await answerLatest((h) => h.resolve(unavailable503()));
+    await expect(p).resolves.toBe(false);
+    expect(selected()?.deduction).toBe(stampedFull);
+    expect(refusalNow()).toBe(ALREADY_DONE);
+  });
+
+  it("superseded: false, even when its own answer was known; the latest check's known answer is true", async () => {
+    renderPage();
+    await flush();
+    const first = issue();
+    const second = issue();
+    expect(queueCalls()).toHaveLength(2);
+    await act(async () => {
+      held[0].resolve(replyWith(KNOWN_NONE));
+    });
+    await flush();
+    await expect(first).resolves.toBe(false);
+    await act(async () => {
+      held[1].resolve(replyWith(KNOWN_NONE));
+    });
+    await flush();
+    await expect(second).resolves.toBe(true);
+  });
+
+  it("the selection moved before the answer: false, and nothing stamped", async () => {
+    renderPage();
+    await flush();
+    const before = selected();
+    const p = issue();
+    act(() => {
+      useWorkbench.getState().invalidateInFlightReads();
+    });
+    await answerLatest((h) => h.resolve(replyWith(makeQueueDeduction({ state: "partly", reasons: ["owed"], orderedUnits: 2, takenUnits: 1, owedUnits: 1 }))));
+    await expect(p).resolves.toBe(false);
+    expect(selected()).toBe(before);
+  });
+
+  it("the page is gone: false", async () => {
+    const view = renderPage();
+    await flush();
+    const p = issue();
+    view.unmount();
+    await act(async () => {
+      held[0].resolve(replyWith(KNOWN_NONE));
+    });
+    await expect(p).resolves.toBe(false);
+  });
+});
+
+// ===========================================================================
+// FR3 (FD2-3): a cancelled order + a successful re-check with a new status and a server-unknown deduction
+// ===========================================================================
+
+describe("[FR3 FD2-3] a cancelled order, then a SUCCESSFUL re-check answering 'processing' with a server-unknown deduction", () => {
+  it("keeps every fact: the same object, still cancelled, still refused, Complete disabled; resolves false", async () => {
+    act(() => {
+      useWorkbench.getState().clearOrder();
+      useWorkbench
+        .getState()
+        .selectExternalOrder({ ...ORDER, internalStatus: "cancelled", nativeStatus: "cancelled" } as ExternalOrder, ROWS, 1, OPENED);
+    });
+    renderPage();
+    await flush();
+    const before = selected();
+    expect(refusalNow()).toBe(CANCELLED);
+    expect(completeButton()).toBeDisabled();
+
+    let p!: Promise<boolean>;
+    act(() => {
+      p = recheck()("ord-1");
+    });
+    const serverUnknown = makeQueueDeduction({ state: "unknown", reasons: ["match-error"], orderedUnits: 0, takenUnits: 0, elsewhereUnits: 0, owedUnits: null });
+    await act(async () => {
+      held[0].resolve(
+        okResponse(
+          makeQueueOrderReply({ id: "ord-1", orderNumber: "9001", internalStatus: "processing", nativeStatus: "processing", deduction: serverUnknown, elsewhereByProduct: {} })
+        )
+      );
+    });
+    await flush();
+    await expect(p).resolves.toBe(false);
+    expect(selected()).toBe(before);
+    expect(selected()).toMatchObject({ status: "cancelled", nativeStatus: "cancelled" });
+    expect(selected()?.deduction).toEqual(OPENED);
+    expect(refusalNow()).toBe(CANCELLED);
+    expect(screen.getByText(CANCELLED)).toBeInTheDocument();
+    expect(completeButton()).toBeDisabled();
   });
 });

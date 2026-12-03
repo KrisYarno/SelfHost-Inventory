@@ -209,11 +209,17 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
   // Facelift F3 S1 (plan M2-1): the order's statuses and store name are
   // stamped from the order itself, and `deduction` (the queue's answer, read
   // beside the order) from the caller.
+  // F3 S1R-b FR3 (FD2-1): `keep` (the rebuild's, see WorkbenchState) carries
+  // the current order's deduction and build facts into the new selection
+  // unchanged, so a rebuild that could not read the deduction never lifts a
+  // refusal: `full` stays full, and changed-since-open stays changed (the
+  // kept `builtFacts` against the kept `deduction`).
   selectExternalOrder: (
     order: ExternalOrder,
     products: ProductWithQuantity[],
     locationId: number | null,
-    deduction?: OrderDeduction
+    deduction?: OrderDeduction,
+    keep?: { deduction: OrderDeduction; builtFacts: BuiltOrderFacts | null }
   ) => {
     const cartItems: OrderItem[] = [];
     const unmappedItems: UnmappedExternalItem[] = [];
@@ -366,8 +372,10 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
     // F3 S1R-a FR2 (QA-2): the unit facts this cart was built from, carried
     // as is from the deduction (never computed). None when the build had no
     // deduction or an unknown one: there is nothing known to compare with.
-    const builtFacts: BuiltOrderFacts | null =
-      deduction !== undefined && deduction.state !== 'unknown'
+    // FR3 (FD2-1): a rebuild's `keep` gives them as they were.
+    const builtFacts: BuiltOrderFacts | null = keep
+      ? keep.builtFacts
+      : deduction !== undefined && deduction.state !== 'unknown'
         ? {
             takenUnits: deduction.takenUnits,
             elsewhereUnits: deduction.elsewhereUnits,
@@ -388,7 +396,7 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
         status: order.internalStatus,
         nativeStatus: order.nativeStatus ?? null,
         storeName: order.integration?.name,
-        deduction,
+        deduction: keep ? keep.deduction : deduction,
         builtLinesByProduct,
         builtFacts,
         orderLines,

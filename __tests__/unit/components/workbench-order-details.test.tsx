@@ -23,6 +23,10 @@
 //     movements in;
 //   - FR2 (FD1-3): a username blank after trimming reads "name not recorded"
 //     (the client's belt; the server sends `movedBy: null` for one);
+//   - FR3 (FD2-2): "Checked at" only after the order's re-check resolved
+//     `true` (a known deduction for this order, stamped): never after a failed
+//     one, a rejection, a value other than `true`, or with no re-check at all;
+//     the latest re-check decides;
 //   - THE GATING TABLE (spec §15.7, plan FV-1): every new panel string a field
 //     gates names that field, and each way the field is off never shows it.
 //
@@ -161,8 +165,10 @@ afterEach(() => {
 
 afterAll(() => setWidth(1024));
 
-type Recheck = jest.Mock<Promise<void>, [string]>;
-const resolvedRecheck = (): Recheck => jest.fn(async (_orderId: string) => undefined);
+// FR3 (FD2-2): the page's re-check resolves `true` when it answered a known
+// deduction for this order (the default here), `false` otherwise.
+type Recheck = jest.Mock<Promise<boolean>, [string]>;
+const resolvedRecheck = (): Recheck => jest.fn(async (_orderId: string) => true);
 
 function renderPanel(selected: SelectedExternalOrder, recheck: Recheck | null = resolvedRecheck(), strict = false) {
   const panel = (
@@ -344,8 +350,8 @@ describe("[R2-1] Items: the summary, first match", () => {
 
   it("(2) Retry is Check again: it re-checks AND re-reads the movements, and holds while they run", async () => {
     const { user, recheck } = await openPanel(order({ deduction: UNKNOWN_DEDUCTION("read-failed") }));
-    let finish!: () => void;
-    recheck.mockImplementationOnce(() => new Promise<void>((resolve) => (finish = resolve)));
+    let finish!: (known: boolean) => void;
+    recheck.mockImplementationOnce(() => new Promise<boolean>((resolve) => (finish = resolve)));
     const retry = within(screen.getByTestId("order-details-summary")).getByRole("button", { name: "Retry" });
     await user.click(retry);
     expect(recheck).toHaveBeenCalledTimes(2);
@@ -353,7 +359,7 @@ describe("[R2-1] Items: the summary, first match", () => {
     await waitFor(() => expect(explainCalls()).toHaveLength(2));
     expect(retry).toBeDisabled();
     expect(checkAgain()).toBeDisabled();
-    await act(async () => finish());
+    await act(async () => finish(true));
     await waitFor(() => expect(retry).toBeEnabled());
   });
 
@@ -700,24 +706,24 @@ describe("[R2-11, FV-5] the footer", () => {
   });
 
   it("[FV-2] Check again holds while the RE-CHECK alone is still in flight", async () => {
-    let finish!: () => void;
-    const recheck: Recheck = jest.fn((_orderId: string) => new Promise<void>((resolve) => (finish = resolve)));
+    let finish!: (known: boolean) => void;
+    const recheck: Recheck = jest.fn((_orderId: string) => new Promise<boolean>((resolve) => (finish = resolve)));
     await openPanel(order(), { recheck });
     // The movements are in; the open's re-check is not.
     expect(within(takenOut()).getByText("Test Product: 2 taken out")).toBeInTheDocument();
     expect(checkAgain()).toBeDisabled();
-    await act(async () => finish());
+    await act(async () => finish(true));
     await waitFor(() => expect(checkAgain()).toBeEnabled());
   });
 
   it("[FR2 QA-3] no 'Checked at' while the order's re-check is in flight, even with the movements in; shown once it settles", async () => {
-    let finish!: () => void;
-    const recheck: Recheck = jest.fn((_orderId: string) => new Promise<void>((resolve) => (finish = resolve)));
+    let finish!: (known: boolean) => void;
+    const recheck: Recheck = jest.fn((_orderId: string) => new Promise<boolean>((resolve) => (finish = resolve)));
     const { user } = await openPanel(order(), { recheck });
     // The explain read has landed; the open's re-check has not.
     expect(within(takenOut()).getByText("Test Product: 2 taken out")).toBeInTheDocument();
     expect(footer().textContent).not.toContain("Checked at");
-    await act(async () => finish());
+    await act(async () => finish(true));
     await waitFor(() => expect(footer().textContent).toContain("Checked at"));
     expect(footer().textContent).toBe(`Checked at ${hhmm(explainUpdatedAt())} (this device's clock)·Check again`);
 
@@ -728,7 +734,7 @@ describe("[R2-11, FV-5] the footer", () => {
     await waitFor(() => expect(client.isFetching({ queryKey: ["workbench-explain", "ord-1", 0] })).toBe(0));
     expect(within(takenOut()).getByText("Test Product: 2 taken out")).toBeInTheDocument();
     expect(footer().textContent).not.toContain("Checked at");
-    await act(async () => finish());
+    await act(async () => finish(true));
     await waitFor(() => expect(footer().textContent).toContain("Checked at"));
   });
 
@@ -761,6 +767,78 @@ describe("[R2-11, FV-5] the footer", () => {
     next.release();
     await waitFor(() => expect(within(takenOut()).getByText(NOTHING_LINKED)).toBeInTheDocument());
     expect(client.getQueryCache().find({ queryKey: ["workbench-explain", "ord-1", 1] })).toBeDefined();
+  });
+});
+
+// ===========================================================================
+// FR3 (FD2-2): "Checked at" only after a KNOWN re-check
+// ===========================================================================
+
+describe("[FR3 FD2-2] 'Checked at' only after the order's re-check answered a known deduction", () => {
+  const failedRecheck = (): Recheck => jest.fn(async (_orderId: string) => false);
+  const FULL = ded({ state: "full", takenUnits: 2, elsewhereUnits: 2, owedUnits: 0 });
+
+  it("a Done order whose re-check fails, with the movements in: no 'Checked at'", async () => {
+    await openPanel(order({ deduction: FULL }), { recheck: failedRecheck() });
+    expect(summaryText()).toBe(ALREADY_DONE);
+    expect(within(takenOut()).getByText("Test Product: 2 taken out")).toBeInTheDocument();
+    await waitFor(() => expect(checkAgain()).toBeEnabled());
+    expect(footer().textContent).toBe("Check again");
+  });
+
+  it("a Done order whose re-check answers known: shown", async () => {
+    await openPanel(order({ deduction: FULL }), { recheck: resolvedRecheck() });
+    await waitFor(() => expect(footer().textContent).toContain("Checked at"));
+    expect(footer().textContent).toBe(`Checked at ${hhmm(explainUpdatedAt())} (this device's clock)·Check again`);
+  });
+
+  it("an unrefused order whose re-check fails: no 'Checked at' (the summary already says it couldn't check)", async () => {
+    await openPanel(order({ deduction: UNKNOWN_DEDUCTION("read-failed") }), { recheck: failedRecheck() });
+    expect(screen.getByTestId("order-details-summary")).toHaveTextContent(READ_FAILED);
+    expect(within(takenOut()).getByText("Test Product: 2 taken out")).toBeInTheDocument();
+    await waitFor(() => expect(checkAgain()).toBeEnabled());
+    expect(footer().textContent).not.toContain("Checked at");
+  });
+
+  it("the latest re-check decides: a known one shows it, a failed Check again hides it, a known one shows it again", async () => {
+    const recheck = resolvedRecheck();
+    const { user } = await openPanel(order(), { recheck });
+    await waitFor(() => expect(footer().textContent).toContain("Checked at"));
+
+    recheck.mockImplementationOnce(async () => false);
+    await user.click(checkAgain());
+    await waitFor(() => expect(recheck).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(checkAgain()).toBeEnabled());
+    expect(within(takenOut()).getByText("Test Product: 2 taken out")).toBeInTheDocument();
+    expect(footer().textContent).not.toContain("Checked at");
+
+    await user.click(checkAgain());
+    await waitFor(() => expect(recheck).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(footer().textContent).toContain("Checked at"));
+  });
+
+  it("only a `true` is a check: a re-check resolving anything else (against its contract) shows none", async () => {
+    const recheck: Recheck = jest.fn(async (_orderId: string) => undefined as unknown as boolean);
+    await openPanel(order(), { recheck });
+    await waitFor(() => expect(checkAgain()).toBeEnabled());
+    expect(within(takenOut()).getByText("Test Product: 2 taken out")).toBeInTheDocument();
+    expect(footer().textContent).not.toContain("Checked at");
+  });
+
+  it("a re-check that rejects (against its contract): no 'Checked at'", async () => {
+    const recheck: Recheck = jest.fn((_orderId: string) => Promise.reject(new Error("x")));
+    await openPanel(order(), { recheck });
+    await waitFor(() => expect(checkAgain()).toBeEnabled());
+    expect(within(takenOut()).getByText("Test Product: 2 taken out")).toBeInTheDocument();
+    expect(footer().textContent).not.toContain("Checked at");
+  });
+
+  it("without onRecheckOrderFacts: the movements, and no 'Checked at' (nothing checked the order)", async () => {
+    const user = userEvent.setup();
+    renderPanel(order(), null);
+    await user.click(screen.getByRole("button", { name: "Details" }));
+    await waitFor(() => expect(within(takenOut()).getByText("Test Product: 2 taken out")).toBeInTheDocument());
+    expect(footer().textContent).toBe("Check again");
   });
 });
 

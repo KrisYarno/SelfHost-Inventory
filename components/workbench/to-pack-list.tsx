@@ -131,10 +131,11 @@ interface ToPackListProps {
    * F3 S1R-b (plan R2-2, R2-12, FV-2): the page's `recheckOrderFacts`, for
    * the open-order banner's Order details panel, which re-checks the order
    * when it opens and on its Check again. Resolves when the read settles and
-   * never rejects. Optional: without it, the panel re-reads only what was
-   * taken out.
+   * never rejects; FR3 (FD2-2): `true` only when the answer was a known
+   * deduction for this order and was stamped. Optional: without it, the panel
+   * re-reads only what was taken out.
    */
-  onRecheckOrderFacts?: (orderId: string) => Promise<void>;
+  onRecheckOrderFacts?: (orderId: string) => Promise<boolean>;
 }
 
 // ---------------------------------------------------------------------------

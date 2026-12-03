@@ -59,7 +59,10 @@ export interface SelectedExternalOrder {
   // F3 S1R-a FR2 (QA-2): the unit facts of the deduction the build was made
   // from (null when the build had none, or an unknown one). A re-stamp whose
   // known facts differ means the order's stock changed since the cart was
-  // built, and `orderGates` refuses Complete. A re-stamp keeps it.
+  // built, and `orderGates` refuses Complete. A re-stamp keeps it. F3 S1R-b
+  // FR3 (FD2-1): so does a rebuild whose deduction read answered unknown on
+  // an order its deduction refuses (`selectExternalOrder`'s `keep`, which
+  // keeps `deduction` too), so the refusal survives the rebuild.
   builtFacts: BuiltOrderFacts | null;
   // F3 S1R-b (plan B-11 as amended by R2-1): EVERY stored line of the order,
   // in order, for the Order details panel's Items: the line's id, its name,
@@ -147,11 +150,18 @@ export interface WorkbenchState {
 
   // WC order actions
   setOrderSource: (source: 'manual' | 'wc-order') => void;
+  // F3 S1R-b FR3 (FD2-1): `keep` is the page's REBUILD only (the location
+  // rebuild and the after-mapping refetch, when the deduction read answered
+  // unknown and the order's deduction refuses it). The cart, its skipped lines
+  // and every other stamp are built from the fresh order as always; the
+  // selection's `deduction` and `builtFacts` are `keep`'s, unchanged, in place
+  // of what `deduction` would give. The open never passes it.
   selectExternalOrder: (
     order: ExternalOrder,
     products: ProductWithQuantity[],
     locationId: number | null,
-    deduction?: OrderDeduction
+    deduction?: OrderDeduction,
+    keep?: { deduction: OrderDeduction; builtFacts: BuiltOrderFacts | null }
   ) => void;
   clearExternalOrder: () => void;
   // FR2-1: bumps `selectionSeq` alone, so every order read in flight is stale.

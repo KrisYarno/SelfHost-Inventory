@@ -62,7 +62,9 @@ import type { SelectedExternalOrder } from "@/types/workbench";
  *     held while either read is in flight. The re-check's side effects are the
  *     Complete dialog's own: a failed read stamps the unknown deduction (FR2
  *     QA-2: unless the order is refused, which keeps its facts), a changed one
- *     turns on the changed-since-open refusal.
+ *     turns on the changed-since-open refusal. FR3 (FD2-2): it resolves `true`
+ *     only for a known answer it stamped, and only then does the footer say
+ *     "Checked at".
  *   - THE BODY mounts only while open: Items (no read; it always renders),
  *     "What was taken out" (`useOrderExplain`, keyed by the order and the
  *     store's `selectionSeq`), and the footer.
@@ -85,10 +87,13 @@ interface OrderDetailsProps {
   order: SelectedExternalOrder;
   /**
    * The page's `recheckOrderFacts` (FV-2): re-reads the order's facts and
-   * re-stamps them; resolves when its read settles and never rejects.
-   * Optional: without it, Check again re-reads the movements only.
+   * re-stamps them; resolves when its read settles and never rejects. FR3
+   * (FD2-2): it resolves `true` only when the answer was a known deduction
+   * for this order and was stamped, `false` otherwise. Optional: without it,
+   * Check again re-reads the movements only, and "Checked at" never shows
+   * (nothing checked the order).
    */
-  onRecheckOrderFacts?: (orderId: string) => Promise<void>;
+  onRecheckOrderFacts?: (orderId: string) => Promise<boolean>;
 }
 
 export function OrderDetails({ order, onRecheckOrderFacts }: OrderDetailsProps) {
@@ -98,7 +103,9 @@ export function OrderDetails({ order, onRecheckOrderFacts }: OrderDetailsProps) 
 
   // FV-2: the page's re-check, tracked so Check again holds while it runs.
   // Only the latest one counts; a settle after unmount does nothing.
+  // FR3 (FD2-2): `recheckKnown` is whether the latest one resolved `true`.
   const [rechecking, setRechecking] = useState(false);
+  const [recheckKnown, setRecheckKnown] = useState(false);
   const recheckSeqRef = useRef(0);
   const aliveRef = useRef(true);
   useEffect(() => {
@@ -112,16 +119,24 @@ export function OrderDetails({ order, onRecheckOrderFacts }: OrderDetailsProps) 
     if (!onRecheckOrderFacts) return;
     const mine = ++recheckSeqRef.current;
     setRechecking(true);
-    const settle = () => {
-      if (aliveRef.current && mine === recheckSeqRef.current) setRechecking(false);
+    setRecheckKnown(false);
+    const settle = (known: boolean) => {
+      if (aliveRef.current && mine === recheckSeqRef.current) {
+        setRechecking(false);
+        setRecheckKnown(known);
+      }
     };
-    let pending: Promise<void>;
+    let pending: Promise<boolean>;
     try {
       pending = Promise.resolve(onRecheckOrderFacts(orderId));
     } catch {
-      pending = Promise.resolve();
+      pending = Promise.resolve(false);
     }
-    pending.then(settle, settle);
+    // Only a `true` is a check: anything else, or a rejection, is not.
+    pending.then(
+      (known) => settle(known === true),
+      () => settle(false)
+    );
   }, [onRecheckOrderFacts, orderId]);
 
   // R2-2, FV-2: opening re-checks the order, from the click (never an effect).
@@ -149,7 +164,13 @@ export function OrderDetails({ order, onRecheckOrderFacts }: OrderDetailsProps) 
             <SheetTitle>{detailsTitle(order.orderNumber)}</SheetTitle>
           </SheetHeader>
           {open && (
-            <OrderDetailsBody order={order} open={open} rechecking={rechecking} onRecheck={recheck} />
+            <OrderDetailsBody
+              order={order}
+              open={open}
+              rechecking={rechecking}
+              recheckKnown={recheckKnown}
+              onRecheck={recheck}
+            />
           )}
         </SheetContent>
       </Sheet>
@@ -244,11 +265,14 @@ function OrderDetailsBody({
   order,
   open,
   rechecking,
+  recheckKnown,
   onRecheck,
 }: {
   order: SelectedExternalOrder;
   open: boolean;
   rechecking: boolean;
+  /** FR3 (FD2-2): the latest re-check answered a known deduction for this order. */
+  recheckKnown: boolean;
   onRecheck: () => void;
 }) {
   const selectionSeq = useWorkbench((s) => s.selectionSeq);
@@ -378,12 +402,13 @@ function OrderDetailsBody({
         </section>
       </div>
       {/* R2-11: the footer, pinned. "Checked at" only while a reply is shown (FV-5 (a)) AND the
-          order's re-check is not in flight (FR2 QA-3): the time stands for both reads. */}
+          order's re-check is not in flight (FR2 QA-3) AND that re-check answered a known deduction
+          for this order (FR3 FD2-2): the time stands for both reads, so a failed check shows none. */}
       <div
         data-testid="order-details-footer"
         className="mt-auto flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-border pb-[env(safe-area-inset-bottom)] pt-3 text-xs text-muted-foreground"
       >
-        {shown !== null && !rechecking && (
+        {shown !== null && !rechecking && recheckKnown && (
           <>
             <span>
               {checkedAt(
