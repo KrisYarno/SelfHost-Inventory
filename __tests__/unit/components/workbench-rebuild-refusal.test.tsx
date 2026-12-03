@@ -360,6 +360,38 @@ describe("[FR3 FD2-1] the location rebuild keeps a refusal it cannot disprove", 
     expect(cartNow()).toEqual([["l-1", 5, 2]]);
   });
 
+  it("(FD3-2) the keep reads the selection AT ANSWER TIME: a re-check stamps 'full' while the rebuild is in flight, then the rebuild's queue read fails: still full, Complete disabled", async () => {
+    selectAtMain(makeOrder([LINE]), PARTLY);
+    const { rerender } = renderPage();
+    await act(async () => {});
+    expect(refusalNow()).toBeNull();
+
+    // The rebuild goes out, and its detail read is HELD.
+    let releaseDetail!: (r: Response) => void;
+    detailAnswer = () => new Promise<Response>((resolve) => (releaseDetail = resolve));
+    queueAnswer = unavailable503;
+    locationContext = { selectedLocationId: 2, selectedLocation: { id: 2, name: "Overflow" } };
+    productsByLocation[2] = settled(OVERFLOW_ROWS);
+    rerender();
+    await waitFor(() => expect(detailReads()).toHaveLength(1));
+
+    // Meanwhile a re-check (the panel's, or the dialog's) answers 'full' onto the SAME selection.
+    restamp(FULL);
+    const stamped = selected()!;
+    expect(refusalNow()).toBe(ALREADY_DONE);
+
+    // The rebuild lands with a failed queue read: it must keep the refusal the re-check found.
+    await act(async () => {
+      releaseDetail(await ok(makeOrder([LINE]))());
+    });
+    await waitFor(() => expect(selected()?.builtAtLocationId).toBe(2));
+    expect(selected()?.deduction).toBe(stamped.deduction);
+    expect(selected()?.deduction?.state).toBe("full");
+    expect(refusalNow()).toBe(ALREADY_DONE);
+    expect(orderGates(selected()).acknowledgements).toEqual([]);
+    expect(completeButton()).toBeDisabled();
+  });
+
   it("(c) control: an unrefused 'partly' order, then a rebuild whose queue read answers 503: the unknown read-failed deduction and its acknowledgement, as today", async () => {
     selectAtMain(makeOrder([LINE]), PARTLY);
     const { rerender } = renderPage();
