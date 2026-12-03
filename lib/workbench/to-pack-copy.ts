@@ -453,13 +453,15 @@ export const NOTHING_COUNTABLE = "None of this order's items are set up, so the 
  * Table N with FV-15 (Kris 2026-12-02, "Use the edits"): an item row's reason
  * after "[name] ×[quantity] ", for the three skipped classes §15.2 did not
  * word. `unmapped` and `link-without-product` read `SKIPPED_LINE_COPY` (§15.2),
- * whose other three strings stay the cart's until S3 (R2-5). Literal keys, no
+ * whose other three strings stay the cart's until S3 (R2-5). `bundle` reads
+ * Kris's neutral wording (2026-12-02, code review OC-1): no call to action,
+ * since a bundle's parts can be packed on their own lines. Literal keys, no
  * type import (FV-1: this module's purity pin).
  */
 export const DETAILS_LINE_REASON = Object.freeze({
   unavailable: "is set up, but the app couldn't find its product, so it won't come out of stock.",
   'out-of-stock': "has none in stock here, so its stock won't go down.",
-  bundle: "is a bundle. This app can't take a bundle out of stock from here. Tell an admin.",
+  bundle: "is a bundle, so it won't come out of stock itself.",
 });
 
 /**

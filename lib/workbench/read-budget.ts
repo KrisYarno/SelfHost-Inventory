@@ -71,6 +71,10 @@ export function transactionOptions(deadline: number) {
  * leaves none behind. Anything else is logged as
  * `<logPrefix> unavailable (<code or name>)` and replaced by
  * `onUnavailable.error()`.
+ *
+ * The work starts INSIDE the `try` (S1R-b FR1, CR-3): a work function that
+ * throws synchronously, before it returns a promise, is mapped and logged like
+ * any other failure, and its timer is still cleared.
  */
 export async function runWithinBudget<T>(
   work: (deadline: number) => Promise<T>,
@@ -81,12 +85,12 @@ export async function runWithinBudget<T>(
   const budget = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => reject(new QueueBudgetExceeded()), READ_BUDGET_MS);
   });
-  const running = work(deadline);
-  // The race may settle on the timer first; the work's own rejection then has
-  // nobody left to hear it, and must not surface as an unhandled rejection.
-  running.catch(() => undefined);
 
   try {
+    const running = work(deadline);
+    // The race may settle on the timer first; the work's own rejection then has
+    // nobody left to hear it, and must not surface as an unhandled rejection.
+    running.catch(() => undefined);
     return await Promise.race([running, budget]);
   } catch (err) {
     if (err instanceof AppError) throw err;

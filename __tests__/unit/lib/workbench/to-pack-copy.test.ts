@@ -421,7 +421,7 @@ describe("[F3 S1R-b] the Order details panel's words, verbatim (table N with FV-
     expect(DETAILS_LINE_REASON).toEqual({
       unavailable: "is set up, but the app couldn't find its product, so it won't come out of stock.",
       "out-of-stock": "has none in stock here, so its stock won't go down.",
-      bundle: "is a bundle. This app can't take a bundle out of stock from here. Tell an admin.",
+      bundle: "is a bundle, so it won't come out of stock itself.",
     });
     expect(Object.isFrozen(DETAILS_LINE_REASON)).toBe(true);
   });

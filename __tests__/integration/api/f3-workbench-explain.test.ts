@@ -1011,6 +1011,50 @@ describe("the path table, case by case, first match (B-6, R2-7, FV-4)", () => {
     expect({ path: movement.path, pathSource: movement.pathSource }).toEqual(expected);
   });
 
+  // FR1 CR-1 (accepted M1 deviation 2): `fulfillmentFact` is a BATCH-level
+  // fact, never gated to this order. On a batch this order shares, another
+  // order's fulfilment event (or a latest attempt with fulfilment evidence
+  // for another order) still reads fulfil, recorded, for THIS order; its
+  // figures stay this order's own rows.
+  it.each<[string, (data: FakeDb) => FakeDb]>([
+    [
+      "an EXTERNAL_ORDER_FULFILLMENT event naming ANOTHER order",
+      (data) => {
+        data.audit = [{ ...data.audit[0], entityId: OTHER_ORDER }];
+        return data;
+      },
+    ],
+    [
+      "a latest attempt with evidence 'fulfillment' for ANOTHER order",
+      (data) => {
+        data.audit = [];
+        data.attempts = seed({ attempts: [{ source: "fulfillment", orderRecordId: OTHER_ORDER }] }).attempts;
+        return data;
+      },
+    ],
+  ])("[CR-1] a shared batch with %s: fulfil, recorded, for this order", async (_label, shape) => {
+    const data = shape(
+      seed({
+        rows: [
+          { batchId: "b1", productId: 1, delta: -2, logType: "SALE", orderRecordId: ORDER },
+          { batchId: "b1", productId: 1, delta: -7, logType: "SALE", orderRecordId: OTHER_ORDER },
+        ],
+        audit: [{ actionType: "EXTERNAL_ORDER_FULFILLMENT" }],
+      }),
+    );
+    expect(data.attempts.every((attempt) => attempt.orderRecordId === OTHER_ORDER)).toBe(true);
+    expect(data.audit.every((row) => row.entityId === OTHER_ORDER)).toBe(true);
+    install(data);
+    const res = await get();
+    expect(res.status).toBe(200);
+    expect(res.body.movements).toHaveLength(1);
+    expect(movementOf(res.body, "b1")).toMatchObject({
+      path: "fulfil",
+      pathSource: "recorded",
+      products: [{ productId: 1, name: "Product 1", out: 2, back: 0 }],
+    });
+  });
+
   it("each batch gets its own path, from its own events and attempts", async () => {
     install(
       seed({
@@ -1228,6 +1272,54 @@ describe("who moved it (B-7, R2-7)", () => {
     const res = await get();
     expect(res.status).toBe(200);
     expect(movementOf(res.body, "b1")).toMatchObject({ movedBy: null, movedByUnavailable: "not-recorded" });
+  });
+
+  // FR1 CR-7 / OC-5: a user row whose username is blank names nobody; it reads
+  // as a missing row does, never as a blank "who".
+  describe("[FR1 CR-7] a blank username is not a name", () => {
+    it.each([
+      ["empty", ""],
+      ["spaces only", "   "],
+      ["a tab and a newline", "\t\n"],
+    ])("a batch's first-row user whose username is %s: not recorded", async (_label, username) => {
+      install(seed({ rows: [{ delta: -1, userId: 5 }], users: [{ id: 5, username }] }));
+      const res = await get();
+      expect(res.status).toBe(200);
+      expect(movementOf(res.body, "b1")).toMatchObject({ movedBy: null, movedByUnavailable: "not-recorded" });
+    });
+
+    it("the batchless group's shared user with a blank username: not recorded", async () => {
+      install(
+        seed({
+          rows: [
+            { batchId: null, delta: 1, logType: "CORRECTION", userId: 7, minute: 0 },
+            { batchId: null, delta: 1, logType: "CORRECTION", userId: 7, minute: 1 },
+          ],
+          users: [{ id: 7, username: "  " }],
+        }),
+      );
+      const res = await get();
+      expect(res.status).toBe(200);
+      expect(movementOf(res.body, null)).toMatchObject({ movedBy: null, movedByUnavailable: "not-recorded" });
+    });
+
+    it("the control: a blank name for one user leaves another user's name as it is", async () => {
+      install(
+        seed({
+          rows: [
+            { batchId: "b1", delta: -1, userId: 5, minute: 0 },
+            { batchId: "b2", delta: -1, userId: 7, minute: 1 },
+          ],
+          users: [
+            { id: 5, username: " " },
+            { id: 7, username: "packer-seven" },
+          ],
+        }),
+      );
+      const res = await get();
+      expect(movementOf(res.body, "b1")).toMatchObject({ movedBy: null, movedByUnavailable: "not-recorded" });
+      expect(movementOf(res.body, "b2")).toMatchObject({ movedBy: { username: "packer-seven" }, movedByUnavailable: null });
+    });
   });
 
   it("ONE user read and ONE product read for every movement, ids unique and ascending", async () => {

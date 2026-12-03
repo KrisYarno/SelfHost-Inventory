@@ -167,7 +167,9 @@ const isCount = (x: unknown): x is number => typeof x === "number" && Number.isS
  * The Items summary, first match (R2-1):
  *   1. `orderGates`' refusal (cancelled, fully taken out, changed since open);
  *   2. unknown because the re-check failed (`read-failed`): §15.2's "Couldn't
- *      check this order right now." with Retry (= Check again);
+ *      check this order right now." with Retry (= Check again), the Retry
+ *      hidden while the explain view is `session-ended` or `not-found` (FR1
+ *      OC-2: it cannot succeed there);
  *   3. unknown otherwise: `UNKNOWN_DEDUCTION_ACK`;
  *   4. partly: `describePartly`'s line (§15.2's partly lines);
  *   5. none with a positive owed figure N: "[N] still to pack", plus " · " and
@@ -259,6 +261,10 @@ function OrderDetailsBody({
   const shown = view.kind === "reply" ? view.reply : null;
 
   const summary = itemsSummary(order);
+  // FR1 OC-2: no Retry that cannot succeed. While the read says the session
+  // ended or the order is not this user's, the summary keeps its sentence and
+  // offers no Retry (Check again stays in the footer).
+  const retryCanSucceed = !(view.kind === "failure" && (view.failure === "session-ended" || view.failure === "not-found"));
   const muted = "text-sm text-muted-foreground";
 
   let takenOut: ReactNode;
@@ -334,7 +340,7 @@ function OrderDetailsBody({
           {summary && (
             <div data-testid="order-details-summary" className="flex flex-wrap items-center gap-x-2 gap-y-1">
               <p className="text-sm">{summary.text}</p>
-              {summary.retry && (
+              {summary.retry && retryCanSucceed && (
                 <Button type="button" variant="outline" size="sm" className="min-h-[44px]" disabled={busy} onClick={checkAgain}>
                   {RETRY_WORD}
                 </Button>

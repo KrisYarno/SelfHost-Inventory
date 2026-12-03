@@ -52,8 +52,9 @@
  * spelling does (a fulfilment moved this stock, whoever it named).
  *
  * WHO (B-7, R2-7): the batch's FIRST row's (lowest id) user, by username only;
- * null, or a user row that is gone, is `not-recorded`. The batchless group
- * names a user only when its rows share ONE non-null user.
+ * null, a user row that is gone, or a blank username (FR1 CR-7: whitespace is
+ * not a name) is `not-recorded`. The batchless group names a user only when
+ * its rows share ONE non-null user.
  *
  * THE PROJECTION (B-8): every select is a deep-frozen module constant, the
  * audit read carries no `details` and no `entityId`, the attempt read no
@@ -297,6 +298,7 @@ function pathOf(
 ): PathVerdict {
   const populationRows = group.rows.filter((row) => !isBackRow(row));
   // 1. The fulfilment fact: the batch's own event, or its latest attempt's evidence.
+  // Batch-level, never gated to this order (M1 deviation 2, CR-1): another order's fulfilment reads fulfil too.
   if (fulfillmentFact(batchEvidence(auditRows, populationRows), latest)) return recorded('fulfil');
 
   // FV-4: an attempt counts only when it attributed THIS order; any other is no attempt.
@@ -450,7 +452,10 @@ async function runExplain(
     const usernames = new Map<number, string>();
     if (userIds.length > 0) {
       const users = await tx.user.findMany({ where: { id: { in: userIds } }, select: EXPLAIN_USER_SELECT });
-      for (const user of users) usernames.set(user.id, user.username);
+      for (const user of users) {
+        // FR1 CR-7: a blank username is not a name; the user reads as not recorded.
+        if (user.username.trim() !== '') usernames.set(user.id, user.username);
+      }
     }
     const productIds = Array.from(
       new Set(drafts.flatMap((draft) => draft.totals.map(([productId]) => productId))),
@@ -470,7 +475,7 @@ async function runExplain(
         if (name === undefined) throw new RangeError('explain: a moved product has no row');
         return { productId, name, out: totals.out, back: totals.back };
       });
-      // A null user, or a user row that is gone, is not recorded (R2-7).
+      // A null user, a user row that is gone, or a blank username is not recorded (R2-7, FR1 CR-7).
       const username = draft.userId === null ? undefined : usernames.get(draft.userId);
       return {
         batchId: draft.batchId,

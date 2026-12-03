@@ -351,6 +351,10 @@ describe('source pins (pack CB2a.1)', () => {
   // plain (no lock) statement, so it cannot call the helper (one batch, FOR
   // UPDATE); its ordering is the same byte-for-byte, as B-6 requires. The list
   // stays exact: any other new copy still fails here.
+  // S1R-b FR1 (CR-6): this enumerated list pins the `attemptedAt: 'desc'`
+  // spelling ONLY. The explain read's `id: 'desc'` tie-break is held by the
+  // explain route suite's own `orderBy` pin
+  // (`__tests__/integration/api/f3-workbench-explain.test.ts`), not here.
   it("exactly THREE files under lib/ spell the attempt ordering (the helper, the report and the explain read)", () => {
     expect(libFilesContaining("attemptedAt: 'desc'")).toEqual([
       'lib/reconciliation/attribution.ts',

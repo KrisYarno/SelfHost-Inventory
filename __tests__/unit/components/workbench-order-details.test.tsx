@@ -50,7 +50,7 @@ const CHANGED = "Stock for this order changed since you opened it. Clear it and 
 const NOTHING_COUNTABLE = "None of this order's items are set up, so the app can't count what's still to pack.";
 const REASON_UNAVAILABLE = "is set up, but the app couldn't find its product, so it won't come out of stock.";
 const REASON_OUT_OF_STOCK = "has none in stock here, so its stock won't go down.";
-const REASON_BUNDLE = "is a bundle. This app can't take a bundle out of stock from here. Tell an admin.";
+const REASON_BUNDLE = "is a bundle, so it won't come out of stock itself.";
 const NOTHING_LINKED = "Nothing taken out is linked to this order";
 const ONLY_LINKED = "Only stock taken out in this app and linked to this order is listed.";
 const TOO_MANY = "This order has too many movements to list here.";
@@ -353,6 +353,35 @@ describe("[R2-1] Items: the summary, first match", () => {
     await waitFor(() => expect(retry).toBeEnabled());
   });
 
+  // FR1 OC-2: no Retry that cannot succeed. A re-check that failed because the
+  // session ended, or because the order is not this user's, would fail again:
+  // while the explain read says so, the sentence stays and the Retry goes.
+  it.each<[string, Answer, string]>([
+    ["a 401 (the session ended)", refused(401, { error: "x" }), SESSION_ENDED_SENTENCE],
+    ["a 403 (the session ended)", refused(403, { error: "x" }), SESSION_ENDED_SENTENCE],
+    ["a 404 NOT_FOUND (not this user's order)", refused(404, { error: "Order not found", code: "NOT_FOUND" }), ORDER_NOT_AVAILABLE],
+  ])("[FR1 OC-2] (2) while the explain read answers %s: the read-failed sentence, and NO Retry", async (_label, answer, why) => {
+    answers = [answer];
+    await openPanel(order({ deduction: UNKNOWN_DEDUCTION("read-failed") }));
+    expect(within(takenOut()).getByText(why)).toBeInTheDocument();
+    expect(summaryText()).toBe(READ_FAILED);
+    expect(within(dialog()).queryByRole("button", { name: "Retry" })).toBeNull();
+    // Check again stays in the footer.
+    expect(checkAgain()).toBeInTheDocument();
+  });
+
+  it.each<[string, Answer]>([
+    ["a reply", ok(makeExplainReply({ orderId: "ord-1" }))],
+    ["a 404 with no JSON code", refused(404)],
+    ["a 503", refused(503, { error: "Details are unavailable right now.", code: "EXPLAIN_UNAVAILABLE" })],
+    ["a reply for another order (read as failed)", ok(makeExplainReply({ orderId: "ord-2" }))],
+  ])("[FR1 OC-2] the control: while the explain read answers %s, the read-failed sentence keeps its Retry", async (_label, answer) => {
+    answers = [answer];
+    await openPanel(order({ deduction: UNKNOWN_DEDUCTION("read-failed") }));
+    expect(screen.getByTestId("order-details-summary")).toHaveTextContent(READ_FAILED);
+    expect(within(screen.getByTestId("order-details-summary")).getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  });
+
   it.each<[string, SelectedExternalOrder]>([
     ["(5)/(6) never 'nothing countable' while N > 0", order({ deduction: ded({ owedUnits: 3, untrackedLines: 2 }) })],
   ])("%s", async (_label, selected) => {
@@ -400,6 +429,8 @@ describe("[R2-1, K-1, FV-3, FV-15] Items: one row per stored line", () => {
     // §15.2 forbids the old bundle copy; the S3 strings never reach the panel.
     expect(panelText()).not.toContain("Order Details");
     expect(panelText()).not.toContain("not deducted");
+    // OC-1 (Kris 2026-12-02, "Neutral wording"): no call to action on a bundle.
+    expect(panelText()).not.toContain("Tell an admin");
   });
 
   it("[FV-3] a line in the cart or fully fulfilled gives no reason (never the 'Pack it as normal' tail)", async () => {
