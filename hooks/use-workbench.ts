@@ -1,5 +1,11 @@
 import { create } from "zustand";
-import { WorkbenchState, OrderItem, UnmappedExternalItem, type BuiltOrderFacts } from "@/types/workbench";
+import {
+  WorkbenchState,
+  OrderItem,
+  UnmappedExternalItem,
+  type BuiltOrderFacts,
+  type SelectedExternalOrder,
+} from "@/types/workbench";
 import { ProductWithQuantity } from "@/types/product";
 import type { ExternalOrder } from "@/types/external-orders";
 import type { OrderDeduction } from "@/lib/reconciliation/order-deduction-state";
@@ -203,20 +209,37 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
   // Facelift F3 S1 (plan M2-1): the order's statuses and store name are
   // stamped from the order itself, and `deduction` (the queue's answer, read
   // beside the order) from the caller.
+  // F3 S1R-b FR3 (FD2-1): `keep` (the rebuild's, see WorkbenchState) carries
+  // the current order's deduction and build facts into the new selection
+  // unchanged, so a rebuild that could not read the deduction never lifts a
+  // refusal: `full` stays full, and changed-since-open stays changed (the
+  // kept `builtFacts` against the kept `deduction`).
   selectExternalOrder: (
     order: ExternalOrder,
     products: ProductWithQuantity[],
     locationId: number | null,
-    deduction?: OrderDeduction
+    deduction?: OrderDeduction,
+    keep?: { deduction: OrderDeduction; builtFacts: BuiltOrderFacts | null }
   ) => {
     const cartItems: OrderItem[] = [];
     const unmappedItems: UnmappedExternalItem[] = [];
+    // F3 S1R-b (plan B-11, R2-1): every stored line, in order, for the Order
+    // details panel. Built beside the cart, never from it: no cart behaviour
+    // changes here.
+    const orderLines: NonNullable<SelectedExternalOrder['orderLines']> = [];
 
     if (order.items) {
       for (const item of order.items) {
         // Skip fully fulfilled items
         const remainingQty = item.quantity - item.fulfilledQty;
-        if (remainingQty <= 0) continue;
+        if (remainingQty <= 0) {
+          // S1R-b: a fully fulfilled line is still one of the order's items,
+          // with no reason to give (FV-3).
+          orderLines.push({ itemId: item.id, name: item.name, quantity: item.quantity, skippedClass: null });
+          continue;
+        }
+        // S1R-b: whether the branch below skipped this line, and as what.
+        const skippedBefore = unmappedItems.length;
 
         // Bundle items can't be added to the workbench cart (cart entries are
         // 1:1 with a single internal product). Surface them with isBundle=true
@@ -325,6 +348,17 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
             class: 'unmapped',
           });
         }
+
+        // S1R-b (R2-1): the class the branch above recorded when it skipped
+        // the line (every skipped push records one), or null for a line that
+        // went into the cart. The ORDERED quantity, never the remainder (FV-15).
+        const skipped = unmappedItems.length > skippedBefore ? unmappedItems[unmappedItems.length - 1] : null;
+        orderLines.push({
+          itemId: item.id,
+          name: item.name,
+          quantity: item.quantity,
+          skippedClass: skipped?.class ?? null,
+        });
       }
     }
 
@@ -338,8 +372,10 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
     // F3 S1R-a FR2 (QA-2): the unit facts this cart was built from, carried
     // as is from the deduction (never computed). None when the build had no
     // deduction or an unknown one: there is nothing known to compare with.
-    const builtFacts: BuiltOrderFacts | null =
-      deduction !== undefined && deduction.state !== 'unknown'
+    // FR3 (FD2-1): a rebuild's `keep` gives them as they were.
+    const builtFacts: BuiltOrderFacts | null = keep
+      ? keep.builtFacts
+      : deduction !== undefined && deduction.state !== 'unknown'
         ? {
             takenUnits: deduction.takenUnits,
             elsewhereUnits: deduction.elsewhereUnits,
@@ -360,9 +396,10 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
         status: order.internalStatus,
         nativeStatus: order.nativeStatus ?? null,
         storeName: order.integration?.name,
-        deduction,
+        deduction: keep ? keep.deduction : deduction,
         builtLinesByProduct,
         builtFacts,
+        orderLines,
       },
       orderReference: order.orderNumber,
       orderItems: cartItems,
@@ -405,7 +442,8 @@ export const useWorkbench = create<WorkbenchState>((set, get) => ({
   // issued when the completion dialog opened. Only while the selection is
   // still the one the read was issued under, and only onto that order. The
   // generation stays (this is the same selection, its facts re-read) and the
-  // cart, its skipped lines and the reference are untouched.
+  // cart, its skipped lines and the reference are untouched. F3 S1R-b: so is
+  // the order's `orderLines` (the spread keeps it; pinned).
   restampOrderFacts: (seq, orderId, facts) => {
     const state = get();
     const current = state.selectedExternalOrder;

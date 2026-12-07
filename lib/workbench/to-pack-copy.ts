@@ -29,6 +29,15 @@
  * F3 S1R-a2 (spec §15.10): the company choice's words and its scope line
  * (`showingLine`), at the end of this module.
  *
+ * F3 S1R-b (spec §15.6 as amended by §15.6.1; plan REV 2.1 R2-5 as corrected
+ * by FV-1): the Order details panel's words, after the company choice's. Three
+ * sentences MOVED here from their old homes, unchanged, so the panel and those
+ * homes read one spelling: `ORDER_NOT_AVAILABLE_SENTENCE` (from the workbench
+ * page), `WAITING_SENTENCE` (from the To pack list) and `UNKNOWN_DEDUCTION_ACK`
+ * (from the cart's `orderGates`). The other refusal and acknowledgement
+ * sentences stay beside their rules (`order-status.ts`, `order-list.tsx`):
+ * the panel shows `orderGates`' refusal as it is.
+ *
  * Pure: no React, no Next, no Prisma. Its one import is `order-status.ts`
  * (the floor's day and the queue's day arithmetic), itself import-free, so
  * the client can still import it.
@@ -384,3 +393,130 @@ export function showingLine(
   }
   return `Showing ${echoed.size} of your ${of} companies.`;
 }
+
+// ---------------------------------------------------------------------------
+// Order details (F3 S1R-b; spec §15.6 as amended by §15.6.1, REV 2.6; plan
+// REV 2.1 R2-1, R2-4, R2-5 as FV-1 corrects it, R2-10, R2-11, FV-15; table N
+// approved by Kris 2026-12-02 with FV-15's two edits). VERBATIM, every one.
+// ---------------------------------------------------------------------------
+
+/**
+ * VERBATIM (F3 S1 plan M2-2): a detail read answered 404, the order has left
+ * the caller's scope; the house not-found sentence. MOVED from the workbench
+ * page (a page file cannot export it); the explain read's 404 `NOT_FOUND`
+ * says it too (§15.6).
+ */
+export const ORDER_NOT_AVAILABLE_SENTENCE = "This order isn't available to you";
+
+/**
+ * VERBATIM (F3 S1 FR1, CR1-6): a read with nothing to show is paused
+ * (offline). MOVED from the To pack list; the explain read's offline state
+ * says it too (R2-4).
+ */
+export const WAITING_SENTENCE = 'Waiting for a connection…';
+
+/**
+ * VERBATIM (spec §15.2 "Unknown acknowledgement"): the deduction read failed,
+ * or the matcher refused the order. The cart's band and the Complete dialog's
+ * acknowledgement (`orderGates`), and the panel's unknown summary. MOVED from
+ * `order-list.tsx`.
+ */
+export const UNKNOWN_DEDUCTION_ACK = "Couldn't check what was already taken out for this order.";
+
+/**
+ * §15.2 "Unknown, read failed (opened order)": the panel's summary when the
+ * order's re-check failed, with its Retry (the panel's Check again). FV-12:
+ * the cart band and the Complete acknowledgement keep `UNKNOWN_DEDUCTION_ACK`
+ * until S3.
+ */
+export const READ_FAILED_SENTENCE = "Couldn't check this order right now.";
+export const RETRY_WORD = 'Retry';
+
+/** Table N: the open-order banner's button, and the panel's two section headings. */
+export const DETAILS_WORD = 'Details';
+export const DETAILS_HEADINGS = Object.freeze({ items: 'Items', takenOut: 'What was taken out' });
+
+/** Table N: the panel's title, "Order #[number]". */
+export function detailsTitle(orderNumber: string): string {
+  return `Order #${orderNumber}`;
+}
+
+/** Table N: the Items summary for a `none` deduction, "[N] still to pack" (K-1: one figure for the order). */
+export function stillToPack(n: number): string {
+  return `${n} still to pack`;
+}
+
+/** Table N: the Items summary for a `none` deduction with nothing countable (owed 0, an item not set up). */
+export const NOTHING_COUNTABLE = "None of this order's items are set up, so the app can't count what's still to pack.";
+
+/**
+ * Table N with FV-15 (Kris 2026-12-02, "Use the edits"): an item row's reason
+ * after "[name] ×[quantity] ", for the three skipped classes §15.2 did not
+ * word. `unmapped` and `link-without-product` read `SKIPPED_LINE_COPY` (§15.2),
+ * whose other three strings stay the cart's until S3 (R2-5). `bundle` reads
+ * Kris's neutral wording (2026-12-02, code review OC-1): no call to action,
+ * since a bundle's parts can be packed on their own lines. Literal keys, no
+ * type import (FV-1: this module's purity pin).
+ */
+export const DETAILS_LINE_REASON = Object.freeze({
+  unavailable: "is set up, but the app couldn't find its product, so it won't come out of stock.",
+  'out-of-stock': "has none in stock here, so its stock won't go down.",
+  bundle: "is a bundle, so it won't come out of stock itself.",
+});
+
+/**
+ * §15.6's path phrases, a movement's "how", as amended by §15.6.1: `fulfil`
+ * reads "completing the order" (K-2) and `admin-linked` "taken out, then an
+ * admin linked it to this order" (R2-10), so who and when read as the taking
+ * out. Literal keys: the panel reads them through `explainPathOf`.
+ */
+export const PATH_PHRASES = Object.freeze({
+  fulfil: 'completing the order',
+  'admin-linked': 'taken out, then an admin linked it to this order',
+  cart: 'a cart that named this order',
+  adjust: 'a stock adjustment that named this order',
+  'put-back': 'put back',
+  unknown: "taken out (how wasn't recorded)",
+});
+
+/** §15.6: appended to a DERIVED path's phrase, never to `unknown`'s (R2-8). */
+export const WORKED_OUT_FROM_LOG = ' (worked out from the log)';
+
+/** Table N: a movement's "who" when no username was recorded. */
+export const NAME_NOT_RECORDED = 'name not recorded';
+
+/**
+ * Table N: a movement's product line, "[name]: [N] taken out", "[name]: [N]
+ * put back", or "[name]: [N] taken out, [M] put back" (both, when both are
+ * above zero). A product with neither reads its taking out ("0 taken out"),
+ * the reply's own figure.
+ */
+export function productLine(name: string, out: number, back: number): string {
+  if (back > 0 && out > 0) return `${name}: ${out} taken out, ${back} put back`;
+  if (back > 0) return `${name}: ${back} put back`;
+  return `${name}: ${out} taken out`;
+}
+
+/** §15.6: a reply with no movements. */
+export const NOTHING_LINKED = 'Nothing taken out is linked to this order';
+
+/** Table N (R2-10, FV-13): under a list or the empty sentence, never with `TOO_MANY_MOVEMENTS`. */
+export const ONLY_LINKED_LISTED = 'Only stock taken out in this app and linked to this order is listed.';
+
+/** Table N (R2-9): a reply with `truncated: true` (and no movements). */
+export const TOO_MANY_MOVEMENTS = 'This order has too many movements to list here.';
+
+/** §15.6 panel states (R2-4): a 404 with no JSON code; a read that failed, with its Try again. */
+export const DETAILS_NOT_AVAILABLE = "Details aren't available";
+export const DETAILS_LOAD_FAILED = "Couldn't load the details";
+export const TRY_AGAIN = 'Try again';
+
+/**
+ * §15.6 footer (R2-11): "Checked at HH:MM (this device's clock)", then " · "
+ * and Check again. `time` is the explain read's `dataUpdatedAt`, formatted as
+ * the house stale line does.
+ */
+export function checkedAt(time: string): string {
+  return `Checked at ${time} (this device's clock)`;
+}
+export const CHECK_AGAIN = 'Check again';

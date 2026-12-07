@@ -28,6 +28,7 @@ import {
   QUEUE_DEFINITIONS,
   SOME_ALREADY_TAKEN_OUT,
   STRIP_LABEL,
+  WAITING_SENTENCE,
   describePartly,
   itemsNotSetUp,
   showingLine,
@@ -36,6 +37,7 @@ import {
   unitsText,
 } from "@/lib/workbench/to-pack-copy";
 import { CompanyChooser } from "@/components/workbench/company-chooser";
+import { OrderDetails } from "@/components/workbench/order-details";
 import { orderGates } from "@/components/workbench/order-list";
 import { cn } from "@/lib/utils";
 import type { SelectedExternalOrder, UnmappedExternalItem } from "@/types/workbench";
@@ -94,6 +96,12 @@ import type { DeductionWord, QueueListReply, QueueRow } from "@/types/workbench-
  * user was ever known in this mount (the session failed or stalled first),
  * the unfiltered reads say "Couldn't apply ..." if this browser holds a saved
  * choice (QA-1), with no wait: no list is read without a user.
+ *
+ * F3 S1R-b (spec §15.6, §15.6.1; plan B-13, R2-12): the open-order banner has
+ * a "Details" row under its number and pill, which opens the Order details
+ * panel (`order-details.tsx`). The panel re-checks the order through the
+ * optional `onRecheckOrderFacts` (the page's `recheckOrderFacts`); it mounts
+ * its reads only while open, so this list's suites need no query client.
  */
 
 interface ToPackListProps {
@@ -119,6 +127,15 @@ interface ToPackListProps {
   stockFailed: boolean;
   /** F0 FR2-5: reads this location's stock again. */
   onRetryStock: () => void;
+  /**
+   * F3 S1R-b (plan R2-2, R2-12, FV-2): the page's `recheckOrderFacts`, for
+   * the open-order banner's Order details panel, which re-checks the order
+   * when it opens and on its Check again. Resolves when the read settles and
+   * never rejects; FR3 (FD2-2): `true` only when the answer was a known
+   * deduction for this order and was stamped. Optional: without it, the panel
+   * re-reads only what was taken out.
+   */
+  onRecheckOrderFacts?: (orderId: string) => Promise<boolean>;
 }
 
 // ---------------------------------------------------------------------------
@@ -131,8 +148,6 @@ const STOCK_FAILED_SENTENCE = "Stock couldn't be loaded — try again shortly.";
 const QUEUE_FAILED_SENTENCE = "Couldn't load the queue";
 const NO_MEMBERSHIPS_SENTENCE = "You aren't a member of any store yet. Ask an admin to add you.";
 const TRUNCATED_SENTENCE = "Showing the newest 1,000 orders; counts are at least these numbers";
-/** VERBATIM (F3 S1 FR1, CR1-6): a read with nothing to show is paused (offline). */
-const WAITING_SENTENCE = "Waiting for a connection…";
 
 /** Find any order's answer words, toned (F3 S1R-a; the words are `to-pack-copy.ts`'s). */
 const ANSWER_WORD_TONE: Readonly<Record<Exclude<DeductionWord, "not-eligible">, string>> = {
@@ -282,6 +297,7 @@ export function ToPackList({
   stockLoading,
   stockFailed,
   onRetryStock,
+  onRecheckOrderFacts,
 }: ToPackListProps) {
   const [search, setSearch] = useState("");
   // Today's selector timing (R2-15): the list waits 300 ms after the last key.
@@ -394,6 +410,13 @@ export function ToPackList({
               {selectedOrder.customerName && (
                 <p className="mt-0.5 truncate text-xs text-muted-foreground">{selectedOrder.customerName}</p>
               )}
+              {/* F3 S1R-b (plan B-13, R2-12): the Details row and its panel. Keyed
+                  by the order, so another order never inherits an open panel. */}
+              <OrderDetails
+                key={selectedOrder.id}
+                order={selectedOrder}
+                onRecheckOrderFacts={onRecheckOrderFacts}
+              />
             </div>
           </div>
           <Button

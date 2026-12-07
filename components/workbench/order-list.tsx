@@ -13,6 +13,7 @@ import {
   type OrderGate,
 } from "@/lib/workbench/order-status";
 import { classifySkippedLine } from "@/lib/workbench/skipped-lines";
+import { UNKNOWN_DEDUCTION_ACK } from "@/lib/workbench/to-pack-copy";
 import { cn } from "@/lib/utils";
 import type { OrderItem, SelectedExternalOrder, UnmappedExternalItem } from "@/types/workbench";
 import { ShoppingCart } from "lucide-react";
@@ -51,12 +52,10 @@ const ELSEWHERE_ACK = "I checked the cart: it only holds what still needs to com
 /** VERBATIM (spec §15.2 "Band"): the cart's one fixed sentence for the same fact. */
 const ELSEWHERE_BAND =
   "Some stock was already taken out for this order. The cart may still list it. Check each item before packing.";
-/**
- * VERBATIM (spec §15.2 "Unknown acknowledgement"): the deduction read failed,
- * or the matcher refused the order. It is the band's sentence too (plan F7:
- * the read-failed string and its Retry are S1R-b's).
- */
-const UNKNOWN_DEDUCTION_ACK = "Couldn't check what was already taken out for this order.";
+// The unknown acknowledgement (spec §15.2, VERBATIM): the deduction read
+// failed, or the matcher refused the order. It is the band's sentence too. F3
+// S1R-b (plan R2-5, FV-1): it lives in the To pack strings now, beside the
+// read-failed sentence and Retry the Order details panel adds (plan F7).
 
 type OrderAcknowledgement = {
   key: "unpaid" | "unknown-status" | "elsewhere" | "unknown";

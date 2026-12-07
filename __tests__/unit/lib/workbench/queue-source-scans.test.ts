@@ -26,6 +26,11 @@
  *      nothing assigns to an `owedUnits` member. Tests and fixtures are not
  *      scanned.
  *
+ * F3 S1R-b (plan R2-14(a), REV 2.1 FV-7): the explain read
+ * (`lib/workbench/explain.ts`), its route, the shared read budget
+ * (`lib/workbench/read-budget.ts`) and `types/workbench-explain.ts` join scan
+ * 1, and the explain core joins scan 2 with its route as the positive control.
+ *
  * Each scan is proved by inline INVERSION fixtures (lessons 23 and 28): a
  * string that SHOULD trip it, and does. They are strings nobody can delete by
  * accident, unlike a file in the tree.
@@ -129,6 +134,12 @@ const READ_ONLY_FILES = [
   "lib/workbench/to-pack-copy.ts",
   "lib/reconciliation/order-deduction-state.ts",
   "types/workbench-queue.ts",
+  // F3 S1R-b (plan R2-14(a), REV 2.1 FV-7): the explain read, its route, the
+  // shared read budget and the explain wire types.
+  "lib/workbench/explain.ts",
+  "lib/workbench/read-budget.ts",
+  "app/api/workbench/explain/route.ts",
+  "types/workbench-explain.ts",
 ];
 
 describe("I4 — the queue core and its route make no Prisma write call (parser scan)", () => {
@@ -233,6 +244,19 @@ describe("R2-1 — the queue core never value-imports the Prisma singleton (pars
 
   it("the route DOES import it, which proves the scan reads real imports in real files", () => {
     const rel = "app/api/workbench/queue/route.ts";
+    expect(singletonValueImports(rel, source(rel))).toEqual(["import"]);
+  });
+
+  // F3 S1R-b (plan R2-14(a)): the explain core rides its injected client too.
+  it("lib/workbench/explain.ts has no value import of @/lib/prisma", () => {
+    const rel = "lib/workbench/explain.ts";
+    const text = source(rel);
+    expect(text.length).toBeGreaterThan(500);
+    expect(singletonValueImports(rel, text)).toEqual([]);
+  });
+
+  it("the explain route DOES import it (the explain core's positive control)", () => {
+    const rel = "app/api/workbench/explain/route.ts";
     expect(singletonValueImports(rel, source(rel))).toEqual(["import"]);
   });
 

@@ -68,7 +68,9 @@
  * race bounds a statement that hangs. Anything that is not an `AppError` inside
  * the budget (a Prisma error, a `RangeError`, the producer's unit-conversion
  * error, the budget itself) becomes 503 `QUEUE_UNAVAILABLE`, never an empty
- * list, and the log line names only its code or error name.
+ * list, and the log line names only its code or error name. F3 S1R-b (plan
+ * R2-6): the mechanism lives in `lib/workbench/read-budget.ts`, shared with the
+ * explain read; the queue's behaviour, messages and log text are unchanged.
  *
  * The producer's own log line for an order the matcher refused fires on every
  * poll; that file is not touched here, and the noise is registered (OC-18).
@@ -91,6 +93,7 @@ import {
   WINDOW_DAYS,
   isEligibleStatus,
 } from '@/lib/workbench/order-status';
+import { READ_BUDGET_MS, checkDeadline, runWithinBudget, transactionOptions } from '@/lib/workbench/read-budget';
 import { queueDefinitions } from '@/lib/workbench/to-pack-copy';
 import type {
   DeductionWord,
@@ -105,11 +108,8 @@ import type {
 // The contract's numbers and words
 // ---------------------------------------------------------------------------
 
-/** The whole read, from entry (G1-18). */
-export const QUEUE_BUDGET_MS = 3000;
-/** One transaction's floor, however little budget is left. */
-const MIN_TRANSACTION_MS = 500;
-const TRANSACTION_MAX_WAIT_MS = 1000;
+/** The whole read, from entry (G1-18): the shared read budget (F3 S1R-b, R2-6). */
+export const QUEUE_BUDGET_MS = READ_BUDGET_MS;
 /** Orders per classification transaction: the producer's own bound. */
 export const QUEUE_CHUNK_SIZE = MAX_MATCH_ORDERS;
 /** The newest this many eligible orders are classified; more is `truncated` (G1-20). */
@@ -190,61 +190,21 @@ export type ReadWorkbenchQueueArgs = {
 // The entry point and its budget
 // ---------------------------------------------------------------------------
 
-/** The budget ran out (between chunks, or a statement hung past it). */
-class QueueBudgetExceeded extends Error {
-  constructor() {
-    super('workbench queue budget exceeded');
-    this.name = 'QueueBudgetExceeded';
-  }
-}
-
-/** A code or name is logged only when it looks like one; anything else is `unknown`. */
-const LOGGABLE_TAG = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
-
-function errorTag(err: unknown): string {
-  if (typeof err === 'object' && err !== null) {
-    const { code, name } = err as { code?: unknown; name?: unknown };
-    if (typeof code === 'string' && LOGGABLE_TAG.test(code)) return code;
-    if (typeof name === 'string' && LOGGABLE_TAG.test(name)) return name;
-  }
-  return 'unknown';
-}
-
-function checkDeadline(deadline: number): void {
-  if (Date.now() > deadline) throw new QueueBudgetExceeded();
-}
-
-function transactionOptions(deadline: number) {
-  return {
-    maxWait: TRANSACTION_MAX_WAIT_MS,
-    timeout: Math.max(MIN_TRANSACTION_MS, deadline - Date.now()),
-    isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
-  };
-}
-
+/**
+ * The budget's race, the deadline checks between chunks and each
+ * transaction's options are `lib/workbench/read-budget.ts`'s (F3 S1R-b, R2-6):
+ * an `AppError` passes through, anything else is logged as
+ * `[workbench-queue] unavailable (<code or name>)` and answered 503
+ * `QUEUE_UNAVAILABLE`.
+ */
 export async function readWorkbenchQueue(
   client: PrismaClient,
   args: ReadWorkbenchQueueArgs,
 ): Promise<QueueListReply | QueueAllReply | QueueOrderReply> {
-  const deadline = Date.now() + QUEUE_BUDGET_MS;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const budget = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new QueueBudgetExceeded()), QUEUE_BUDGET_MS);
+  return runWithinBudget((deadline) => runQueue(client, args, deadline), {
+    logPrefix: '[workbench-queue]',
+    error: () => new AppError('The queue is unavailable right now.', 'QUEUE_UNAVAILABLE', 503),
   });
-  const work = runQueue(client, args, deadline);
-  // The race may settle on the timer first; the work's own rejection then has
-  // nobody left to hear it, and must not surface as an unhandled rejection.
-  work.catch(() => undefined);
-
-  try {
-    return await Promise.race([work, budget]);
-  } catch (err) {
-    if (err instanceof AppError) throw err;
-    console.error(`[workbench-queue] unavailable (${errorTag(err)})`);
-    throw new AppError('The queue is unavailable right now.', 'QUEUE_UNAVAILABLE', 503);
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 function normalizedSearch(search: string | undefined): string {

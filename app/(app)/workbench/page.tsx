@@ -25,6 +25,7 @@ import {
 } from "@/components/workbench/move-batch-dialog";
 import { ToPackList } from "@/components/workbench/to-pack-list";
 import { SESSION_ENDED_SENTENCE } from "@/hooks/use-workbench-queue";
+import { ORDER_NOT_AVAILABLE_SENTENCE } from "@/lib/workbench/to-pack-copy";
 import { noLocationSentence } from "@/lib/locations/no-location-sentence";
 import { UnmappedItemsAlert } from "@/components/workbench/unmapped-items-alert";
 import { FloatingCartButton } from "@/components/workbench/floating-cart-button";
@@ -38,6 +39,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { SearchInput } from "@/components/ui/search-input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { ProductWithQuantity } from "@/types/product";
+import type { SelectedExternalOrder } from "@/types/workbench";
 import { isQueueOrderReply } from "@/types/workbench-queue";
 import { UNKNOWN_DEDUCTION, type OrderDeduction } from "@/lib/reconciliation/order-deduction-state";
 import { RotateCcw, Undo2 } from "lucide-react";
@@ -87,8 +89,9 @@ const ORDER_READ_TIMEOUT_MS = 15_000;
  */
 const MODE_KEY = "workbench.mode";
 
-/** VERBATIM (plan M2-2): a detail read answered 404 — the order has left the caller's scope. */
-const ORDER_NOT_AVAILABLE_SENTENCE = "This order isn't available to you";
+// F3 S1R-b (plan R2-5, FV-1): `ORDER_NOT_AVAILABLE_SENTENCE` (a detail read
+// answered 404: the order has left the caller's scope) lives in the To pack
+// strings now, so the Order details panel reads the same spelling.
 
 /**
  * VERBATIM (F3 S1 FR1, CR1-4): an open would silently replace a cart that is
@@ -144,6 +147,17 @@ function orderFactsFrom(
     return { status: reply.order.internalStatus, nativeStatus: reply.order.nativeStatus, deduction };
   }
   return { deduction };
+}
+
+/**
+ * F3 S1R-b FR3 (FD2-1): the refusal the order's DEDUCTION carries (fully
+ * taken out, or changed since open), read through `orderGates` with the
+ * status set aside (an absent status gates nothing, so only those two can
+ * remain). A cancellation is not the deduction's: a rebuild's detail read
+ * stamps the status afresh, so it neither needs nor gets the rebuild's keep.
+ */
+function deductionRefusal(order: SelectedExternalOrder): string | null {
+  return orderGates({ ...order, status: undefined }).refusal;
 }
 
 export default function WorkbenchPage() {
@@ -865,6 +879,18 @@ export default function WorkbenchPage() {
   // read can only ever make the build carry the unknown deduction: it never
   // makes this answer false, so a 503 or a 429 from the queue never clears a
   // cart. Only the detail read decides.
+  //
+  // F3 S1R-b FR3 (FD2-1; FR2's rule, extended to the rebuild): A REBUILD
+  // NEVER REMOVES A REFUSAL IT CANNOT DISPROVE. When the deduction read gives
+  // the unknown deduction (it failed, or the server could not work it out)
+  // and the order selected NOW is this one and its deduction refuses it
+  // (fully taken out, or changed since open; `deductionRefusal`), the cart is
+  // rebuilt as always but the order keeps its current `deduction` and
+  // `builtFacts` (`selectExternalOrder`'s `keep`): `full` stays full, and
+  // changed-since-open stays changed. A known deduction always builds as
+  // today (a refusal can lift); an unrefused order still takes the unknown
+  // deduction and its acknowledgement; the status is the detail read's, so a
+  // cancellation needs no keep. The open (a new selection) never keeps.
   const refetchExternalOrder = useCallback(
     async ({ quiet = false }: { quiet?: boolean } = {}): Promise<boolean | "stale"> => {
       const orderId = selectedExternalOrder?.id;
@@ -890,7 +916,17 @@ export default function WorkbenchPage() {
         const freshOrder = await res.json();
         if (isStale()) return "stale";
         const stock = stockForBuildRef.current;
-        selectExternalOrder(freshOrder, stock.products, stock.locationId, deductionFrom(deductionReply, orderId));
+        const deduction = deductionFrom(deductionReply, orderId);
+        // FR3 (FD2-1): an unknown answer cannot disprove the deduction's refusal.
+        const current = useWorkbench.getState().selectedExternalOrder;
+        const keep =
+          deduction.state === "unknown" &&
+          current?.id === orderId &&
+          current.deduction !== undefined &&
+          deductionRefusal(current) !== null
+            ? { deduction: current.deduction, builtFacts: current.builtFacts }
+            : undefined;
+        selectExternalOrder(freshOrder, stock.products, stock.locationId, deduction, keep);
         return true;
       } catch (err) {
         if (isStale()) return "stale";
@@ -1191,21 +1227,63 @@ export default function WorkbenchPage() {
    * neither `AbortSignal.timeout` nor `AbortController` it waits on the
    * browser's own clock), so an answer comes, and closing the dialog ends the
    * wait.
+   *
+   * F3 S1R-b (plan R2-2, REV 2.1 FV-2): the Order details panel re-checks the
+   * same way, when it opens and on its Check again (the `ToPackList` prop
+   * `onRecheckOrderFacts`, from both render sites). So the check is
+   * observable: it returns a promise that resolves when its read settles
+   * (whether or not its answer still counts) and never rejects, and the panel
+   * holds Check again while it is in flight. Its side effects are this
+   * check's: a failed read stamps the unknown deduction, a changed one turns
+   * on the changed-since-open refusal.
+   *
+   * F3 S1R-b FR2 (QA-2; the orchestrator's ruling, amending R2-2): A FAILED
+   * RE-CHECK NEVER REMOVES A REFUSAL IT CANNOT DISPROVE. When the read gives
+   * no usable reply for this order (it would stamp the unknown `read-failed`
+   * deduction) and the order selected NOW (the store's, at answer time) is
+   * this one and `orderGates` refuses it (cancelled, fully taken out, or
+   * changed since open), nothing is re-stamped: the order keeps ALL its
+   * current facts. A failed read carries no statuses (`orderFactsFrom`), so
+   * the deduction is the only fact it could have replaced, and the unknown
+   * one would have lifted the refusal and re-enabled Complete. Everything
+   * else is unchanged: a successful read always re-stamps (a refused order
+   * whose facts come back can lift its refusal; a newly changed one gains
+   * it); a failed read on an unrefused order still stamps the unknown
+   * deduction (fail closed); the answer is recorded (`answeredSeq`) either
+   * way, so "Checking #N…" ends; the promise resolves and never rejects.
+   *
+   * F3 S1R-b FR3 (FD2-2): the promise says whether the order WAS checked. It
+   * resolves `true` only when this check's answer was a known deduction for
+   * this order and was stamped onto the selection; `false` otherwise (the
+   * read failed, the server answered unknown, a refusal was kept, a later
+   * check superseded this one, the selection moved, or the page is gone). The
+   * Order details panel shows "Checked at" only after a `true`.
    */
   const [answeredSeq, setAnsweredSeq] = useState<number | null>(null);
   const checkReadSeqRef = useRef(0);
   /** The generation the latest check was issued under (FR2, FD1-2). */
   const checkIssuedSeqRef = useRef<number | null>(null);
   const recheckOrderFacts = useCallback(
-    (orderId: string) => {
+    (orderId: string): Promise<boolean> => {
       const seq = useWorkbench.getState().selectionSeq;
       const mine = ++checkReadSeqRef.current;
       checkIssuedSeqRef.current = seq;
       setAnsweredSeq(null);
-      void readOrderDeduction(orderId).then((reply) => {
-        if (!pageAliveRef.current || mine !== checkReadSeqRef.current) return;
-        restampOrderFacts(seq, orderId, orderFactsFrom(reply, orderId));
+      return readOrderDeduction(orderId).then((reply) => {
+        if (!pageAliveRef.current || mine !== checkReadSeqRef.current) return false;
+        // FR2 (QA-2): a check that cannot disprove a refusal never removes it.
+        // A failed read and an answer the server could not work out both give
+        // the unknown deduction; on a refused order (cancelled, fully taken
+        // out, or changed since open) they keep its facts as they are. A known
+        // answer always re-stamps, so a refusal can still lift or appear.
+        const facts = orderFactsFrom(reply, orderId);
+        const current = useWorkbench.getState().selectedExternalOrder;
+        const keepRefusal =
+          facts.deduction.state === "unknown" && current?.id === orderId && orderGates(current).refusal !== null;
+        const stamped = !keepRefusal && restampOrderFacts(seq, orderId, facts);
         setAnsweredSeq(seq);
+        // FR3 (FD2-2): checked only by a known answer that was stamped.
+        return stamped && facts.deduction.state !== "unknown";
       });
     },
     [restampOrderFacts]
@@ -1230,7 +1308,7 @@ export default function WorkbenchPage() {
     // The store's generation now, not this render's: the open's own check was
     // issued under it in the click that opened the dialog.
     if (checkIssuedSeqRef.current === useWorkbench.getState().selectionSeq) return;
-    recheckOrderFacts(checkOrderId);
+    void recheckOrderFacts(checkOrderId);
   }, [checkOrderId, selectionSeq, recheckOrderFacts]);
 
   /**
@@ -1287,7 +1365,7 @@ export default function WorkbenchPage() {
     }
     setShowCompleteDialog(true);
     // FR1 (B1): a store order's facts are re-read as its dialog opens.
-    if (selectedExternalOrder) recheckOrderFacts(selectedExternalOrder.id);
+    if (selectedExternalOrder) void recheckOrderFacts(selectedExternalOrder.id);
   };
 
   const handleClearOrder = () => {
@@ -1388,6 +1466,7 @@ export default function WorkbenchPage() {
                         opening={openingLive ? opening : null}
                         openError={openError}
                         onRetryOpen={retryOpen}
+                        onRecheckOrderFacts={recheckOrderFacts}
                         noLocation={selectedLocationId === null}
                         locationList={locationList}
                         stockLoading={!stockArrived && !stockFailed}
@@ -1649,6 +1728,7 @@ export default function WorkbenchPage() {
                         opening={openingLive ? opening : null}
                         openError={openError}
                         onRetryOpen={retryOpen}
+                        onRecheckOrderFacts={recheckOrderFacts}
                         noLocation={selectedLocationId === null}
                         locationList={locationList}
                         stockLoading={!stockArrived && !stockFailed}
