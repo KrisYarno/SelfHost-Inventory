@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Dialog,
   DialogContent,
@@ -135,6 +135,7 @@ export function ProductMapDialog({
   const [showVariationStep, setShowVariationStep] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const { token: csrfToken, isLoading: csrfLoading } = useCSRF();
+  const queryClient = useQueryClient();
 
   // Proactive mode: when no externalProduct is passed, the user first picks
   // an external (WC) product, then maps it to an internal product.
@@ -214,9 +215,12 @@ export function ProductMapDialog({
   }, [effectiveExternal, selectedVariation]);
 
   // -----------------------------------------------------------------------
-  // P1-12: Load existing mappings for this integration so we can grey out
-  // internal products that are already linked. Prevents users from clicking
-  // "Map" on an already-mapped product and getting a confusing server error.
+  // Load existing mappings for this integration so internal products that are
+  // already linked here show a "Mapped" badge and are dimmed. They stay
+  // selectable: the server allows several links per internal product (its
+  // unique key is integration + external product + variant) and never refused
+  // a second one, so a store product renamed to a NEW variation id maps to the
+  // same internal product (prod fixes 2026-12-07, F-3′; P1-12 disabled them).
   // -----------------------------------------------------------------------
   const { data: existingMappings } = useQuery({
     queryKey: ["product-map-existing", integrationId],
@@ -444,6 +448,10 @@ export function ProductMapDialog({
         }
 
         const productLink = await response.json();
+        // The new link makes its internal product "Mapped" on this store: the
+        // cached mapped-product list is stale, so the badges re-read on the next
+        // open instead of waiting out its 60s staleTime (FR1, PF-CR-5).
+        queryClient.invalidateQueries({ queryKey: ["product-map-existing", integrationId] });
         toast.success("Product mapped successfully");
         onOpenChange(false);
         onMapped?.(productLink);
@@ -456,7 +464,7 @@ export function ProductMapDialog({
         setMappingProductId(null);
       }
     },
-    [resolvedExternal, csrfToken, integrationId, onOpenChange, onMapped]
+    [resolvedExternal, csrfToken, integrationId, queryClient, onOpenChange, onMapped]
   );
 
   // -----------------------------------------------------------------------
@@ -723,16 +731,26 @@ export function ProductMapDialog({
 
                   {!suggestionsLoading && (
                     <div className="space-y-1.5">
-                      {/* Quick Map for single SKU match — hide if already mapped */}
-                      {singleSkuMatch && !mappedProductIds.has(singleSkuMatch.id) && (
+                      {/* Quick Map for single SKU match — an already-mapped
+                          product shows here too, badged and dimmed (F-3′) */}
+                      {singleSkuMatch && (
                         <div className="rounded-lg border-2 border-primary/40 bg-primary/5 p-3">
                           <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 min-w-0 flex-1">
+                            <div
+                              className={`flex items-center gap-2 min-w-0 flex-1 ${
+                                mappedProductIds.has(singleSkuMatch.id) ? "opacity-60" : ""
+                              }`}
+                            >
                               <Zap className="h-4 w-4 text-primary shrink-0" />
                               <div className="min-w-0">
-                                <p className="text-sm font-medium truncate">
-                                  {singleSkuMatch.name}
-                                </p>
+                                <div className="flex items-center gap-1.5">
+                                  <p className="text-sm font-medium truncate">
+                                    {singleSkuMatch.name}
+                                  </p>
+                                  {mappedProductIds.has(singleSkuMatch.id) && (
+                                    <MappedBadge />
+                                  )}
+                                </div>
                                 <p className="text-xs text-muted-foreground">
                                   {singleSkuMatch.totalQuantity ??
                                     singleSkuMatch.currentQuantity}{" "}
@@ -759,14 +777,7 @@ export function ProductMapDialog({
 
                       {/* Other suggestions */}
                       {suggestions
-                        .filter(
-                          (s) =>
-                            !(
-                              singleSkuMatch &&
-                              !mappedProductIds.has(singleSkuMatch.id) &&
-                              s.id === singleSkuMatch.id
-                            )
-                        )
+                        .filter((s) => s.id !== singleSkuMatch?.id)
                         .map((product) => (
                           <ProductRow
                             key={product.id}
@@ -886,26 +897,20 @@ function ProductRow({
 }) {
   const quantity = product.totalQuantity ?? product.currentQuantity;
 
+  // An already-mapped product is dimmed (its text only) and badged, but its
+  // button stays enabled and reads "Map This" like every row (F-3′, Kris K-2).
   return (
-    <div
-      className={`flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background px-3 py-2 transition-colors hover:bg-muted/30 ${
-        isAlreadyMapped ? "opacity-60" : ""
-      }`}
-    >
-      <div className="flex items-center gap-2 min-w-0 flex-1">
+    <div className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background px-3 py-2 transition-colors hover:bg-muted/30">
+      <div
+        className={`flex items-center gap-2 min-w-0 flex-1 ${
+          isAlreadyMapped ? "opacity-60" : ""
+        }`}
+      >
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
             <p className="text-sm font-medium truncate">{product.name}</p>
             {badge}
-            {isAlreadyMapped && (
-              <Badge
-                variant="secondary"
-                className="text-[10px] px-1.5 py-0 shrink-0"
-              >
-                <Link2 className="h-2.5 w-2.5 mr-0.5" />
-                Mapped
-              </Badge>
-            )}
+            {isAlreadyMapped && <MappedBadge />}
           </div>
           <p className="text-xs text-muted-foreground">{quantity} units</p>
         </div>
@@ -914,7 +919,7 @@ function ProductRow({
         variant="outline"
         size="sm"
         onClick={onMap}
-        disabled={disabled || isAlreadyMapped}
+        disabled={disabled}
         className="shrink-0"
         title={
           isAlreadyMapped ? "This product is already mapped" : undefined
@@ -922,12 +927,20 @@ function ProductRow({
       >
         {isMapping ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin" />
-        ) : isAlreadyMapped ? (
-          "Already Mapped"
         ) : (
           "Map This"
         )}
       </Button>
     </div>
+  );
+}
+
+/** The "already linked on this integration" badge (a row and the Quick Map card). */
+function MappedBadge() {
+  return (
+    <Badge variant="secondary" className="text-[10px] px-1.5 py-0 shrink-0">
+      <Link2 className="h-2.5 w-2.5 mr-0.5" />
+      Mapped
+    </Badge>
   );
 }
