@@ -229,9 +229,11 @@ Module._load = function (request, parent, isMain) {
 };
 `
     );
-    // No DATABASE_URL reaches the child: the stub is the only client it can build.
-    const env = { ...process.env };
-    delete env.DATABASE_URL;
+    // The child's DATABASE_URL is an UNROUTABLE one, set rather than deleted: an
+    // unset variable lets a client loader fall back to the repo `.env`, so if the
+    // script ever builds its client some other way than through the stub, it
+    // fails to connect instead of reaching a real database (FR1, PF-CR-3).
+    const env = { ...process.env, DATABASE_URL: "mysql://x:x@127.0.0.1:1/none" };
     return spawnSync(process.execPath, ["--require", preload, SCRIPT_PATH], {
       encoding: "utf8",
       env,

@@ -118,9 +118,13 @@ export const DELETE = apiHandler(async (
   await requireCSRF(request);
 
   // The guard's read, the membership clean-up, the delete and the R-D11 snapshot
-  // all run in ONE tx (F-2′): a membership added between a read outside the tx
-  // and the delete would otherwise surface as a 500 instead of an honest 409.
-  // salesFacts cascade via the DB.
+  // all run in ONE tx (F-2′). Reading the guard inside the tx NARROWS the race
+  // with a concurrent membership add; it does not close it. Under REPEATABLE READ
+  // (InnoDB's default) the count reads the tx's snapshot, so a membership
+  // committed after it is not counted, yet it still makes `company.delete` fail
+  // on the user_companies FK (P2003): that surfaces as a 500, fail-closed, with
+  // the whole tx (clean-up + delete + audit) rolled back. salesFacts cascade via
+  // the DB.
   const outcome = await prisma.$transaction(async (tx) => {
     const company = await tx.company.findUnique({
       where: { id: params.id },

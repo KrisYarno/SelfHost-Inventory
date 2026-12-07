@@ -17,11 +17,15 @@
  *   - the POST carries the external product AND variant ids;
  *   - a 409 (the same store product + variant already mapped) keeps today's message.
  *
+ * FR1 (PF-CR-5): a successful map invalidates `["product-map-existing",
+ * integrationId]`, so the product it just linked shows "Mapped" on the next open
+ * instead of after the list's 60s staleTime. A refused map invalidates nothing.
+ *
  * The real dialog renders; `fetch` is mocked.
  */
 
 import * as React from "react";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
@@ -51,6 +55,8 @@ type ProductsBySearch = Record<string, Array<{ id: number; name: string; current
 
 let productsBySearch: ProductsBySearch = {};
 let postStatus = 201;
+/** The internal products linked on this store, as the mapped-product read answers. */
+let mappedIds: number[] = [];
 
 function mockFetch() {
   global.fetch = jest.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
@@ -59,13 +65,16 @@ function mockFetch() {
       ({ ok: status < 400, status, json: async () => body }) as unknown as Response;
 
     if (init?.method === "POST" && /\/api\/products\/\d+\/links$/.test(href)) {
-      return postStatus === 201
-        ? json({ id: "link_new" }, 201)
-        : json({ error: "A mapping already exists" }, postStatus);
+      if (postStatus !== 201) return json({ error: "A mapping already exists" }, postStatus);
+      // The server now holds the new link: the next mapped-product read includes it.
+      mappedIds.push(Number(/\/api\/products\/(\d+)\/links$/.exec(href)![1]));
+      return json({ id: "link_new" }, 201);
     }
     if (href.startsWith("/api/admin/product-mappings")) {
       // BAC 2ML already has a link on this store (the OLD variation 12936).
-      return json({ mappings: [{ id: "link_old", internalProductId: BAC.id }] });
+      return json({
+        mappings: mappedIds.map((internalProductId, i) => ({ id: `link_${i}`, internalProductId })),
+      });
     }
     if (href.startsWith("/api/products?")) {
       const search = new URL(href, "http://x").searchParams.get("search") ?? "";
@@ -117,6 +126,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   productsBySearch = {};
   postStatus = 201;
+  mappedIds = [BAC.id];
   mockFetch();
 });
 
@@ -233,5 +243,92 @@ describe("an already-mapped internal product stays selectable (F-3′)", () => {
     ).toBeInTheDocument();
     expect(mappingPosts()).toHaveLength(1);
     expect(onMapped).not.toHaveBeenCalled();
+  });
+});
+
+describe("a successful map refreshes the Mapped badges (FR1, PF-CR-5)", () => {
+  const mappingReads = () =>
+    calls().filter(([u]) => String(u).startsWith("/api/admin/product-mappings")).length;
+
+  /**
+   * The dialog as its callers hold it: `onOpenChange` really closes it, and the
+   * caller can open it again on the SAME query cache (the app's one client).
+   */
+  function renderHosted() {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    let setOpen: (open: boolean) => void = () => {};
+    function Host() {
+      const [open, set] = React.useState(true);
+      setOpen = set;
+      return (
+        <QueryClientProvider client={qc}>
+          <ProductMapDialog
+            open={open}
+            onOpenChange={set}
+            integrationId={INTEGRATION}
+            externalProduct={RENAMED as never}
+          />
+        </QueryClientProvider>
+      );
+    }
+    render(<Host />);
+    return { qc, reopen: () => act(() => setOpen(true)) };
+  }
+
+  it('success invalidates ["product-map-existing", integrationId]', async () => {
+    productsBySearch = { Reconstitution: [BAC, OTHER] };
+    const user = userEvent.setup();
+    const { qc } = renderHosted();
+    await existingMappingsLoaded();
+    const invalidate = jest.spyOn(qc, "invalidateQueries");
+
+    const otherRow = rowOf(await screen.findByText(OTHER.name));
+    await user.click(within(otherRow).getByRole("button", { name: "Map This" }));
+
+    await waitFor(() => expect(mappingPosts()).toHaveLength(1));
+    await waitFor(() =>
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["product-map-existing", INTEGRATION] }),
+    );
+  });
+
+  it('the product just mapped shows "Mapped" on the next open (the 60s-fresh list is read again)', async () => {
+    productsBySearch = { Reconstitution: [BAC, OTHER] };
+    const user = userEvent.setup();
+    const { reopen } = renderHosted();
+    await existingMappingsLoaded();
+
+    const otherRow = rowOf(await screen.findByText(OTHER.name));
+    expect(within(otherRow).queryByText("Mapped")).toBeNull();
+    await user.click(within(otherRow).getByRole("button", { name: "Map This" }));
+    await waitFor(() => expect(mappingPosts()).toHaveLength(1));
+    // The dialog closed itself on success.
+    await waitFor(() => expect(screen.queryByText(OTHER.name)).toBeNull());
+
+    await reopen();
+
+    const again = rowOf(await screen.findByText(OTHER.name));
+    expect(await within(again).findByText("Mapped")).toBeInTheDocument();
+    expect(mappingReads()).toBeGreaterThanOrEqual(2);
+  });
+
+  it("a refused map (409) invalidates nothing", async () => {
+    productsBySearch = { Reconstitution: [BAC, OTHER] };
+    postStatus = 409;
+    const user = userEvent.setup();
+    const { qc } = renderHosted();
+    await existingMappingsLoaded();
+    const invalidate = jest.spyOn(qc, "invalidateQueries");
+
+    const otherRow = rowOf(await screen.findByText(OTHER.name));
+    await user.click(within(otherRow).getByRole("button", { name: "Map This" }));
+
+    expect(
+      await screen.findByText(
+        "This external product is already mapped. Remove the existing mapping first.",
+      ),
+    ).toBeInTheDocument();
+    expect(invalidate).not.toHaveBeenCalled();
   });
 });

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Dialog,
   DialogContent,
@@ -135,6 +135,7 @@ export function ProductMapDialog({
   const [showVariationStep, setShowVariationStep] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const { token: csrfToken, isLoading: csrfLoading } = useCSRF();
+  const queryClient = useQueryClient();
 
   // Proactive mode: when no externalProduct is passed, the user first picks
   // an external (WC) product, then maps it to an internal product.
@@ -447,6 +448,10 @@ export function ProductMapDialog({
         }
 
         const productLink = await response.json();
+        // The new link makes its internal product "Mapped" on this store: the
+        // cached mapped-product list is stale, so the badges re-read on the next
+        // open instead of waiting out its 60s staleTime (FR1, PF-CR-5).
+        queryClient.invalidateQueries({ queryKey: ["product-map-existing", integrationId] });
         toast.success("Product mapped successfully");
         onOpenChange(false);
         onMapped?.(productLink);
@@ -459,7 +464,7 @@ export function ProductMapDialog({
         setMappingProductId(null);
       }
     },
-    [resolvedExternal, csrfToken, integrationId, onOpenChange, onMapped]
+    [resolvedExternal, csrfToken, integrationId, queryClient, onOpenChange, onMapped]
   );
 
   // -----------------------------------------------------------------------
