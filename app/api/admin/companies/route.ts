@@ -23,7 +23,10 @@ export const GET = apiHandler(async (_request: NextRequest) => {
       updatedAt: true,
       _count: {
         select: {
-          users: true,
+          // Active users only: the same filter as the DELETE guard in
+          // ./[id]/route.ts, so the Users column matches what blocks a delete
+          // (a soft-deleted user's membership never does; F-2′).
+          users: { where: { user: { deletedAt: null } } },
           integrations: true,
         },
       },

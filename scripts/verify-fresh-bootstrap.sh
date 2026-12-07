@@ -102,4 +102,34 @@ assert_eq "RECON idx order items (isMapped,orderId)" "SELECT $SIG FROM informati
 assert_eq "P1 fk_price_source_link" "SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA='fresh' AND TABLE_NAME='products' AND CONSTRAINT_NAME='fk_price_source_link' AND COLUMN_NAME='priceSourceLinkId' AND REFERENCED_TABLE_NAME='product_links' AND REFERENCED_COLUMN_NAME='id';" "1"
 assert_eq "P1 users.email unique" "SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA='fresh' AND TABLE_NAME='users' AND CONSTRAINT_NAME='email' AND CONSTRAINT_TYPE='UNIQUE';" "1"
 
+# Prod fixes 2026-12-07 (F-1'/F-5(b)): the multi-tenant bootstrap the compose `migrate` step runs
+# on EVERY deploy (after the chain) creates the Default Company only on an EMPTY companies table and
+# never writes a membership. Run it against this throwaway DB the way compose does; its one marker
+# line must match exactly. The old script re-created a deleted Default Company and re-added every
+# user (soft-deleted ones included) on each deploy.
+bootstrap_run() {
+  local label="$1" want="$2" out got
+  out=$(DATABASE_URL="mysql://root:proof@${IP}:3306/fresh" node scripts/migrate-to-multitenant.js 2>&1) \
+    || { echo "FRESH BOOTSTRAP: FAIL [$label] the bootstrap exited nonzero: $out" >&2; exit 1; }
+  got=$(printf '%s\n' "$out" | grep '^\[multitenant-bootstrap\]' || true)
+  [ "$got" = "$want" ] || { echo "FRESH BOOTSTRAP: FAIL [$label] want=$want got=$got" >&2; exit 1; }
+}
+bootstrap_run "BOOT 1st run on the empty DB creates the default" "[multitenant-bootstrap] v2 companies=1 created=1 memberships_written=0"
+bootstrap_run "BOOT 2nd run converges" "[multitenant-bootstrap] v2 companies=1 created=0 memberships_written=0"
+assert_eq "BOOT one company, the default" "SELECT CONCAT(COUNT(*),'|',COALESCE(MIN(slug),''),'|',COALESCE(MIN(name),'')) FROM companies;" "1|default|Default Company"
+assert_eq "BOOT no memberships after two runs" "SELECT COUNT(*) FROM user_companies;" "0"
+# A non-default company and a user with NO membership (location 1 first: users.defaultLocationId
+# defaults to 1 behind fk_user_default_location; compose seeds it only AFTER this script).
+q "INSERT INTO locations (id, name) VALUES (1, 'Main') ON DUPLICATE KEY UPDATE id = id;
+   INSERT INTO companies (id, name, slug, updatedAt) VALUES ('boot-proof-co', 'Proof Co', 'proof-co', NOW(3));
+   INSERT INTO users (username, email, isApproved) VALUES ('boot-proof', 'boot-proof@example.test', 1);" >/dev/null
+bootstrap_run "BOOT memberless user + a non-default company: nothing written" "[multitenant-bootstrap] v2 companies=2 created=0 memberships_written=0"
+assert_eq "BOOT still two companies" "SELECT COUNT(*) FROM companies;" "2"
+assert_eq "BOOT the memberless user stays memberless" "SELECT COUNT(*) FROM user_companies;" "0"
+# The non-reappearance proof: an admin deletes Default Company; the next deploy's run leaves it gone.
+q "DELETE FROM companies WHERE slug = 'default';" >/dev/null
+bootstrap_run "BOOT a deleted default is not re-created" "[multitenant-bootstrap] v2 companies=1 created=0 memberships_written=0"
+assert_eq "BOOT no default company after the run" "SELECT COUNT(*) FROM companies WHERE slug = 'default';" "0"
+assert_eq "BOOT still no memberships" "SELECT COUNT(*) FROM user_companies;" "0"
+
 echo "FRESH BOOTSTRAP: PASS"
