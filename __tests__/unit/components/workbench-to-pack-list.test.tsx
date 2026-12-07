@@ -377,6 +377,16 @@ describe("M3-3 (G1-9, OC-3) — the list scrolls inside a bounded region", () =>
     Array.from(root.querySelectorAll("*")).filter((el) =>
       el.getAttribute("class")?.split(/\s+/).some((c) => /(^|:)overflow(-y)?-(auto|scroll)$/.test(c)),
     );
+  // CR-5: in the flex column only the region may shrink. Any other direct child
+  // of the list root with `min-h-0` or an overflow class (which drops its
+  // automatic minimum height to 0) could be squeezed below its content: the
+  // header, search or Find any order would then clip instead of staying whole.
+  const shrinkableSiblingsOfRegion = (root: Element) =>
+    Array.from(root.children).filter(
+      (el) =>
+        el !== region() &&
+        el.getAttribute("class")?.split(/\s+/).some((c) => /(^|:)(min-h-0|overflow(-[xy])?-(auto|scroll|hidden|clip))$/.test(c)),
+    );
 
   it("phone 55dvh; the desktop panel fills the free space (no cap, a 12rem floor); the header, search and Find any order sit above it", () => {
     renderList();
@@ -385,6 +395,8 @@ describe("M3-3 (G1-9, OC-3) — the list scrolls inside a bounded region", () =>
     const listRoot = region().parentElement as HTMLElement;
     expect(listRoot).toHaveClass("space-y-2", "md:flex", "md:min-h-0", "md:flex-col");
     expect(scrollersUnder(listRoot)).toEqual([region()]);
+    expect(listRoot.children.length).toBeGreaterThan(1);
+    expect(shrinkableSiblingsOfRegion(listRoot)).toEqual([]);
     expect(region()).toContainElement(orderRow());
     for (const above of [
       screen.getByPlaceholderText("Search order number"),
@@ -432,6 +444,7 @@ describe("M3-3 (G1-9, OC-3) — the list scrolls inside a bounded region", () =>
     expect(screen.getByRole("button", { name: "Retry loading stock" })).toBeInTheDocument();
     const listRoot = region().parentElement as HTMLElement;
     expect(scrollersUnder(listRoot)).toEqual([region()]);
+    expect(shrinkableSiblingsOfRegion(listRoot)).toEqual([]);
     for (const row of ["8001", "8002", "7001"]) expect(region()).toContainElement(orderRow(row));
   });
 });

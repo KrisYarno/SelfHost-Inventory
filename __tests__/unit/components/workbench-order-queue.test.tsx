@@ -105,6 +105,21 @@ describe("F3 PANEL-1 (Kris P-1) — the Order Queue starts collapsed when nothin
     expectExpanded();
   });
 
+  it("CR-5: text typed in the queue's input survives collapsing and reopening (the content unmounts; its state does not)", async () => {
+    const user = userEvent.setup();
+    render(<OrderQueue />);
+    await user.click(header());
+    await user.type(queueInput() as HTMLElement, "C-300");
+
+    await user.click(header());
+    expectCollapsed();
+    await user.click(header());
+    expectExpanded();
+    expect(queueInput()).toHaveValue("C-300");
+    expect(screen.getByRole("button", { name: /Add/ })).toBeEnabled();
+    expect(useWorkbench.getState().orderQueue).toEqual([]);
+  });
+
   it("the belt: it opens by itself when a reference is queued from outside (empty to non-empty)", () => {
     render(<OrderQueue />);
     expectCollapsed();
