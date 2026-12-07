@@ -13,7 +13,11 @@
  *   - integration credential rotations record as post-redaction "[REDACTED]",
  *   - INTEGRATION_SYNC_CONFIG_CHANGE vs INTEGRATION_UPDATE branch rule,
  *   - companies DELETE 409 guard names each nonzero count,
- *   - salesFacts are NEVER deleteMany'd (they cascade via the DB — P-B5/P-B6).
+ *   - salesFacts are NEVER deleteMany'd (they cascade via the DB — P-B5/P-B6),
+ *   - prod fixes 2026-12-07 F-2′: the DELETE guard counts ACTIVE users only, read
+ *     INSIDE the tx; the soft-deleted users' memberships are removed (exact
+ *     where-clause) BEFORE company.delete and recorded under
+ *     details.cascade.removedDeletedUserMemberships; the GET counts match.
  */
 import { NextRequest } from "next/server";
 
@@ -61,9 +65,10 @@ jest.mock("@/lib/prisma", () => {
       create: jest.fn(),
       update: jest.fn(),
       delete: jest.fn(),
+      findUnique: jest.fn(),
       findUniqueOrThrow: jest.fn(),
     },
-    userCompany: { create: jest.fn() },
+    userCompany: { create: jest.fn(), findMany: jest.fn(), deleteMany: jest.fn() },
     integration: {
       create: jest.fn(),
       update: jest.fn(),
@@ -77,7 +82,7 @@ jest.mock("@/lib/prisma", () => {
     auditLog: { create: jest.fn() },
   };
   const db = {
-    company: { findUnique: jest.fn() },
+    company: { findUnique: jest.fn(), findMany: jest.fn() },
     integration: { findUnique: jest.fn() },
     __tx: tx,
     $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
@@ -85,8 +90,12 @@ jest.mock("@/lib/prisma", () => {
   return { __esModule: true, default: db };
 });
 
-import { POST as companyPOST } from "@/app/api/admin/companies/route";
-import { PUT as companyPUT, DELETE as companyDELETE } from "@/app/api/admin/companies/[id]/route";
+import { GET as companiesGET, POST as companyPOST } from "@/app/api/admin/companies/route";
+import {
+  GET as companyGET,
+  PUT as companyPUT,
+  DELETE as companyDELETE,
+} from "@/app/api/admin/companies/[id]/route";
 import { POST as integrationPOST } from "@/app/api/admin/integrations/route";
 import { PUT as integrationPUT, DELETE as integrationDELETE } from "@/app/api/admin/integrations/[id]/route";
 import { requireAdmin } from "@/lib/api-utils";
@@ -222,6 +231,23 @@ describe("PUT companies/[id] — COMPANY_UPDATE", () => {
 // DELETE /api/admin/companies/[id] — COMPANY_DELETE (guard names each count)
 // ---------------------------------------------------------------------------
 describe("DELETE companies/[id] — 409 guard matrix + COMPANY_DELETE", () => {
+  // F-2′: ONLY active users' memberships count, and the count is read inside the tx.
+  const FILTERED_COUNT = {
+    _count: {
+      select: {
+        users: { where: { user: { deletedAt: null } } },
+        integrations: true,
+        orders: true,
+      },
+    },
+  };
+  // F-2′: the clean-up removes EXACTLY the soft-deleted users' memberships of THIS
+  // company. A wider where (no soft-deleted filter) would strip active users.
+  const DELETED_USER_MEMBERSHIPS = {
+    companyId: "co-1",
+    user: { deletedAt: { not: null } },
+  };
+
   function companyWith(counts: { users: number; integrations: number; orders: number }) {
     return {
       id: "co-1",
@@ -233,62 +259,84 @@ describe("DELETE companies/[id] — 409 guard matrix + COMPANY_DELETE", () => {
     };
   }
 
-  it("404 on missing company", async () => {
-    db.company.findUnique.mockResolvedValue(null);
-    const resp = await companyDELETE(
+  async function del() {
+    return companyDELETE(
       mkReq("http://t/api/admin/companies/co-1", "DELETE"),
       { params: { id: "co-1" } } as any
     );
-    expect(resp.status).toBe(404);
+  }
+
+  /** A guard refusal writes nothing: no clean-up, no delete, no event. */
+  function expectNoWrites() {
+    expect(tx.userCompany.deleteMany).not.toHaveBeenCalled();
+    expect(tx.company.delete).not.toHaveBeenCalled();
     expect(tx.auditLog.create).not.toHaveBeenCalled();
+  }
+
+  it("404 on missing company", async () => {
+    tx.company.findUnique.mockResolvedValue(null);
+    const resp = await del();
+    expect(resp.status).toBe(404);
+    expect((await resp.json()).error).toBe("Company not found");
+    expectNoWrites();
   });
 
-  it("users alone blocks (409, message names users)", async () => {
-    db.company.findUnique.mockResolvedValue(companyWith({ users: 3, integrations: 0, orders: 0 }));
-    const resp = await companyDELETE(
-      mkReq("http://t/api/admin/companies/co-1", "DELETE"),
-      { params: { id: "co-1" } } as any
-    );
+  it("the guard reads the active-users-only count INSIDE the tx (never outside it)", async () => {
+    tx.company.findUnique.mockResolvedValue(companyWith({ users: 1, integrations: 0, orders: 0 }));
+    await del();
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
+    expect(tx.company.findUnique).toHaveBeenCalledTimes(1);
+    expect(tx.company.findUnique).toHaveBeenCalledWith({
+      where: { id: "co-1" },
+      include: FILTERED_COUNT,
+    });
+    // The pre-F-2′ read outside the tx is gone.
+    expect(db.company.findUnique).not.toHaveBeenCalled();
+  });
+
+  it("an ACTIVE member blocks (409, message names users) and nothing is removed", async () => {
+    tx.company.findUnique.mockResolvedValue(companyWith({ users: 3, integrations: 0, orders: 0 }));
+    const resp = await del();
     expect(resp.status).toBe(409);
     const body = await resp.json();
     expect(body.error).toMatch(/user/i);
-    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(body.error).toBe(
+      'Company "Acme" cannot be deleted: it still has 3 users. Reassign or delete those first before deleting the company.'
+    );
+    expectNoWrites();
+    expect(tx.userCompany.findMany).not.toHaveBeenCalled();
   });
 
   it("integrations alone blocks (409, message names integrations)", async () => {
-    db.company.findUnique.mockResolvedValue(companyWith({ users: 0, integrations: 2, orders: 0 }));
-    const resp = await companyDELETE(
-      mkReq("http://t/api/admin/companies/co-1", "DELETE"),
-      { params: { id: "co-1" } } as any
-    );
+    tx.company.findUnique.mockResolvedValue(companyWith({ users: 0, integrations: 2, orders: 0 }));
+    const resp = await del();
     expect(resp.status).toBe(409);
     const body = await resp.json();
     expect(body.error).toMatch(/integration/i);
+    expectNoWrites();
   });
 
   it("orders alone blocks (409, message names orders)", async () => {
-    db.company.findUnique.mockResolvedValue(companyWith({ users: 0, integrations: 0, orders: 5 }));
-    const resp = await companyDELETE(
-      mkReq("http://t/api/admin/companies/co-1", "DELETE"),
-      { params: { id: "co-1" } } as any
-    );
+    tx.company.findUnique.mockResolvedValue(companyWith({ users: 0, integrations: 0, orders: 5 }));
+    const resp = await del();
     expect(resp.status).toBe(409);
     const body = await resp.json();
     expect(body.error).toMatch(/order/i);
+    expectNoWrites();
   });
 
   it("all zero -> deletes + records COMPANY_DELETE (snapshot, same tx, NO salesFacts deleteMany)", async () => {
-    db.company.findUnique.mockResolvedValue(companyWith({ users: 0, integrations: 0, orders: 0 }));
+    tx.company.findUnique.mockResolvedValue(companyWith({ users: 0, integrations: 0, orders: 0 }));
+    tx.userCompany.findMany.mockResolvedValue([]);
+    tx.userCompany.deleteMany.mockResolvedValue({ count: 0 });
     tx.company.delete.mockResolvedValue({});
 
-    const resp = await companyDELETE(
-      mkReq("http://t/api/admin/companies/co-1", "DELETE"),
-      { params: { id: "co-1" } } as any
-    );
+    const resp = await del();
 
     expect(resp.status).toBe(200);
     expect(db.$transaction).toHaveBeenCalledTimes(1);
     expect(tx.company.delete).toHaveBeenCalledTimes(1);
+    expect(tx.company.delete).toHaveBeenCalledWith({ where: { id: "co-1" } });
     expect(tx.auditLog.create).toHaveBeenCalledTimes(1);
     // salesFacts cascade via the DB — the guard requires zero integrations, so
     // there is nothing to deleteMany (P-B5/P-B6 rev.).
@@ -303,6 +351,101 @@ describe("DELETE companies/[id] — 409 guard matrix + COMPANY_DELETE", () => {
     expect(row.details.snapshot.slug).toBe("acme");
     // _count must NOT leak into the snapshot (it is not a row field).
     expect(row.details.snapshot._count).toBeUndefined();
+    // F-2′: the cascade key is ALWAYS present, zero included.
+    expect(row.details.cascade).toEqual({
+      removedDeletedUserMemberships: { count: 0, userIds: [] },
+    });
+  });
+
+  it("soft-deleted members only -> their memberships are removed (exact where) BEFORE the delete, and recorded", async () => {
+    // The guard saw 0 ACTIVE users; three soft-deleted users still hold memberships.
+    tx.company.findUnique.mockResolvedValue(companyWith({ users: 0, integrations: 0, orders: 0 }));
+    tx.userCompany.findMany.mockResolvedValue([{ userId: 4 }, { userId: 9 }, { userId: 11 }]);
+    tx.userCompany.deleteMany.mockResolvedValue({ count: 3 });
+    tx.company.delete.mockResolvedValue({});
+
+    const resp = await del();
+
+    expect(resp.status).toBe(200);
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
+
+    // The ids are read with the SAME soft-deleted filter, then exactly those go.
+    expect(tx.userCompany.findMany).toHaveBeenCalledTimes(1);
+    expect(tx.userCompany.findMany).toHaveBeenCalledWith({
+      where: DELETED_USER_MEMBERSHIPS,
+      select: { userId: true },
+      orderBy: { userId: "asc" },
+    });
+    expect(tx.userCompany.deleteMany).toHaveBeenCalledTimes(1);
+    expect(tx.userCompany.deleteMany).toHaveBeenCalledWith({ where: DELETED_USER_MEMBERSHIPS });
+
+    // Order: guard read -> ids read -> deleteMany -> company.delete -> audit.
+    const guardRead = tx.company.findUnique.mock.invocationCallOrder[0];
+    const idsRead = tx.userCompany.findMany.mock.invocationCallOrder[0];
+    const cleanUp = tx.userCompany.deleteMany.mock.invocationCallOrder[0];
+    const companyDelete = tx.company.delete.mock.invocationCallOrder[0];
+    const audit = tx.auditLog.create.mock.invocationCallOrder[0];
+    expect(guardRead).toBeLessThan(idsRead);
+    expect(idsRead).toBeLessThan(cleanUp);
+    expect(cleanUp).toBeLessThan(companyDelete);
+    expect(companyDelete).toBeLessThan(audit);
+
+    const [row] = auditRows();
+    expect(row.actionType).toBe("COMPANY_DELETE");
+    expect(row.details.snapshot.name).toBe("Acme");
+    expect(row.details.cascade).toEqual({
+      removedDeletedUserMemberships: { count: 3, userIds: [4, 9, 11] },
+    });
+  });
+
+  it("a failing clean-up aborts before the company delete (no delete, no event)", async () => {
+    tx.company.findUnique.mockResolvedValue(companyWith({ users: 0, integrations: 0, orders: 0 }));
+    tx.userCompany.findMany.mockResolvedValue([{ userId: 4 }]);
+    tx.userCompany.deleteMany.mockRejectedValueOnce(new Error("fk"));
+
+    const resp = await del();
+
+    expect(resp.status).toBe(500);
+    expect(tx.company.delete).not.toHaveBeenCalled();
+    expect(tx.auditLog.create).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// GET /api/admin/companies + GET /api/admin/companies/[id] — the Users count is
+// active-only, the same filter the DELETE guard uses (F-2′).
+// ---------------------------------------------------------------------------
+describe("GET companies — Users count is active users only (F-2′)", () => {
+  const ACTIVE_ONLY = { where: { user: { deletedAt: null } } };
+
+  it("the list counts users with the active-only filter", async () => {
+    db.company.findMany.mockResolvedValue([]);
+    const resp = await companiesGET(mkReq("http://t/api/admin/companies", "GET"));
+    expect(resp.status).toBe(200);
+    expect(db.company.findMany).toHaveBeenCalledTimes(1);
+    const arg = db.company.findMany.mock.calls[0][0];
+    expect(arg.select._count).toEqual({
+      select: { users: ACTIVE_ONLY, integrations: true },
+    });
+  });
+
+  it("the single company counts users with the active-only filter", async () => {
+    db.company.findUnique.mockResolvedValue({
+      id: "co-1",
+      name: "Acme",
+      slug: "acme",
+      _count: { users: 2, integrations: 0, orders: 0 },
+    });
+    const resp = await companyGET(mkReq("http://t/api/admin/companies/co-1", "GET"), {
+      params: { id: "co-1" },
+    } as any);
+    expect(resp.status).toBe(200);
+    expect(db.company.findUnique).toHaveBeenCalledWith({
+      where: { id: "co-1" },
+      include: {
+        _count: { select: { users: ACTIVE_ONLY, integrations: true, orders: true } },
+      },
+    });
   });
 });
 

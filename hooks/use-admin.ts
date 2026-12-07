@@ -1,6 +1,6 @@
 "use client";
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useCSRF, withCSRFHeaders } from "@/hooks/use-csrf";
 import { getJSON, type ApiError } from "@/hooks/get-json";
 import { invalidateInventoryCaches } from "@/hooks/use-inventory-mutations";
@@ -334,6 +334,19 @@ export function useAdminUsers({ filter, search, page }: UserListFilters) {
   });
 }
 
+/**
+ * A user change that moves a membership or (soft-)deletes a user also moves the
+ * Companies page's Users column, which counts ACTIVE members only, so the shared
+ * company list re-reads too (prod fixes 2026-12-07 FR1, PF-OC-1). The users
+ * read is the one returned, so `mutateAsync` still settles after it, as before.
+ * Approving does neither (it flips `isApproved` only), so the approve hooks keep
+ * invalidating the users alone.
+ */
+function invalidateUsersAndCompanies(queryClient: QueryClient) {
+  queryClient.invalidateQueries({ queryKey: ["admin", "companies"] });
+  return queryClient.invalidateQueries({ queryKey: ["admin", "users"] });
+}
+
 export function useApproveUser() {
   const queryClient = useQueryClient();
   const { token: csrfToken } = useCSRF();
@@ -350,7 +363,7 @@ export function useRejectUser() {
   return useMutation({
     mutationFn: ({ userId, reason }: { userId: number; reason?: string }) =>
       mutateJSON(`/api/admin/users/${userId}/reject`, "DELETE", { reason }, csrfToken),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["admin", "users"] }),
+    onSuccess: () => invalidateUsersAndCompanies(queryClient),
   });
 }
 
@@ -360,7 +373,7 @@ export function useDeleteUser() {
   return useMutation({
     mutationFn: (userId: number) =>
       mutateJSON(`/api/admin/users/${userId}`, "DELETE", undefined, csrfToken),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["admin", "users"] }),
+    onSuccess: () => invalidateUsersAndCompanies(queryClient),
   });
 }
 
@@ -390,7 +403,7 @@ export function useBulkRejectUsers() {
         { userIds },
         csrfToken,
       ),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["admin", "users"] }),
+    onSuccess: () => invalidateUsersAndCompanies(queryClient),
   });
 }
 
@@ -405,7 +418,7 @@ export function useBulkDeleteUsers() {
         { userIds },
         csrfToken,
       ),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["admin", "users"] }),
+    onSuccess: () => invalidateUsersAndCompanies(queryClient),
   });
 }
 
@@ -429,7 +442,7 @@ export function useUpdateUser() {
   return useMutation({
     mutationFn: ({ id, data }: UpdateUserInput) =>
       mutateJSON(`/api/admin/users/${id}`, "PATCH", data, csrfToken),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["admin", "users"] }),
+    onSuccess: () => invalidateUsersAndCompanies(queryClient),
   });
 }
 
