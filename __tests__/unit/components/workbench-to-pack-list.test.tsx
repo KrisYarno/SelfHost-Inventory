@@ -368,9 +368,23 @@ describe("M3-3 (G1-10) — the selected order's banner REPLACES the list", () =>
 });
 
 describe("M3-3 (G1-9, OC-3) — the list scrolls inside a bounded region", () => {
-  it("phone 55dvh, the desktop panel 40vh; the header, search and Find any order sit above it", () => {
+  // F3 PANEL-1 (plan REV 1.1): on the desktop panel the region is no longer
+  // capped at 40vh. The list root is a flex column in the panel's height chain
+  // and the region is its only child that shrinks, so it fills the free space
+  // and scrolls, down to a 12rem floor (G1-1); it is the list's only scroller.
+  // jsdom has no layout: these pin the structure the browser measures.
+  const scrollersUnder = (root: Element) =>
+    Array.from(root.querySelectorAll("*")).filter((el) =>
+      el.getAttribute("class")?.split(/\s+/).some((c) => /(^|:)overflow(-y)?-(auto|scroll)$/.test(c)),
+    );
+
+  it("phone 55dvh; the desktop panel fills the free space (no cap, a 12rem floor); the header, search and Find any order sit above it", () => {
     renderList();
-    expect(region()).toHaveClass("max-h-[55dvh]", "md:max-h-[40vh]", "overflow-y-auto");
+    expect(region()).toHaveClass("max-h-[55dvh]", "overflow-y-auto", "md:max-h-none", "md:min-h-48");
+    expect(region()).not.toHaveClass("md:max-h-[40vh]");
+    const listRoot = region().parentElement as HTMLElement;
+    expect(listRoot).toHaveClass("space-y-2", "md:flex", "md:min-h-0", "md:flex-col");
+    expect(scrollersUnder(listRoot)).toEqual([region()]);
     expect(region()).toContainElement(orderRow());
     for (const above of [
       screen.getByPlaceholderText("Search order number"),
@@ -380,6 +394,45 @@ describe("M3-3 (G1-9, OC-3) — the list scrolls inside a bounded region", () =>
       expect(region()).not.toContainElement(above);
       expect(above.compareDocumentPosition(region()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     }
+  });
+
+  it("PANEL-1: with every fold open, the stock-failed line and the truncated line showing, the region is still the list's only scroller", async () => {
+    const user = userEvent.setup();
+    queues["to-pack"] = listState({
+      data: makeQueueListReply({
+        orders: [
+          ROW_9001,
+          makeQueueRow({
+            id: "p-1",
+            orderNumber: "8001",
+            bucket: "partly",
+            deduction: makeQueueDeduction({ state: "partly", reasons: ["owed"], orderedUnits: 3, takenUnits: 1 }),
+          }),
+          makeQueueRow({
+            id: "u-1",
+            orderNumber: "8002",
+            bucket: "unknown",
+            deduction: makeQueueDeduction({ state: "unknown", reasons: ["match-error"], orderedUnits: 3, takenUnits: null, elsewhereUnits: null }),
+          }),
+        ],
+        counts: { toPack: 1, partly: 1, older: 1, unknown: 1 },
+        truncated: true,
+      }),
+    });
+    queues.older = listState({
+      data: makeQueueListReply({ orders: [makeQueueRow({ id: "o-1", orderNumber: "7001", bucket: "to-pack" })] }),
+    });
+    renderList({ stockFailed: true });
+    for (const name of ["Couldn't check (1)", "Partly done (1)", "Older than a week (1)"]) {
+      await user.click(screen.getByRole("button", { name }));
+    }
+    expect(orderRow("8001")).toBeInTheDocument();
+    expect(orderRow("8002")).toBeInTheDocument();
+    expect(orderRow("7001")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry loading stock" })).toBeInTheDocument();
+    const listRoot = region().parentElement as HTMLElement;
+    expect(scrollersUnder(listRoot)).toEqual([region()]);
+    for (const row of ["8001", "8002", "7001"]) expect(region()).toContainElement(orderRow(row));
   });
 });
 

@@ -791,7 +791,7 @@ export function ToPackList({
       : showingLine(reply.companyFilter, sentChoice, companyChoice.list, notSent);
 
   return (
-    <div className="space-y-2">
+    <div className="space-y-2 md:flex md:min-h-0 md:flex-col">
       {/* The header, the search and Find any order sit above the list and never scroll.
           F3 S1R-a2 (FV-9): the row wraps; with the Companies button beside Find
           any order, the text keeps a 12rem basis so at 390 px the two buttons
@@ -867,11 +867,18 @@ export function ToPackList({
         </p>
       )}
 
-      {/* G1-9, OC-3: the list scrolls inside its own bounded region (the
-          phone: 55% of the viewport; the desktop panel: 40%), so it never
-          takes the whole panel. FR1 (PANEL-5): what keeps Clear and Complete
-          on screen is the page's Order Panel layout, not this cap. */}
-      <div data-testid="to-pack-region" className="max-h-[55dvh] space-y-1 overflow-y-auto md:max-h-[40vh]">
+      {/* G1-9, OC-3: the list scrolls inside its own region, the only part
+          of this view that scrolls. The phone: capped at 55% of the viewport.
+          The desktop panel (F3 PANEL-1): no cap; this view is a flex column
+          in the panel's height chain and the region is its only child that
+          shrinks, so it fills the free space and scrolls while everything
+          above it keeps its height, down to a floor of 12rem (about three
+          rows; below it the panel's top block scrolls). What keeps Clear and
+          Complete on screen is the page's Order Panel layout (FR1, PANEL-5). */}
+      <div
+        data-testid="to-pack-region"
+        className="max-h-[55dvh] space-y-1 overflow-y-auto md:max-h-none md:min-h-48"
+      >
         {orphanError && <OpenErrorLine error={orphanError} onRetry={onRetryOpen} />}
         {content}
       </div>
