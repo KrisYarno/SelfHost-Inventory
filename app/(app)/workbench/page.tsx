@@ -172,6 +172,14 @@ const isHandAdded = (item: OrderItem): boolean => !item.fulfillmentItemId;
 const CART_REBUILT_SENTENCE = "The cart was rebuilt from the order.";
 const removedFromCart = (names: readonly string[]) => `Removed from the cart: ${names.join(", ")}.`;
 
+/**
+ * The product rows' order. The products hook keys its read by it
+ * (`["inventory-products", locationId, sortBy, sortOrder]`, the exact key its
+ * own `refetch` reads), so the undo rebuild reads the rows that refetch
+ * brought from the SAME key (Undo fulfilment FR3-7 (b)).
+ */
+const PRODUCTS_SORT = { sortBy: "baseNameNumeric", sortOrder: "asc" } as const;
+
 export default function WorkbenchPage() {
   const [selectedProduct, setSelectedProduct] = useState<ProductWithQuantity | null>(null);
   const [showCompleteDialog, setShowCompleteDialog] = useState(false);
@@ -245,8 +253,7 @@ export default function WorkbenchPage() {
     refetch: refetchProducts,
   } = useInventoryProducts({
     locationId: selectedLocationId,
-    sortBy: "baseNameNumeric",
-    sortOrder: "asc",
+    ...PRODUCTS_SORT,
   });
   const products = useMemo(() => productsData ?? [], [productsData]);
   /**
@@ -1025,8 +1032,18 @@ export default function WorkbenchPage() {
   const rebuildInFlightRef = useRef<{ target: number | null; seq: number } | null>(null);
   const [rebuildSeq, setRebuildSeq] = useState<number | null>(null);
   const rebuildLive = rebuildSeq !== null && rebuildSeq === selectionSeq;
+  /**
+   * Undo fulfilment FR3-7 (a) (UF-UCR-7): the undo's rebuild holds the cart
+   * the same way, through `orderUpdating`, scoped to the selection it began
+   * under exactly as `rebuildSeq` is (the build itself, or any other
+   * selection change, ends it). Its own state, not `rebuildSeq`: the
+   * flip-back below reads a live `rebuildSeq` with nothing pending as a
+   * location rebuild to cancel, and would make the undo's read stale.
+   */
+  const [undoRebuildSeq, setUndoRebuildSeq] = useState<number | null>(null);
+  const undoRebuildLive = undoRebuildSeq !== null && undoRebuildSeq === selectionSeq;
   // F3 S1 (plan M2-2): an open in flight holds the cart and Complete as well.
-  const orderUpdating = rebuildPending || rebuildLive || openingLive;
+  const orderUpdating = rebuildPending || rebuildLive || openingLive || undoRebuildLive;
   const locationName = selectedLocation?.name ?? "the selected location";
   /**
    * Facelift FR1-3 (GR-2 = OCR-6): with no location there is nothing to update
@@ -1330,10 +1347,20 @@ export default function WorkbenchPage() {
    * order in the cart, so the cart must never be left holding the fulfilled
    * facts the undo just reversed. Handed to `ToPackList` (both render sites)
    * as `onUndoFulfilmentDone`, and on to the panel's dialog.
+   *   0. FR3-7 (a) (UF-UCR-7): THE CART IS HELD from the first step until
+   *      the rebuild answers (`undoRebuildSeq`, through `orderUpdating`: the
+   *      cart is read-only, nothing can be added and Complete waits), so no
+   *      hand edit lands mid-rebuild and the names below stay the cart's.
    *   1. The names of the lines added by hand, captured first: the rebuild
    *      replaces the cart, and the toast says which went.
    *   2. `refetchProducts()`, AWAITED, so the build reads the stock after
    *      the undo (a product the fulfilment emptied has its units back).
+   *      FR3-7 (b) (UF-UCR-8, UF-UOC-13): its answer is READ. No fresh rows
+   *      (the read failed): NO rebuild, the order's facts are re-checked
+   *      instead, and no toast. Fresh rows: they are put in
+   *      `stockForBuildRef` (with the location they were read for) BEFORE
+   *      the order read goes out, so the build uses them whether or not the
+   *      page has rendered them yet.
    *   3. `refetchExternalOrder({ quiet: true })`, whose answer decides:
    *      `true` toasts the rebuild (naming the lines that went); `false` (the
    *      order read failed, the cart untouched) re-checks the order's facts,
@@ -1354,10 +1381,37 @@ export default function WorkbenchPage() {
     const stillSelected = () =>
       pageAliveRef.current && useWorkbench.getState().selectedExternalOrder?.id === orderId && !openInFlightNow();
     if (!stillSelected()) return;
+    // FR3-7 (a): hold the cart for the rebuild's duration (this selection only).
+    const heldAt = useWorkbench.getState().selectionSeq;
+    setUndoRebuildSeq(heldAt);
+    const release = () => {
+      if (pageAliveRef.current) setUndoRebuildSeq((held) => (held === heldAt ? null : held));
+    };
     const removed = useWorkbench.getState().orderItems.filter(isHandAdded).map((item) => item.product.name);
-    await refetchProducts();
-    if (!stillSelected()) return;
+    // The rows this refetch brings are this render's location's (its key).
+    const rowsLocation = selectedLocationId;
+    const freshRows = await refetchProducts();
+    if (!stillSelected()) {
+      release();
+      return;
+    }
+    // FR3-7 (b): the rows that read brought, from its own key; none when it failed.
+    const rows = freshRows
+      ? queryClient.getQueryData<ProductWithQuantity[]>([
+          "inventory-products",
+          rowsLocation,
+          PRODUCTS_SORT.sortBy,
+          PRODUCTS_SORT.sortOrder,
+        ])
+      : undefined;
+    if (rows === undefined) {
+      release();
+      await recheckOrderFacts(orderId);
+      return;
+    }
+    stockForBuildRef.current = { products: rows, locationId: rowsLocation };
     const result = await refetchExternalOrder({ quiet: true });
+    release();
     if (result === "stale" || !stillSelected()) return;
     if (result) {
       toast.info(removed.length > 0 ? `${CART_REBUILT_SENTENCE} ${removedFromCart(removed)}` : CART_REBUILT_SENTENCE);

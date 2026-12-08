@@ -1116,26 +1116,30 @@ describe("[M3, U-7] Undo fulfilment… in the Order details footer", () => {
   /** Renders the panel with the host's rebuild (or without it: `done: null`), opens it, and (by default) waits for the read. */
   async function openUndoPanel(
     selected: SelectedExternalOrder = order(),
-    { done = jest.fn(async (_orderId: string) => undefined) as Done | null, settle = true }: { done?: Done | null; settle?: boolean } = {}
+    {
+      done = jest.fn(async (_orderId: string) => undefined) as Done | null,
+      settle = true,
+      recheck = resolvedRecheck(),
+    }: { done?: Done | null; settle?: boolean; recheck?: Recheck } = {}
   ) {
     const user = userEvent.setup();
-    render(
+    const view = render(
       <QueryClientProvider client={client}>
         <OrderDetails
           order={selected}
-          onRecheckOrderFacts={resolvedRecheck()}
+          onRecheckOrderFacts={recheck}
           {...(done ? { onUndoFulfilmentDone: done } : {})}
         />
       </QueryClientProvider>
     );
     await user.click(screen.getByRole("button", { name: "Details" }));
     if (settle) await waitFor(() => expect(screen.queryByTestId("order-details-loading")).toBeNull());
-    return { user, done };
+    return { user, done, recheck, view };
   }
 
   /** Opens the panel over a fulfil movement, then the dialog, and waits for the undo read. */
-  async function openUndoDialog(done?: Done) {
-    const opened = await openUndoPanel(order(), done ? { done } : {});
+  async function openUndoDialog(done?: Done, recheck?: Recheck) {
+    const opened = await openUndoPanel(order(), { ...(done ? { done } : {}), ...(recheck ? { recheck } : {}) });
     await opened.user.click(undoButton()!);
     await waitFor(() => expect(within(undoDialog()).queryByTestId("undo-fulfilment-loading")).toBeNull());
     return opened;
@@ -1285,13 +1289,23 @@ describe("[M3, U-7] Undo fulfilment… in the Order details footer", () => {
       ["a ledger mismatch (409)", refused(409, { error: "changed", code: "UNDO_LEDGER_MISMATCH" })],
       ["a cancelled order (400)", refused(400, { error: "cancelled", code: "ORDER_CANCELLED" })],
       ["a 500 (couldn't tell)", refused(500, {})],
-      ["a 429", refused(429, {})],
     ])("an undo that is not done never rebuilds: %s", async (_label, answer) => {
       const done: Done = jest.fn(async (_orderId: string) => undefined);
       postAnswer = answer;
       await openUndoDialog(done);
       fireEvent.click(within(undoDialog()).getByRole("button", { name: "Put back 3 units" }));
       await waitFor(() => expect(screen.getByTestId("undo-fulfilment-result")).toBeInTheDocument());
+      expect(posts()).toHaveLength(1);
+      expect(done).not.toHaveBeenCalled();
+    });
+
+    it("an undo that is not done never rebuilds: a 429 (no result is latched: FR3-3; it is said above the rows)", async () => {
+      const done: Done = jest.fn(async (_orderId: string) => undefined);
+      postAnswer = refused(429, {});
+      await openUndoDialog(done);
+      fireEvent.click(within(undoDialog()).getByRole("button", { name: "Put back 3 units" }));
+      expect(await within(undoDialog()).findByText("Too many requests. Wait a moment and try again.")).toBeInTheDocument();
+      expect(screen.queryByTestId("undo-fulfilment-result")).toBeNull();
       expect(posts()).toHaveLength(1);
       expect(done).not.toHaveBeenCalled();
     });
@@ -1320,6 +1334,116 @@ describe("[M3, U-7] Undo fulfilment… in the Order details footer", () => {
       await waitFor(() => expect(screen.queryByTestId("order-details-loading")).toBeNull());
       expect(footer().textContent).toContain(UNDO_BUTTON);
       expect(screen.getByTestId("undo-fulfilment-result")).toHaveTextContent("Put back 3 units.");
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // FR3-8 (UF-UCR-9): the host hears more than `done`. An `unknown` outcome
+  // or a ledger-mismatch refusal re-checks the order (the page's
+  // `recheckOrderFacts`, through the panel's own re-check) while it is still
+  // the selected one; a `done` goes the rebuild's way only.
+  // -------------------------------------------------------------------------
+  describe("[FR3-8] onSettled: what re-checks the order", () => {
+    beforeEach(() => {
+      act(() => {
+        useWorkbench.setState({ selectedExternalOrder: order() });
+      });
+    });
+    afterEach(() => {
+      act(() => {
+        useWorkbench.setState({ selectedExternalOrder: null });
+      });
+    });
+
+    /** Opens the dialog, confirms, waits for the result; the re-check's calls since the panel opened. */
+    async function settleWith(answer: Answer) {
+      const recheck = resolvedRecheck();
+      const done: Done = jest.fn(async (_orderId: string) => undefined);
+      postAnswer = answer;
+      await openUndoDialog(done, recheck);
+      // Opening the panel re-checked once (R2-2).
+      expect(recheck).toHaveBeenCalledTimes(1);
+      fireEvent.click(within(undoDialog()).getByRole("button", { name: "Put back 3 units" }));
+      await waitFor(() => expect(screen.getByTestId("undo-fulfilment-result")).toBeInTheDocument());
+      await act(async () => {});
+      return { recheck, done };
+    }
+
+    it("unknown (a 500): the order is re-checked, once, by its id; nothing rebuilt", async () => {
+      const { recheck, done } = await settleWith(refused(500, {}));
+      expect(recheck).toHaveBeenCalledTimes(2);
+      expect(recheck).toHaveBeenLastCalledWith("ord-1");
+      expect(done).not.toHaveBeenCalled();
+    });
+
+    it("a ledger mismatch (409 UNDO_LEDGER_MISMATCH): the order is re-checked, once, by its id", async () => {
+      const { recheck, done } = await settleWith(refused(409, { error: "changed", code: "UNDO_LEDGER_MISMATCH" }));
+      expect(recheck).toHaveBeenCalledTimes(2);
+      expect(recheck).toHaveBeenLastCalledWith("ord-1");
+      expect(done).not.toHaveBeenCalled();
+    });
+
+    it("done: the rebuild's path only — no re-check", async () => {
+      const { recheck, done } = await settleWith(ok(RESTORED_ALL));
+      expect(done).toHaveBeenCalledTimes(1);
+      expect(recheck).toHaveBeenCalledTimes(1);
+    });
+
+    it.each<[string, Answer]>([
+      ["another refusal (400 ORDER_CANCELLED)", refused(400, { error: "cancelled", code: "ORDER_CANCELLED" })],
+      ["a session that ended (401)", refused(401, {})],
+    ])("%s: no re-check", async (_label, answer) => {
+      const { recheck } = await settleWith(answer);
+      expect(recheck).toHaveBeenCalledTimes(1);
+    });
+
+    it("unknown, but the order is no longer the selected one: no re-check", async () => {
+      const recheck = resolvedRecheck();
+      postAnswer = refused(500, {});
+      await openUndoDialog(undefined, recheck);
+      act(() => {
+        useWorkbench.setState({ selectedExternalOrder: order({ id: "ord-2" }) });
+      });
+      fireEvent.click(within(undoDialog()).getByRole("button", { name: "Put back 3 units" }));
+      await waitFor(() => expect(screen.getByTestId("undo-fulfilment-result")).toBeInTheDocument());
+      await act(async () => {});
+      expect(recheck).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // FR3-10 (UF-UOC-4): when the dialog closes, focus goes back to its opener
+  // (the footer's "Undo fulfilment…"), or to the panel when the opener is gone.
+  // -------------------------------------------------------------------------
+  describe("[FR3-10] focus returns to the opener", () => {
+    const closeUndo = (name: "Cancel" | "Close") =>
+      fireEvent.click(within(within(undoDialog()).getByTestId("undo-fulfilment-footer")).getByRole("button", { name }));
+
+    it("closing the dialog puts focus back on the panel's Undo fulfilment…", async () => {
+      await openUndoDialog();
+      const opener = within(footer()).getByRole("button", { name: UNDO_BUTTON, hidden: true });
+      expect(opener).not.toHaveFocus();
+      closeUndo("Cancel");
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: /^Undo fulfilment/ })).toBeNull());
+      await waitFor(() => expect(opener).toHaveFocus());
+    });
+
+    it("when the opener is gone (a rebuild reloads the list it sits under), focus goes to the panel", async () => {
+      const done: Done = jest.fn(async (_orderId: string) => {
+        act(() => {
+          useWorkbench.setState((s) => ({ selectionSeq: s.selectionSeq + 1 }));
+        });
+      });
+      const next = held(ok(makeExplainReply({ orderId: "ord-1", movements: [FULFIL] })));
+      await openUndoDialog(done);
+      answers = [next.answer];
+      fireEvent.click(within(undoDialog()).getByRole("button", { name: "Put back 3 units" }));
+      await waitFor(() => expect(done).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(footer().textContent).not.toContain(UNDO_BUTTON));
+      closeUndo("Close");
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: /^Undo fulfilment/ })).toBeNull());
+      await waitFor(() => expect(screen.getByRole("dialog")).toHaveFocus());
+      next.release();
     });
   });
 });

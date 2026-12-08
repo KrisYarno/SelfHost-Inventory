@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Dialog,
   DialogContent,
@@ -46,9 +46,27 @@ import type { UndoFulfilmentReply, UndoLine, UndoRefusalReason } from "@/types/u
  * total count a bundle row as its bundles x the sum of its components'
  * `perBundle`. A row's OWN text keeps its own count (bundles for a bundle).
  *
- * THE RESULT REPLACES THE CONFIRM AREA, and the read is asked again after
- * every outcome, so the rows above it are the order as it now stands. Another
- * undo is a new open.
+ * THE RESULT IS ALL THAT SHOWS ONCE THERE IS ONE (FR3, UF-UOC-2 + UF-UCR-6):
+ * the rows, the refusals, the manual-leg line and the two confirm-time
+ * sentences go, so nothing on screen speaks of an undo still to come, and no
+ * sentence prints twice (a cancelled or session-ended result is said once,
+ * whatever the re-read says). The read is still asked again after every
+ * outcome (U-4: the caches and the title), and the footer's button reads
+ * Close. Another undo is a new open. A 429 is NOT a result: it says so above
+ * the rows, Confirm stays, and nothing is re-read.
+ *
+ * THE ROWS (FR3, UF-UCR-1): a row's edits (ticked, quantity) survive every
+ * re-read that leaves its line unchanged, the same `itemId` with the same
+ * `maxUnits` and `locationId`. A changed line starts again from its default;
+ * a line the re-read no longer lists drops.
+ *
+ * ACCESSIBILITY (FR3, UF-UOC-3..UF-UOC-7): a polite status region is mounted
+ * from the first render and the result is written into it; focus moves to
+ * Close once there is a result; the host's `onCloseAutoFocus` returns focus to
+ * its opener. Each row's checkbox is named "{line} — {location}" and its input
+ * QTY_LABEL, neither with a live number in it; the input selects its text on
+ * focus. Below `sm` a row's text stands on its own line above its controls,
+ * and the footer stays pinned to the bottom of the scroll body.
  *
  * MOUNTED PER OPEN: closed, it renders nothing and runs no hook, so every open
  * reads afresh (the read keeps no cache, `gcTime: 0`) and starts from the
@@ -110,11 +128,31 @@ const TOO_LARGE = "This order is too large to undo here. Adjust its stock by han
 const ORDER_NOT_AVAILABLE = "That order isn't available.";
 const UNKNOWN_OUTCOME = "Couldn't tell whether it went through. Check the order before trying again.";
 
+/** A row checkbox's accessible name, from the row's approved parts: no live number in it (FR3, UF-UOC-5). */
+const checkboxName = (lineName: string, locationName: string) => `${lineName} — ${locationName}`;
+
+// ---------------------------------------------------------------------------
+// FR3's NEW copy: NOT YET APPROVED by Kris. Each is one named constant, so it
+// changes in one place at his check.
+// ---------------------------------------------------------------------------
+
+/** Confirm's label while the POST is in flight (FR3-2, UF-UOC-1). */
+export const BUSY_LABEL = "Putting back…"; // PENDING KRIS (FR3)
+/** The footer's button once there is a result, in place of Cancel (FR3-3, UF-UOC-2). */
+export const CLOSE = "Close"; // PENDING KRIS (FR3)
+/** The Orders deep link's read failed with no answer to stand behind (FR3-4, UF-UCR-2). */
+export const DEEP_LINK_LOAD_FAILED = "Couldn't load that order. Try again."; // PENDING KRIS (FR3)
+/** A row's quantity input's accessible name (FR3-11, UF-UOC-5). */
+export const QTY_LABEL = (line: string) => `Units of ${line} to put back`; // PENDING KRIS (FR3)
+
 // ---------------------------------------------------------------------------
 
 export type UndoFulfilmentHost = "orders" | "workbench";
 
 export type UndoFulfilmentDone = Extract<UndoSubmitOutcome, { kind: "done" }>;
+
+/** Every outcome that settles the dialog: all but `rate-limited`, which is not a result (FR3-3). */
+export type UndoFulfilmentSettled = Exclude<UndoSubmitOutcome, { kind: "rate-limited" }>;
 
 export interface UndoFulfilmentDialogProps {
   orderId: string;
@@ -124,10 +162,47 @@ export interface UndoFulfilmentDialogProps {
   host: UndoFulfilmentHost;
   /** Called after a `done` outcome (M3 rebuilds the cart from it). */
   onDone?: (outcome: UndoFulfilmentDone) => void;
+  /**
+   * Called after EVERY outcome but `rate-limited`, `done` included, after
+   * `onDone` (FR3-8, UF-UCR-9): the workbench re-checks the order on an
+   * `unknown` or a ledger-mismatch refusal.
+   */
+  onSettled?: (outcome: UndoFulfilmentSettled) => void;
+  /**
+   * The host's focus return when the dialog closes (FR3-10, UF-UOC-4): it
+   * opens from a button, not a Radix trigger, so without this focus has
+   * nowhere to go back to.
+   */
+  onCloseAutoFocus?: (event: Event) => void;
 }
 
-/** A row's tick and its quantity AS TYPED; absent means the read's default. */
-type RowState = { ticked: boolean; raw: string };
+/**
+ * A row's tick and its quantity AS TYPED, with the line they were made on
+ * (FR3-1): they hold only while the read's line keeps that `maxUnits` and
+ * `locationId`. Absent means the read's default.
+ */
+type RowState = { ticked: boolean; raw: string; maxUnits: number; locationId: number };
+
+/** The read's default for a line: ticked, at its full `maxUnits` (K-3). */
+const defaultRow = (line: UndoLine): RowState => ({
+  ticked: true,
+  raw: String(line.maxUnits),
+  maxUnits: line.maxUnits,
+  locationId: line.locationId,
+});
+
+/** The edits a re-read keeps: only those whose line it lists unchanged (FR3-1, UF-UCR-1). */
+const sameLine = (row: RowState | undefined, line: UndoLine): row is RowState =>
+  row !== undefined && row.maxUnits === line.maxUnits && row.locationId === line.locationId;
+
+function keptRows(rows: Readonly<Record<string, RowState>>, reply: UndoFulfilmentReply): Record<string, RowState> {
+  const kept: Record<string, RowState> = {};
+  for (const line of reply.lines) {
+    const row = rows[line.itemId];
+    if (sameLine(row, line)) kept[line.itemId] = row;
+  }
+  return kept;
+}
 
 /** What one ticked row sent, kept for reading the result. */
 type SentRow = {
@@ -166,8 +241,8 @@ function parseQuantity(raw: string, max: number): number | null {
   return Math.min(max, Math.max(1, Math.trunc(n)));
 }
 
-/** The result's sentences, in order (the "Outcomes" table). */
-function resultSentences(outcome: UndoSubmitOutcome, sent: readonly SentRow[]): string[] {
+/** The result's sentences, in order (the "Outcomes" table). A 429 is not a result (FR3-3). */
+function resultSentences(outcome: UndoFulfilmentSettled, sent: readonly SentRow[]): string[] {
   switch (outcome.kind) {
     case "done": {
       const factorByKey = new Map(sent.map((row) => [restoredKey(row.itemId, row.locationId), row.factor]));
@@ -201,8 +276,6 @@ function resultSentences(outcome: UndoSubmitOutcome, sent: readonly SentRow[]): 
           // A refusal this client has no sentence for: it claims nothing.
           return [UNKNOWN_OUTCOME];
       }
-    case "rate-limited":
-      return [TOO_MANY_REQUESTS];
     case "session-ended":
       return [SESSION_ENDED_SENTENCE];
     case "unknown":
@@ -210,43 +283,55 @@ function resultSentences(outcome: UndoSubmitOutcome, sent: readonly SentRow[]): 
   }
 }
 
-/** True when the result is a restoring 200 from a server that did not check the ledger (UF-OCR-8). */
-function storeSentenceReplaced(result: { outcome: UndoSubmitOutcome } | null): boolean {
-  if (result === null || result.outcome.kind !== "done" || result.outcome.ledgerChecked) return false;
-  return Object.values(result.outcome.restoredByKey).some((quantity) => quantity > 0);
-}
-
 export function UndoFulfilmentDialog(props: UndoFulfilmentDialogProps) {
   if (!props.open) return null;
   return <OpenUndoFulfilmentDialog {...props} />;
 }
 
-function OpenUndoFulfilmentDialog({ orderId, open, onOpenChange, host, onDone }: UndoFulfilmentDialogProps) {
+function OpenUndoFulfilmentDialog({
+  orderId,
+  open,
+  onOpenChange,
+  host,
+  onDone,
+  onSettled,
+  onCloseAutoFocus,
+}: UndoFulfilmentDialogProps) {
   const read = useUndoFulfilmentRead(orderId, open);
   const { submit, busy, guardOpenChange, ready } = useUndoFulfilmentSubmit(orderId);
-  const idPrefix = useId();
 
   const reply = read.state === "ok" ? read.reply : null;
 
-  // The rows start again from the read's defaults whenever a new reply lands
-  // (the stored-previous-value pattern). `lastReply` also keeps the title's
-  // order number while a later read is loading or failed.
+  // A new reply keeps the edits of every line it leaves unchanged and drops
+  // the rest (FR3-1; the stored-previous-value pattern). `lastReply` also
+  // keeps the title's order number while a later read is loading or failed.
   const [lastReply, setLastReply] = useState<UndoFulfilmentReply | null>(null);
   const [rows, setRows] = useState<Record<string, RowState>>({});
   if (reply !== null && reply !== lastReply) {
     setLastReply(reply);
-    setRows({});
+    setRows(keptRows(rows, reply));
   }
 
-  const [result, setResult] = useState<{ outcome: UndoSubmitOutcome; sent: SentRow[] } | null>(null);
+  const [result, setResult] = useState<{ outcome: UndoFulfilmentSettled; sent: SentRow[] } | null>(null);
+  // FR3-3 (UF-UCR-6): a 429 is said above the rows and latches nothing.
+  const [rateLimited, setRateLimited] = useState(false);
+
+  // FR3-10 (UF-UOC-3): once there is a result, focus goes to Close.
+  const closeRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (result !== null) closeRef.current?.focus();
+  }, [result]);
 
   const lines = reply !== null && !reply.cancelled ? reply.lines : [];
-  const rowOf = (line: UndoLine): RowState => rows[line.itemId] ?? { ticked: true, raw: String(line.maxUnits) };
-  const setRow = (line: UndoLine, next: Partial<RowState>) =>
-    setRows((current) => ({
-      ...current,
-      [line.itemId]: { ...(current[line.itemId] ?? { ticked: true, raw: String(line.maxUnits) }), ...next },
-    }));
+  const rowOf = (line: UndoLine): RowState => {
+    const row = rows[line.itemId];
+    return sameLine(row, line) ? row : defaultRow(line);
+  };
+  const setRow = (line: UndoLine, next: Partial<Pick<RowState, "ticked" | "raw">>) =>
+    setRows((current) => {
+      const row = current[line.itemId];
+      return { ...current, [line.itemId]: { ...(sameLine(row, line) ? row : defaultRow(line)), ...next } };
+    });
 
   let units = 0;
   let tickedCount = 0;
@@ -289,9 +374,16 @@ function OpenUndoFulfilmentDialog({ orderId, open, onOpenChange, host, onDone }:
     }
     const outcome = await submit(items, NOTES[host]);
     if (outcome === undefined) return; // the latch held: this tap sent nothing
+    if (outcome.kind === "rate-limited") {
+      // FR3-3 (UF-UCR-6): not a result. The rows and Confirm stay; nothing is re-read.
+      setRateLimited(true);
+      return;
+    }
+    setRateLimited(false);
     setResult({ outcome, sent });
     read.refetch();
     if (outcome.kind === "done") onDone?.(outcome);
+    onSettled?.(outcome);
   };
 
   const guardedOpenChange = guardOpenChange(onOpenChange);
@@ -299,7 +391,11 @@ function OpenUndoFulfilmentDialog({ orderId, open, onOpenChange, host, onDone }:
   const muted = "text-sm text-muted-foreground";
 
   let body: ReactNode;
-  if (read.state === "loading") {
+  if (result !== null) {
+    // FR3-3: the result alone (below). Nothing here speaks of an undo still to
+    // come, and nothing the result says is said again.
+    body = null;
+  } else if (read.state === "loading") {
     body = (
       <div data-testid="undo-fulfilment-loading" className="space-y-1.5" aria-hidden="true">
         <Skeleton className="h-11 w-full rounded-lg" />
@@ -339,39 +435,47 @@ function OpenUndoFulfilmentDialog({ orderId, open, onOpenChange, host, onDone }:
         {lines.length === 0 && refused.length === 0 && <p className={muted}>{NOTHING_TO_UNDO}</p>}
 
         {lines.length > 0 && (
-          <fieldset disabled={busy || result !== null} className="min-w-0">
+          <fieldset disabled={busy} className="min-w-0">
+            {/* FR3-3 (UF-UCR-6): a 429 is said here, above the rows, and Confirm stays. */}
+            <div aria-live="polite" data-testid="undo-fulfilment-rate-limited">
+              {rateLimited && <p className="mb-2 text-sm text-destructive">{TOO_MANY_REQUESTS}</p>}
+            </div>
             <ul data-testid="undo-fulfilment-lines" className="space-y-2">
               {lines.map((line) => {
                 const row = rowOf(line);
                 const quantity = parseQuantity(row.raw, line.maxUnits) ?? 0;
-                const textId = `${idPrefix}-line-${line.itemId}`;
                 return (
                   <li key={line.itemId} className="rounded-lg border border-border/60 px-3 py-2">
-                    <div className="flex items-center gap-3">
-                      <label className="flex min-h-[44px] min-w-[44px] items-center justify-center">
-                        <Checkbox
-                          checked={row.ticked}
-                          onCheckedChange={(checked) => setRow(line, { ticked: checked === true })}
-                          aria-labelledby={textId}
-                          className="h-5 w-5"
+                    {/* FR3-11 (UF-UOC-7): below `sm` the text stands on its own line above its controls. */}
+                    <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:gap-3">
+                      <div className="flex items-center gap-3">
+                        <label className="flex min-h-[44px] min-w-[44px] items-center justify-center">
+                          <Checkbox
+                            checked={row.ticked}
+                            onCheckedChange={(checked) => setRow(line, { ticked: checked === true })}
+                            aria-label={checkboxName(line.lineName, line.locationName)}
+                            className="h-5 w-5"
+                          />
+                        </label>
+                        <Input
+                          type="number"
+                          inputMode="numeric"
+                          min={1}
+                          max={line.maxUnits}
+                          step={1}
+                          value={row.raw}
+                          disabled={!row.ticked}
+                          onChange={(event) => {
+                            const typed = parseQuantity(event.target.value, line.maxUnits);
+                            setRow(line, { raw: typed === null ? "" : String(typed) });
+                          }}
+                          // FR3-11 (UF-UOC-6): a tap selects the number, so typing replaces it.
+                          onFocus={(event) => event.currentTarget.select()}
+                          aria-label={QTY_LABEL(line.lineName)}
+                          className="w-20 shrink-0 min-h-[44px]"
                         />
-                      </label>
-                      <Input
-                        type="number"
-                        inputMode="numeric"
-                        min={1}
-                        max={line.maxUnits}
-                        step={1}
-                        value={row.raw}
-                        disabled={!row.ticked}
-                        onChange={(event) => {
-                          const typed = parseQuantity(event.target.value, line.maxUnits);
-                          setRow(line, { raw: typed === null ? "" : String(typed) });
-                        }}
-                        aria-labelledby={textId}
-                        className="w-20 shrink-0 min-h-[44px]"
-                      />
-                      <span id={textId} className="min-w-0 text-sm">
+                      </div>
+                      <span className="order-first min-w-0 break-words text-sm sm:order-none">
                         {rowText(line.lineName, quantity, line.locationName)}
                       </span>
                     </div>
@@ -408,7 +512,7 @@ function OpenUndoFulfilmentDialog({ orderId, open, onOpenChange, host, onDone }:
         {lines.length > 0 && (
           <div className="space-y-1">
             <p className={muted}>{NOT_PACKED_AGAIN}</p>
-            {!storeSentenceReplaced(result) && <p className={muted}>{STORE_STATUS_UNCHANGED}</p>}
+            <p className={muted}>{STORE_STATUS_UNCHANGED}</p>
           </div>
         )}
       </div>
@@ -417,7 +521,7 @@ function OpenUndoFulfilmentDialog({ orderId, open, onOpenChange, host, onDone }:
 
   return (
     <Dialog open={open} onOpenChange={guardedOpenChange}>
-      <DialogContent aria-describedby={undefined} className="sm:max-w-xl">
+      <DialogContent aria-describedby={undefined} className="sm:max-w-xl" onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader>
           <DialogTitle className="flex flex-wrap items-center gap-2 pr-6">
             {header !== null ? titleFor(header.orderNumber) : TITLE}
@@ -427,29 +531,36 @@ function OpenUndoFulfilmentDialog({ orderId, open, onOpenChange, host, onDone }:
 
         {body}
 
-        {/* THE CONFIRM AREA: the result replaces it once there is one. */}
-        {result !== null ? (
-          <div role="status" data-testid="undo-fulfilment-result" className="space-y-1 text-sm">
-            {resultSentences(result.outcome, result.sent).map((sentence, index) => (
-              <p key={index}>{sentence}</p>
-            ))}
-          </div>
-        ) : (
-          overCap && <p className="text-sm text-destructive">{TOO_LARGE}</p>
-        )}
+        {/* FR3-10 (UF-UOC-3): the live region, mounted from the first render
+            and empty until there is a result, which is written into it. While
+            empty it is taken out of the grid's flow (never display: none, so
+            it stays a live region), so it adds no gap and the layout is as
+            before. */}
+        <div role="status" aria-live="polite" data-testid="undo-fulfilment-live" className="text-sm empty:absolute">
+          {result !== null && (
+            <div data-testid="undo-fulfilment-result" className="space-y-1">
+              {resultSentences(result.outcome, result.sent).map((sentence, index) => (
+                <p key={index}>{sentence}</p>
+              ))}
+            </div>
+          )}
+        </div>
+        {result === null && overCap && <p className="text-sm text-destructive">{TOO_LARGE}</p>}
 
-        <DialogFooter className="gap-2 sm:gap-2">
+        {/* FR3-11 (UF-UOC-7): pinned to the bottom of the scroll body (the content), on its background. */}
+        <DialogFooter data-testid="undo-fulfilment-footer" className="sticky bottom-0 gap-2 bg-background sm:gap-2">
           <Button
+            ref={closeRef}
             type="button"
             variant="outline"
             onClick={() => guardedOpenChange(false)}
             className="min-h-[44px]"
           >
-            {CANCEL}
+            {result !== null ? CLOSE : CANCEL}
           </Button>
           {result === null && lines.length > 0 && (
             <Button type="button" onClick={() => void confirm()} disabled={!canConfirm} className="min-h-[44px]">
-              {confirmLabel(units)}
+              {busy ? BUSY_LABEL : confirmLabel(units)}
             </Button>
           )}
         </DialogFooter>

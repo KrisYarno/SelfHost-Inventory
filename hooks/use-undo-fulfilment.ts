@@ -7,7 +7,7 @@ import { invalidateInventoryCaches } from "@/hooks/use-inventory-mutations";
 import { useSubmitLatch } from "@/hooks/use-submit-latch";
 import { QUEUE_READ_TIMEOUT_MS } from "@/hooks/use-workbench-queue";
 import { readApiError } from "@/lib/api-error";
-import { timeoutSignal } from "@/lib/reconciliation/move-timeout";
+import { MOVE_TIMEOUT_MS, timeoutSignal } from "@/lib/reconciliation/move-timeout";
 import { isUndoFulfilmentReply, type UndoFulfilmentReply } from "@/types/undo-fulfilment";
 
 /**
@@ -18,8 +18,11 @@ import { isUndoFulfilmentReply, type UndoFulfilmentReply } from "@/types/undo-fu
  * `GET /api/orders/[orderId]/undo-fulfilment`: which fulfilled lines of ONE
  * order can be put back, how many units each, and at which ONE location.
  *   - The key is `['undo-fulfilment', orderId]`. Read only while the dialog is
- *     open (`enabled`), `staleTime: 0`, no refetch on focus; the dialog asks
- *     again (Try again, and after every outcome).
+ *     open (`enabled`), `staleTime: 0`. NOTHING re-reads it behind the
+ *     operator (FR3, UF-UCR-1): no refetch on window focus, on reconnect or on
+ *     mount. It is read again only when the dialog asks: Try again, and after
+ *     every outcome but `rate-limited`. (A re-read keeps the operator's row
+ *     edits for every line it leaves unchanged: the dialog's rule.)
  *   - Every answer that is not a usable reply FAILS CLOSED: a 401 or 403 is
  *     `session-ended`, a 429 is `rate-limited`, and EVERYTHING else is
  *     `unavailable` (a 404 — an older server without this route, or the order
@@ -37,7 +40,10 @@ import { isUndoFulfilmentReply, type UndoFulfilmentReply } from "@/types/undo-fu
  *   - `refused`: an answer that wrote nothing — a 4xx with a code, or any 404.
  *   - `rate-limited` (429) and `session-ended` (401, 403).
  *   - `unknown`: a network error, a 5xx, a non-404 4xx with no readable code,
- *     and a 2xx this client cannot read. The F23 / B25-FR1 rule
+ *     a POST still unanswered at the house write clock (`MOVE_TIMEOUT_MS`,
+ *     through the house `timeoutSignal`; FR3, UF-UOC-1: a stalled POST never
+ *     holds the latch, and so the dialog, for good), and a 2xx this client
+ *     cannot read. The F23 / B25-FR1 rule
  *     (`app/(app)/workbench/page.tsx`): a 200 the page cannot READ is still a
  *     200, so stock may have moved — nothing is claimed, and the caches are
  *     told all the same.
@@ -124,7 +130,10 @@ export function useUndoFulfilmentRead(
     gcTime: 0,
     // The operator asks for a read (Try again); a refusal is never retried behind their back.
     retry: false,
+    // FR3 (UF-UCR-1): and no silent re-read at all.
     refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    refetchOnMount: false,
   });
   const { refetch } = query;
   const again = useCallback(() => {
@@ -203,8 +212,12 @@ async function postUnfulfill(
       method: "POST",
       headers: withCSRFHeaders({ "Content-Type": "application/json" }, csrfToken),
       body: JSON.stringify(body),
+      // FR3 (UF-UOC-1): the house write clock. Its abort rejects the fetch (or
+      // the body read below): an outcome this client does not have.
+      signal: timeoutSignal(MOVE_TIMEOUT_MS),
     });
   } catch {
+    // A network error, or the clock's abort: the request may have landed.
     return { kind: "unknown" };
   }
   if (res.status === 429) return { kind: "rate-limited" };

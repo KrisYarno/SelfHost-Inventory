@@ -1,10 +1,14 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
-import { UNDO_FULFILMENT_BUTTON, UndoFulfilmentDialog } from "@/components/orders/undo-fulfilment-dialog";
+import {
+  UNDO_FULFILMENT_BUTTON,
+  UndoFulfilmentDialog,
+  type UndoFulfilmentSettled,
+} from "@/components/orders/undo-fulfilment-dialog";
 import { orderGates } from "@/components/workbench/order-list";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { useOrderExplain } from "@/hooks/use-order-explain";
@@ -90,6 +94,14 @@ import type { SelectedExternalOrder } from "@/types/workbench";
  * it holding the old fulfilled facts. The dialog's open state lives in the
  * shell, so a rebuild (a new selection, the explain read loading again)
  * never closes it or its result.
+ *
+ * FR3-8 (UF-UCR-9): the page hears more than `done`. An `unknown` outcome, or
+ * a refusal because the order changed (`UNDO_LEDGER_MISMATCH`), re-checks the
+ * order (the same re-check as Check again) while it is still the selected
+ * one, so the cart's facts catch up with whatever the undo may have done.
+ * FR3-10 (UF-UOC-4): when the dialog closes, focus goes back to its opener,
+ * or to the panel when the opener is gone (a rebuild reloads the list it
+ * sits under).
  */
 
 /** R2-12: the spec's "phone" is everything below `lg` (1024 px). */
@@ -120,6 +132,9 @@ export function OrderDetails({ order, onRecheckOrderFacts, onUndoFulfilmentDone 
   const [open, setOpen] = useState(false);
   // M3: the undo dialog's, in the shell (see the header).
   const [undoOpen, setUndoOpen] = useState(false);
+  // FR3-10: the undo dialog's opener (in the body's footer), and the panel.
+  const undoOpenerRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   // FV-14: in the always-mounted shell. It starts false and settles on mount.
   const isPhone = useIsMobile(PHONE_BELOW_PX);
 
@@ -174,6 +189,19 @@ export function OrderDetails({ order, onRecheckOrderFacts, onUndoFulfilmentDone 
     Promise.resolve(onUndoFulfilmentDone(orderId)).catch(() => undefined);
   }, [onUndoFulfilmentDone, orderId]);
 
+  // FR3-8 (UF-UCR-9): an undo that may have moved stock, or was refused
+  // because the order changed, re-checks the order while it is still the
+  // selected one. A `done` is the rebuild's (above), never this.
+  const undoSettled = useCallback(
+    (outcome: UndoFulfilmentSettled) => {
+      const recheckNeeded =
+        outcome.kind === "unknown" || (outcome.kind === "refused" && outcome.code === "UNDO_LEDGER_MISMATCH");
+      if (!recheckNeeded || useWorkbench.getState().selectedExternalOrder?.id !== orderId) return;
+      recheck();
+    },
+    [orderId, recheck]
+  );
+
   return (
     <>
       {/* R2-12: its own row under the number/pill row, left-aligned, 44 px,
@@ -185,6 +213,7 @@ export function OrderDetails({ order, onRecheckOrderFacts, onUndoFulfilmentDone 
       </div>
       <Sheet open={open} onOpenChange={setOpen}>
         <SheetContent
+          ref={panelRef}
           side={isPhone ? "bottom" : "right"}
           className={isPhone ? "h-[85vh] flex flex-col" : "flex flex-col"}
           aria-describedby={undefined}
@@ -200,6 +229,7 @@ export function OrderDetails({ order, onRecheckOrderFacts, onUndoFulfilmentDone 
               recheckKnown={recheckKnown}
               onRecheck={recheck}
               onUndoFulfilment={onUndoFulfilmentDone ? () => setUndoOpen(true) : null}
+              undoOpenerRef={undoOpenerRef}
             />
           )}
         </SheetContent>
@@ -211,6 +241,11 @@ export function OrderDetails({ order, onRecheckOrderFacts, onUndoFulfilmentDone 
         onOpenChange={setUndoOpen}
         host="workbench"
         onDone={undoDone}
+        onSettled={undoSettled}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          (undoOpenerRef.current ?? panelRef.current)?.focus();
+        }}
       />
     </>
   );
@@ -306,6 +341,7 @@ function OrderDetailsBody({
   recheckKnown,
   onRecheck,
   onUndoFulfilment,
+  undoOpenerRef,
 }: {
   order: SelectedExternalOrder;
   open: boolean;
@@ -315,6 +351,8 @@ function OrderDetailsBody({
   onRecheck: () => void;
   /** M3: opens the undo dialog; null when the host wired no rebuild (no button). */
   onUndoFulfilment: (() => void) | null;
+  /** FR3-10: the shell's ref to the undo button, where focus returns when the dialog closes. */
+  undoOpenerRef: RefObject<HTMLButtonElement>;
 }) {
   const selectionSeq = useWorkbench((s) => s.selectionSeq);
   const explain = useOrderExplain({ orderId: order.id, selectionSeq, enabled: open });
@@ -470,7 +508,14 @@ function OrderDetailsBody({
           {CHECK_AGAIN}
         </Button>
         {canUndo && (
-          <Button type="button" variant="outline" size="sm" className="min-h-[44px]" onClick={onUndoFulfilment}>
+          <Button
+            ref={undoOpenerRef}
+            type="button"
+            variant="outline"
+            size="sm"
+            className="min-h-[44px]"
+            onClick={onUndoFulfilment}
+          >
             {UNDO_FULFILMENT_BUTTON}
           </Button>
         )}

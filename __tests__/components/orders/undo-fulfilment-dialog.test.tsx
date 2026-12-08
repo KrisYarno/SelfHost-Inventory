@@ -19,6 +19,21 @@
 //     no-ledger-check sentence, and a re-read after EVERY outcome;
 //   - more than 100 ticked rows is refused before any POST.
 //
+// FR3 (the UI review's fix round; UF-UCR-1..11, UF-UOC-1..13 as adjudicated):
+//   - FR3-1: a row's edits survive a re-read that leaves its line unchanged
+//     (the same itemId, maxUnits and locationId); a changed line resets, a
+//     vanished one drops;
+//   - FR3-2: Confirm reads BUSY_LABEL while the POST is in flight;
+//   - FR3-3: once there is a result, it is ALL that shows (no rows, no
+//     confirm-time sentences, no manual-leg line), the footer reads Close, and
+//     nothing prints twice; a 429 latches nothing: it is said above the rows,
+//     Confirm stays, nothing is re-read;
+//   - FR3-8: `onSettled` after every outcome but a 429;
+//   - FR3-10: the live region from the first render, focus to Close after a
+//     result, `onCloseAutoFocus` handed to the content;
+//   - FR3-11: the input's and the checkbox's names, select on focus, the
+//     phone layout and the sticky footer.
+//
 // A REAL QueryClient, the real hooks, over a fetch stub. Copy is asserted
 // byte-for-byte.
 
@@ -31,7 +46,14 @@ jest.mock("@/hooks/use-csrf", () => ({
   useCSRF: () => ({ token: "tok-1", isLoading: false, error: null, refreshToken: async () => {} }),
 }));
 
-import { UndoFulfilmentDialog, type UndoFulfilmentHost } from "@/components/orders/undo-fulfilment-dialog";
+import {
+  BUSY_LABEL,
+  CLOSE,
+  DEEP_LINK_LOAD_FAILED,
+  QTY_LABEL,
+  UndoFulfilmentDialog,
+  type UndoFulfilmentHost,
+} from "@/components/orders/undo-fulfilment-dialog";
 import type { UndoFulfilmentReply, UndoLine, UndoRefusalReason } from "@/types/undo-fulfilment";
 
 // ---------------------------------------------------------------------------
@@ -58,6 +80,10 @@ const C = {
   tooLarge: "This order is too large to undo here. Adjust its stock by hand.",
   notAvailable: "That order isn't available.",
   unknown: "Couldn't tell whether it went through. Check the order before trying again.",
+  // FR3: new, PENDING KRIS (spelled out so a drift in the constant reads as a failure).
+  busy: "Putting back…",
+  close: "Close",
+  cancel: "Cancel",
 };
 
 const REFUSALS: Array<[UndoRefusalReason, string]> = [
@@ -162,10 +188,20 @@ beforeEach(() => {
 });
 
 let client: QueryClient;
-function renderDialog(props: { host?: UndoFulfilmentHost; open?: boolean; onOpenChange?: jest.Mock; onDone?: jest.Mock } = {}) {
+function renderDialog(
+  props: {
+    host?: UndoFulfilmentHost;
+    open?: boolean;
+    onOpenChange?: jest.Mock;
+    onDone?: jest.Mock;
+    onSettled?: jest.Mock;
+    onCloseAutoFocus?: jest.Mock;
+  } = {}
+) {
   client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   const onOpenChange = props.onOpenChange ?? jest.fn();
   const onDone = props.onDone ?? jest.fn();
+  const onSettled = props.onSettled ?? jest.fn();
   const view = render(
     <QueryClientProvider client={client}>
       <UndoFulfilmentDialog
@@ -174,10 +210,12 @@ function renderDialog(props: { host?: UndoFulfilmentHost; open?: boolean; onOpen
         onOpenChange={onOpenChange}
         host={props.host ?? "orders"}
         onDone={onDone}
+        onSettled={onSettled}
+        {...(props.onCloseAutoFocus ? { onCloseAutoFocus: props.onCloseAutoFocus } : {})}
       />
     </QueryClientProvider>
   );
-  return { ...view, onOpenChange, onDone };
+  return { ...view, onOpenChange, onDone, onSettled };
 }
 
 afterEach(() => {
@@ -190,6 +228,8 @@ const checkboxes = () => within(dialog()).queryAllByRole("checkbox");
 const quantities = () => within(dialog()).queryAllByRole("spinbutton") as HTMLInputElement[];
 const result = () => screen.getByTestId("undo-fulfilment-result");
 const resultSentences = () => Array.from(result().querySelectorAll("p")).map((p) => p.textContent);
+const footer = () => screen.getByTestId("undo-fulfilment-footer");
+const footerButton = (name: string) => within(footer()).queryByRole("button", { name });
 
 async function loaded() {
   await waitFor(() => expect(screen.queryByTestId("undo-fulfilment-loading")).toBeNull());
@@ -485,17 +525,20 @@ describe("the body", () => {
     postAnswer = pending.answer;
     renderDialog();
     await loaded();
-    fireEvent.click(confirmButton());
-    fireEvent.click(confirmButton());
+    const button = confirmButton();
+    fireEvent.click(button);
+    fireEvent.click(button);
     await act(async () => {});
     expect(posts()).toHaveLength(1);
-    expect(confirmButton()).toBeDisabled();
+    // FR3-2: in flight, the same button reads BUSY_LABEL, disabled.
+    expect(button).toHaveTextContent(C.busy);
+    expect(button).toBeDisabled();
     await act(async () => pending.release(answer(200, { restored: [], ledgerChecked: true })));
     await screen.findByTestId("undo-fulfilment-result");
     expect(posts()).toHaveLength(1);
   });
 
-  it("Cancel closes; while a POST is in flight it is dropped", async () => {
+  it("Cancel closes; while a POST is in flight it is dropped; after the result the same button reads Close and closes", async () => {
     const pending = held();
     postAnswer = pending.answer;
     const { onOpenChange } = renderDialog();
@@ -506,7 +549,9 @@ describe("the body", () => {
     expect(onOpenChange).not.toHaveBeenCalled();
     await act(async () => pending.release(answer(200, { restored: [], ledgerChecked: true })));
     await screen.findByTestId("undo-fulfilment-result");
-    fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel" }));
+    // FR3-3: after a result the footer's button is Close (the copy changed; the close is the same).
+    expect(footerButton(C.cancel)).toBeNull();
+    fireEvent.click(footerButton(C.close)!);
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 });
@@ -542,7 +587,7 @@ describe("the outcomes (the result replaces the confirm area; the read is asked 
     expect(resultSentences()).toEqual([C.putBack(5), C.notPutBack("TIRZ 30mg", 3), C.notPutBack("KVP 10mg", 4)]);
   });
 
-  it("done without ledgerChecked (an older server): the sentences plus the no-check sentence, which replaces the store sentence", async () => {
+  it("done without ledgerChecked (an older server): the sentences plus the no-check sentence, and no store sentence", async () => {
     postAnswer = answer(200, { restored: [{ itemId: "it-1", quantity: 8, locationId: 3 }] });
     readAnswer = answer(200, makeReply({ lines: [single("it-2", "KVP 10mg", 502, 4, 4, "Annex")] }));
     renderDialog();
@@ -550,7 +595,8 @@ describe("the outcomes (the result replaces the confirm area; the read is asked 
     await confirmAndSettle();
     expect(resultSentences()).toEqual([C.putBack(8), C.notPutBack("KVP 10mg", 4), C.noLedgerCheck]);
     expect(screen.queryByText(C.storeUnchanged)).toBeNull();
-    expect(screen.getByText(C.notPackedAgain)).toBeInTheDocument();
+    // FR3-3: the confirm-time sentences go with the result (M2 kept "not packed again" here).
+    expect(screen.queryByText(C.notPackedAgain)).toBeNull();
   });
 
   it("done with nothing restored: ONLY `Nothing was put back. It may already have been undone.`", async () => {
@@ -583,7 +629,7 @@ describe("the outcomes (the result replaces the confirm area; the read is asked 
     ["404 with no code", answer(404, { error: "Order not found" }), C.notAvailable],
     ["404 NOT_FOUND", answer(404, { error: "Resource not found", code: "NOT_FOUND" }), C.notAvailable],
     ["409 ORDER_GONE", answer(409, { error: "order ord-1 no longer exists", code: "ORDER_GONE" }), C.notAvailable],
-    ["429", answer(429, { error: "x" }), C.tooManyRequests],
+    // (A 429 is not a result: FR3-3, its own suite below.)
     ["401", answer(401, {}), C.sessionEnded],
     ["403", answer(403, {}), C.sessionEnded],
     ["500", answer(500, { error: "Internal server error" }), C.unknown],
@@ -599,15 +645,17 @@ describe("the outcomes (the result replaces the confirm area; the read is asked 
     expect(onDone).not.toHaveBeenCalled();
   });
 
-  it("after an outcome the rows are the order as it NOW stands (the re-read's lines)", async () => {
+  it("after an outcome the read is asked again, yet NO row shows: neither the sent line nor what the re-read still lists (FR3-3)", async () => {
     postAnswer = answer(200, { restored: [{ itemId: "it-1", quantity: 8, locationId: 3 }], ledgerChecked: true });
     renderDialog();
     await loaded();
     fireEvent.click(checkboxes()[1]); // send TIRZ only
     readAnswer = answer(200, makeReply({ lines: [single("it-2", "KVP 10mg", 502, 4, 4, "Annex")], generatedAt: "2026-12-07T10:05:00.000Z" }));
     await confirmAndSettle();
-    await waitFor(() => expect(screen.queryByText(/^TIRZ 30mg — /)).toBeNull());
-    expect(screen.getByText("KVP 10mg — 4 back to Annex")).toBeInTheDocument();
+    expect(reads().length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText(/^TIRZ 30mg — /)).toBeNull();
+    expect(screen.queryByText(/^KVP 10mg — /)).toBeNull();
+    expect(checkboxes()).toHaveLength(0);
     expect(resultSentences()).toEqual([C.putBack(8)]);
   });
 });
@@ -628,5 +676,322 @@ describe("one unit reads \"unit\" (the approved copy, inflected for one)", () =>
     expect(within(dialog()).getByText("Also taken out for this order outside the fulfilment, not put back here: 1 unit.")).toBeInTheDocument();
     await confirmAndSettle();
     expect(within(dialog()).getByText("Put back 1 unit.")).toBeInTheDocument();
+  });
+});
+
+// ===========================================================================
+// FR3 — the UI review's fix round
+// ===========================================================================
+
+describe("FR3: the new copy (PENDING KRIS), one exported constant each", () => {
+  it("BUSY_LABEL, CLOSE, DEEP_LINK_LOAD_FAILED and QTY_LABEL read exactly as proposed", () => {
+    expect(BUSY_LABEL).toBe("Putting back…");
+    expect(CLOSE).toBe("Close");
+    expect(DEEP_LINK_LOAD_FAILED).toBe("Couldn't load that order. Try again.");
+    expect(QTY_LABEL("TIRZ 30mg")).toBe("Units of TIRZ 30mg to put back");
+  });
+});
+
+describe("FR3-1 (UF-UCR-1): a re-read keeps the edits of every line it leaves unchanged", () => {
+  /** A manual refetch of the read (the dialog's own key), answered by `next` and rendered. */
+  async function rereadWith(next: UndoFulfilmentReply) {
+    const before = reads().length;
+    readAnswer = answer(200, next);
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ["undo-fulfilment", "ord-1"] });
+    });
+    expect(reads()).toHaveLength(before + 1);
+    // react-query tells its observers on a timer: let the dialog render the new reply.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+  }
+
+  it("an identical reply with a new generatedAt: the unticked row stays unticked and the typed quantity stays", async () => {
+    renderDialog();
+    await loaded();
+    fireEvent.change(quantities()[0], { target: { value: "5" } });
+    fireEvent.click(checkboxes()[1]);
+    expect(confirmButton()).toHaveTextContent(C.confirm(5));
+
+    await rereadWith(makeReply({ generatedAt: "2026-12-07T10:05:00.000Z" }));
+
+    expect(quantities()[0].value).toBe("5");
+    expect(checkboxes()[0]).toHaveAttribute("data-state", "checked");
+    expect(checkboxes()[1]).toHaveAttribute("data-state", "unchecked");
+    expect(screen.getByText("TIRZ 30mg — 5 back to Office")).toBeInTheDocument();
+    expect(confirmButton()).toHaveTextContent(C.confirm(5));
+  });
+
+  it("a changed maxUnits resets THAT row only (ticked, at the new maxUnits); the other row keeps its edit", async () => {
+    renderDialog();
+    await loaded();
+    fireEvent.change(quantities()[0], { target: { value: "5" } });
+    fireEvent.click(checkboxes()[0]);
+    fireEvent.change(quantities()[1], { target: { value: "2" } });
+
+    await rereadWith(
+      makeReply({
+        generatedAt: "2026-12-07T10:05:00.000Z",
+        lines: [single("it-1", "TIRZ 30mg", 501, 6), single("it-2", "KVP 10mg", 502, 4, 4, "Annex")],
+      })
+    );
+
+    expect(checkboxes()[0]).toHaveAttribute("data-state", "checked");
+    expect(quantities()[0].value).toBe("6");
+    expect(quantities()[1].value).toBe("2");
+    expect(confirmButton()).toHaveTextContent(C.confirm(8));
+  });
+
+  it("a changed location resets that row too", async () => {
+    renderDialog();
+    await loaded();
+    fireEvent.change(quantities()[1], { target: { value: "2" } });
+    await rereadWith(
+      makeReply({
+        generatedAt: "2026-12-07T10:05:00.000Z",
+        lines: [single("it-1", "TIRZ 30mg", 501, 8), single("it-2", "KVP 10mg", 502, 4, 3, "Office")],
+      })
+    );
+    expect(quantities()[1].value).toBe("4");
+    expect(screen.getByText("KVP 10mg — 4 back to Office")).toBeInTheDocument();
+  });
+
+  it("a line the re-read no longer lists drops; when it comes back it starts from its default", async () => {
+    renderDialog();
+    await loaded();
+    fireEvent.change(quantities()[1], { target: { value: "2" } });
+    await rereadWith(makeReply({ generatedAt: "2026-12-07T10:05:00.000Z", lines: [single("it-1", "TIRZ 30mg", 501, 8)] }));
+    expect(quantities()).toHaveLength(1);
+    await rereadWith(makeReply({ generatedAt: "2026-12-07T10:06:00.000Z" }));
+    expect(quantities().map((input) => input.value)).toEqual(["8", "4"]);
+  });
+});
+
+describe("FR3-2 (UF-UOC-1): the busy label", () => {
+  it("while the POST is in flight Confirm reads BUSY_LABEL (disabled); the result replaces it", async () => {
+    const pending = held();
+    postAnswer = pending.answer;
+    renderDialog();
+    await loaded();
+    fireEvent.click(confirmButton());
+    await act(async () => {});
+    const busy = within(footer()).getByRole("button", { name: C.busy });
+    expect(busy).toBeDisabled();
+    expect(within(dialog()).queryByRole("button", { name: /^Put back \d+ units?$/ })).toBeNull();
+    await act(async () => pending.release(answer(200, { restored: [], ledgerChecked: true })));
+    await screen.findByTestId("undo-fulfilment-result");
+    expect(within(dialog()).queryByRole("button", { name: C.busy })).toBeNull();
+  });
+});
+
+describe("FR3-3 (UF-UOC-2 + UF-UCR-6): once there is a result, it is all that shows", () => {
+  it("after `done`: no rows, no refusals, no confirm-time sentences, no manual-leg line, and the footer reads Close", async () => {
+    readAnswer = answer(200, makeReply({
+      refused: [{ itemId: "r", lineName: "Refused line", reason: "untraceable" }],
+      manualLeg: { units: 22 },
+    }));
+    postAnswer = answer(200, { restored: [{ itemId: "it-1", quantity: 8, locationId: 3 }, { itemId: "it-2", quantity: 4, locationId: 4 }], ledgerChecked: true });
+    renderDialog();
+    await loaded();
+    expect(screen.getByText(C.notPackedAgain)).toBeInTheDocument();
+    expect(screen.getByText(C.manualLeg(22))).toBeInTheDocument();
+    await confirmAndSettle();
+
+    expect(resultSentences()).toEqual([C.putBack(12)]);
+    expect(checkboxes()).toHaveLength(0);
+    expect(quantities()).toHaveLength(0);
+    expect(screen.queryByTestId("undo-fulfilment-lines")).toBeNull();
+    expect(screen.queryByTestId("undo-fulfilment-refused")).toBeNull();
+    for (const sentence of [C.notPackedAgain, C.storeUnchanged, C.manualLeg(22), C.manualLegUnknown]) {
+      expect(screen.queryByText(sentence)).toBeNull();
+    }
+    expect(footerButton(C.close)).not.toBeNull();
+    expect(footerButton(C.cancel)).toBeNull();
+    expect(within(footer()).getAllByRole("button")).toHaveLength(1);
+  });
+
+  it("a 409 (the order changed) shows the result only", async () => {
+    postAnswer = answer(409, { error: "x", code: "UNDO_LEDGER_MISMATCH" });
+    renderDialog();
+    await loaded();
+    await confirmAndSettle();
+    expect(resultSentences()).toEqual([C.mismatch]);
+    expect(checkboxes()).toHaveLength(0);
+    expect(screen.queryByText(C.notPackedAgain)).toBeNull();
+    expect(screen.queryByText(C.storeUnchanged)).toBeNull();
+    expect(footerButton(C.close)).not.toBeNull();
+  });
+
+  it("cancelled is said ONCE: a 400 ORDER_CANCELLED whose re-read is cancelled too", async () => {
+    postAnswer = answer(400, { error: "x", code: "ORDER_CANCELLED" });
+    renderDialog();
+    await loaded();
+    readAnswer = answer(200, makeReply({ cancelled: true, lines: [], refused: [], manualLeg: null, generatedAt: "2026-12-07T10:05:00.000Z" }));
+    await confirmAndSettle();
+    expect(screen.getAllByText(C.cancelled)).toHaveLength(1);
+    expect(resultSentences()).toEqual([C.cancelled]);
+  });
+
+  it("session ended is said ONCE: a 401 whose re-read is a 401 too", async () => {
+    postAnswer = answer(401, {});
+    renderDialog();
+    await loaded();
+    readAnswer = answer(401, {});
+    await confirmAndSettle();
+    expect(reads().length).toBeGreaterThanOrEqual(2);
+    // The re-read's 401 has landed: its state would print the same sentence.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(client.getQueryState(["undo-fulfilment", "ord-1"])?.status).toBe("error");
+    expect(screen.getAllByText(C.sessionEnded)).toHaveLength(1);
+    expect(resultSentences()).toEqual([C.sessionEnded]);
+  });
+
+  it("a 429 latches nothing: the sentence above the rows, the rows and their edits intact, Confirm still there, no extra read", async () => {
+    postAnswer = answer(429, { error: "x" });
+    const { onDone, onSettled } = renderDialog();
+    await loaded();
+    fireEvent.change(quantities()[0], { target: { value: "5" } });
+    const before = reads().length;
+    fireEvent.click(confirmButton());
+    const sentence = await screen.findByText(C.tooManyRequests);
+    expect(posts()).toHaveLength(1);
+
+    // Above the rows, in the dialog's body.
+    const lines = screen.getByTestId("undo-fulfilment-lines");
+    expect(sentence.compareDocumentPosition(lines) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.queryByTestId("undo-fulfilment-result")).toBeNull();
+    expect(checkboxes()).toHaveLength(2);
+    expect(quantities()[0].value).toBe("5");
+    expect(screen.getByText(C.notPackedAgain)).toBeInTheDocument();
+    expect(confirmButton()).toHaveTextContent(C.confirm(9));
+    expect(confirmButton()).toBeEnabled();
+    expect(footerButton(C.cancel)).not.toBeNull();
+    await act(async () => {});
+    expect(reads()).toHaveLength(before);
+    expect(onDone).not.toHaveBeenCalled();
+    expect(onSettled).not.toHaveBeenCalled();
+
+    // Confirm again: it sends, and the 429 sentence goes with the result.
+    postAnswer = answer(200, { restored: [{ itemId: "it-1", quantity: 5, locationId: 3 }, { itemId: "it-2", quantity: 4, locationId: 4 }], ledgerChecked: true });
+    await confirmAndSettle();
+    expect(posts()).toHaveLength(2);
+    expect(resultSentences()).toEqual([C.putBack(9)]);
+    expect(screen.queryByText(C.tooManyRequests)).toBeNull();
+  });
+});
+
+describe("FR3-8 (UF-UCR-9): onSettled hears every outcome but a 429", () => {
+  it.each<[string, Answer, Record<string, unknown>]>([
+    ["done", answer(200, { restored: [], ledgerChecked: true }), { kind: "done", restoredByKey: {}, ledgerChecked: true }],
+    ["refused (a ledger mismatch)", answer(409, { error: "x", code: "UNDO_LEDGER_MISMATCH" }), { kind: "refused", code: "UNDO_LEDGER_MISMATCH", status: 409 }],
+    ["unknown", answer(500, {}), { kind: "unknown" }],
+    ["session-ended", answer(401, {}), { kind: "session-ended" }],
+  ])("%s: once, with the outcome", async (_label, reply, expected) => {
+    postAnswer = reply;
+    const { onSettled, onDone } = renderDialog();
+    await loaded();
+    await confirmAndSettle();
+    expect(onSettled).toHaveBeenCalledTimes(1);
+    expect(onSettled).toHaveBeenCalledWith(expected);
+    if (expected.kind === "done") {
+      // onDone stays as it was, and comes first.
+      expect(onDone).toHaveBeenCalledTimes(1);
+      expect(onDone.mock.invocationCallOrder[0]).toBeLessThan(onSettled.mock.invocationCallOrder[0]);
+    } else {
+      expect(onDone).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe("FR3-10 (UF-UOC-3 + UF-UOC-4): the live region, focus to Close, and the host's focus return", () => {
+  const live = () => within(dialog()).getByTestId("undo-fulfilment-live");
+
+  it("the polite status region is there from the first render (while the read loads), empty; after an outcome it holds the result", async () => {
+    const pending = held();
+    readAnswer = pending.answer;
+    renderDialog();
+    await screen.findByTestId("undo-fulfilment-loading");
+    expect(live()).toHaveAttribute("role", "status");
+    expect(live()).toHaveAttribute("aria-live", "polite");
+    expect(live()).toBeEmptyDOMElement();
+    await act(async () => pending.release(answer(200, makeReply())));
+    await loaded();
+    expect(live()).toBeEmptyDOMElement();
+
+    readAnswer = answer(200, makeReply());
+    postAnswer = answer(200, { restored: [{ itemId: "it-1", quantity: 8, locationId: 3 }, { itemId: "it-2", quantity: 4, locationId: 4 }], ledgerChecked: true });
+    await confirmAndSettle();
+    expect(live()).toContainElement(result());
+    expect(live()).toHaveTextContent(C.putBack(12));
+  });
+
+  it("focus lands on Close once there is a result (from Confirm, which the result takes away)", async () => {
+    postAnswer = answer(409, { error: "x", code: "UNDO_LEDGER_MISMATCH" });
+    renderDialog();
+    await loaded();
+    // Radix focuses the footer's first button on open; the operator is on Confirm when they tap it.
+    act(() => confirmButton().focus());
+    expect(confirmButton()).toHaveFocus();
+    await confirmAndSettle();
+    await waitFor(() => expect(footerButton(C.close)).toHaveFocus());
+  });
+
+  it("the host's onCloseAutoFocus is the content's: closing the dialog calls it", async () => {
+    const onCloseAutoFocus = jest.fn();
+    let open = true;
+    const onOpenChange = jest.fn((next: boolean) => {
+      open = next;
+    });
+    const view = renderDialog({ onCloseAutoFocus, onOpenChange });
+    await loaded();
+    fireEvent.click(footerButton(C.cancel)!);
+    expect(open).toBe(false);
+    view.rerender(
+      <QueryClientProvider client={client}>
+        <UndoFulfilmentDialog orderId="ord-1" open={open} onOpenChange={onOpenChange} host="orders" onCloseAutoFocus={onCloseAutoFocus} />
+      </QueryClientProvider>
+    );
+    await waitFor(() => expect(onCloseAutoFocus).toHaveBeenCalledTimes(1));
+  });
+});
+
+describe("FR3-11 (UF-UOC-5..7): the row's names, its input, the phone layout and the footer", () => {
+  it("each input is named QTY_LABEL(line)", async () => {
+    renderDialog();
+    await loaded();
+    expect(within(dialog()).getByRole("spinbutton", { name: "Units of TIRZ 30mg to put back" })).toBe(quantities()[0]);
+    expect(within(dialog()).getByRole("spinbutton", { name: "Units of KVP 10mg to put back" })).toBe(quantities()[1]);
+  });
+
+  it("each checkbox is named `{line} — {location}`, with no number in it, and the name does not follow the quantity", async () => {
+    readAnswer = answer(200, makeReply({ lines: [single("it-1", "Widget", 501, 8)] }));
+    renderDialog();
+    await loaded();
+    const box = within(dialog()).getByRole("checkbox", { name: "Widget — Office" });
+    expect(box.getAttribute("aria-label")).not.toMatch(/\d/);
+    fireEvent.change(quantities()[0], { target: { value: "3" } });
+    expect(within(dialog()).getByRole("checkbox", { name: "Widget — Office" })).toBe(box);
+    expect(box.getAttribute("aria-label")).not.toMatch(/\d/);
+  });
+
+  it("an input selects its text on focus", async () => {
+    renderDialog();
+    await loaded();
+    const select = jest.spyOn(HTMLInputElement.prototype, "select");
+    try {
+      fireEvent.focus(quantities()[1]);
+      expect(select).toHaveBeenCalledTimes(1);
+      expect(select.mock.contexts[0]).toBe(quantities()[1]);
+    } finally {
+      select.mockRestore();
+    }
+  });
+
+  it("the row's text breaks words and stands first below `sm`; the footer is sticky at the bottom on the dialog's background", async () => {
+    renderDialog();
+    await loaded();
+    const text = screen.getByText("TIRZ 30mg — 8 back to Office");
+    expect(text).toHaveClass("break-words", "order-first", "sm:order-none");
+    expect(text.parentElement).toHaveClass("flex-col", "sm:flex-row");
+    expect(footer()).toHaveClass("sticky", "bottom-0", "bg-background");
   });
 });

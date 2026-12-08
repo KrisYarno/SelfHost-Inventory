@@ -408,11 +408,14 @@ export const UNDO_ON_ORDER_HREF = (orderRecordId: string): string =>
  * deleted it. `fulfillmentTargetMissing` is the R2b lock's own gone-target fact
  * (CR-1). Either one keeps today's sentence — a link to an order that no longer
  * exists would only open "That order isn't available."
+ *
+ * FR3-9 (UF-UCR-11): so does a REDACTED order (`order: { orderRedacted }`,
+ * another company's): the viewer could only be told the same.
  */
 function undoOrderIdOf(row: AttributionRow): string | null {
   const orderRecordId = row.fulfilledAgainst?.orderRecordId;
   if (!orderRecordId || row.fulfillmentTargetMissing) return null;
-  if (row.order !== null && "orderMissing" in row.order) return null;
+  if (row.order !== null && ("orderMissing" in row.order || "orderRedacted" in row.order)) return null;
   return orderRecordId;
 }
 

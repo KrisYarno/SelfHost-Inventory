@@ -1103,6 +1103,18 @@ describe("the fulfilled batch's sentence links to Undo fulfilment", () => {
     expect(screen.queryByTestId("drilldown-undo-on-order-link")).toBeNull();
   });
 
+  // FR3-9 (UF-UCR-11): another company's order reaches the viewer redacted;
+  // a link would only open "That order isn't available."
+  it("the stamped order is REDACTED (another company's): today's sentence, and no link", () => {
+    renderRow({ ...LIVE, order: { orderRedacted: true, reason: "Order belongs to another company" } });
+
+    const sentence = screen.getByTestId("drilldown-reverse-unavailable");
+    expect(sentence.textContent).toBe(REVERSE_USE_UNFULFILL_COPY);
+    expect(screen.queryByTestId("drilldown-undo-on-order-link")).toBeNull();
+    expect(sentence.querySelectorAll("a")).toHaveLength(0);
+    expect(screen.queryByText(/Undo it on/)).toBeNull();
+  });
+
   it("an unfulfilled batch renders neither sentence", () => {
     renderRow({ ...LIVE, fulfilled: false, canAttribute: true });
 

@@ -63,22 +63,42 @@ export function useExternalOrders(
 }
 
 /**
- * Get details for a specific external order
+ * The order detail read's refusal (undo fulfilment FR3, UF-UCR-2): the same
+ * message as before, now carrying the HTTP `status`, so a caller can tell a
+ * missing order (404) from an ended session (401/403) and from anything else.
  */
-export function useExternalOrder(orderId: string | null) {
+export class ExternalOrderReadError extends Error {
+  readonly status: number;
+  constructor(status: number) {
+    super("Failed to fetch order details");
+    this.name = "ExternalOrderReadError";
+    this.status = status;
+  }
+}
+
+/**
+ * Get details for a specific external order.
+ *
+ * The id is ENCODED into the path (FR3, UF-UCR-3): the Orders deep link hands
+ * it a URL-controlled value. A non-ok answer throws `ExternalOrderReadError`
+ * with its status. `staleTime` overrides the app default for a caller that
+ * must never be served a cached order (the deep link: FR3, UF-UOC-12).
+ */
+export function useExternalOrder(orderId: string | null, { staleTime }: { staleTime?: number } = {}) {
   return useQuery<ExternalOrder>({
     queryKey: ["external-order", orderId],
     queryFn: async () => {
       if (!orderId) throw new Error("No order ID provided");
 
-      const response = await fetch(`/api/orders/external/${orderId}`);
+      const response = await fetch(`/api/orders/external/${encodeURIComponent(orderId)}`);
       if (!response.ok) {
-        throw new Error("Failed to fetch order details");
+        throw new ExternalOrderReadError(response.status);
       }
 
       return response.json();
     },
     enabled: !!orderId,
+    ...(staleTime !== undefined ? { staleTime } : {}),
   });
 }
 

@@ -323,4 +323,70 @@ describe("Undo fulfilment — the order sheet hosts the dialog", () => {
     const post = undoCalls.find((call) => call.url.endsWith("/unfulfill"))!;
     expect(JSON.parse(String(post.init!.body)).notes).toBe("Undone from the Orders page");
   });
+
+  // -------------------------------------------------------------------------
+  // Undo fulfilment FR3-6 (UF-UCR-10) and FR3-10 (UF-UOC-4): a done undo
+  // refreshes through the page's `onRefresh` (the dialog's `onDone`); when
+  // the dialog closes, focus goes back to its opener, or to the sheet when the
+  // opener is gone.
+  // -------------------------------------------------------------------------
+
+  function renderHost(order: ExternalOrder, onRefresh = jest.fn()) {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <ExternalOrderDetailsSheet order={order} open onOpenChange={jest.fn()} onRefresh={onRefresh} csrfToken="t" />
+      </QueryClientProvider>
+    );
+    const rerender = (next: ExternalOrder) =>
+      view.rerender(
+        <QueryClientProvider client={queryClient}>
+          <ExternalOrderDetailsSheet order={next} open onOpenChange={jest.fn()} onRefresh={onRefresh} csrfToken="t" />
+        </QueryClientProvider>
+      );
+    return { onRefresh, rerender };
+  }
+
+  async function openUndo() {
+    fireEvent.click(screen.getByRole("button", { name: UNDO }));
+    const dialog = await screen.findByRole("dialog", { name: /^Undo fulfilment/ });
+    const confirm = await within(dialog).findByRole("button", { name: "Put back 2 units" });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    return { dialog, confirm };
+  }
+
+  it("[FR3-6] a done undo calls the page's onRefresh (the dialog's onDone), once", async () => {
+    const { onRefresh } = renderHost(fulfilled(2));
+    await settle();
+    const { dialog, confirm } = await openUndo();
+    expect(onRefresh).not.toHaveBeenCalled();
+    fireEvent.click(confirm);
+    expect(await within(dialog).findByText("Put back 2 units.")).toBeInTheDocument();
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("[FR3-10] closing the dialog puts focus back on its opener", async () => {
+    renderHost(fulfilled(2));
+    await settle();
+    const opener = screen.getByRole("button", { name: UNDO });
+    const { dialog } = await openUndo();
+    expect(opener).not.toHaveFocus();
+    fireEvent.click(within(within(dialog).getByTestId("undo-fulfilment-footer")).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /^Undo fulfilment/ })).toBeNull());
+    await waitFor(() => expect(opener).toHaveFocus());
+  });
+
+  it("[FR3-10] when the opener is gone (nothing fulfilled any more), focus goes to the sheet", async () => {
+    const { rerender } = renderHost(fulfilled(2));
+    await settle();
+    const { dialog, confirm } = await openUndo();
+    fireEvent.click(confirm);
+    expect(await within(dialog).findByText("Put back 2 units.")).toBeInTheDocument();
+    // The page's refresh lands: nothing is fulfilled, so the button goes.
+    rerender(fulfilled(0));
+    expect(screen.queryByRole("button", { name: UNDO })).toBeNull();
+    fireEvent.click(within(within(dialog).getByTestId("undo-fulfilment-footer")).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /^Undo fulfilment/ })).toBeNull());
+    await waitFor(() => expect(screen.getByRole("dialog")).toHaveFocus());
+  });
 });

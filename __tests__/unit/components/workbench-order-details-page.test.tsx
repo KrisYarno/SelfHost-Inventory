@@ -34,7 +34,7 @@
 //     cancelled, still refused.
 
 import * as React from "react";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 jest.mock("next/navigation", () => ({
@@ -181,9 +181,12 @@ let fetchMock: jest.Mock;
 const queueCalls = () => fetchMock.mock.calls.filter(([u]) => String(u).startsWith("/api/workbench/queue"));
 const okResponse = (body: unknown) => ({ ok: true, status: 200, json: async () => body }) as unknown as Response;
 
+/** The page's QueryClient (FR3-7: the undo rebuild reads the products read's rows from it). */
+let pageClient: QueryClient;
 function renderPage() {
+  pageClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
-    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <QueryClientProvider client={pageClient}>
       <WorkbenchPage />
     </QueryClientProvider>
   );
@@ -831,6 +834,15 @@ describe("[FR3 FD2-3] a cancelled order, then a SUCCESSFUL re-check answering 'p
 // The products hook is swapped, for these cases only, for a stub whose rows
 // change when its `refetch` lands (`useSyncExternalStore`, so the page
 // re-renders with them as it does with react-query's).
+//
+// FR3-7 (UF-UCR-7, UF-UCR-8, UF-UOC-13): the cart is HELD (read-only, the
+// page's `orderUpdating`) from the call until the rebuild answers; a products
+// read that brought no fresh rows means NO rebuild, a re-check and no toast;
+// and the build uses the rows that read RETURNED (the products key's, as the
+// real hook leaves them before its refetch resolves `true`), even while the
+// hook's rows on screen lag behind. The stub writes the page's QueryClient
+// under the real hook's exact key, as the real hook does, and the key itself
+// is pinned against the real hook at the end.
 // ===========================================================================
 
 describe("[M3, U-7] the page's rebuild after a done undo (onUndoFulfilmentDone)", () => {
@@ -876,8 +888,24 @@ describe("[M3, U-7] the page's rebuild after a done undo (onUndoFulfilmentDone)"
     stock.listeners.forEach((listener) => listener());
   };
   let productsRefetch: jest.Mock<Promise<boolean>, []>;
-  /** Each products re-read in flight; `land(rows)` puts the new rows on screen, then resolves it. */
-  let productsReads: Array<{ land: (rows: ProductWithQuantity[]) => Promise<void> }>;
+  /** The real products hook's exact key at the page's location and order (pinned below). */
+  const PRODUCTS_KEY = ["inventory-products", 1, "baseNameNumeric", "asc"];
+  /**
+   * Each products re-read in flight. `land(rows)`: the new rows in the products
+   * key, on screen, and the read resolved (fresh). `landLagging(rows)`: in the
+   * key and resolved, but the hook's rows on screen NOT yet (`showRows` later).
+   * `fail()`: resolved with no fresh rows (the read failed; the key untouched).
+   */
+  let productsReads: Array<{
+    land: (rows: ProductWithQuantity[]) => Promise<void>;
+    landLagging: (rows: ProductWithQuantity[]) => Promise<void>;
+    fail: () => Promise<void>;
+  }>;
+  const showRows = async (rows: ProductWithQuantity[]) => {
+    await act(async () => {
+      setStockRows(rows);
+    });
+  };
   function useProductsStub() {
     const data = React.useSyncExternalStore(
       (listener) => {
@@ -907,8 +935,20 @@ describe("[M3, U-7] the page's rebuild after a done undo (onUndoFulfilmentDone)"
           productsReads.push({
             land: async (rows) => {
               await act(async () => {
+                pageClient.setQueryData(PRODUCTS_KEY, rows);
                 setStockRows(rows);
                 resolve(true);
+              });
+            },
+            landLagging: async (rows) => {
+              await act(async () => {
+                pageClient.setQueryData(PRODUCTS_KEY, rows);
+                resolve(true);
+              });
+            },
+            fail: async () => {
+              await act(async () => {
+                resolve(false);
               });
             },
           });
@@ -934,6 +974,7 @@ describe("[M3, U-7] the page's rebuild after a done undo (onUndoFulfilmentDone)"
 
   afterEach(() => {
     spy.mockRestore();
+    pageClient?.clear();
   });
 
   /** The page's handler, as the list was last handed it. */
@@ -1201,5 +1242,140 @@ describe("[M3, U-7] the page's rebuild after a done undo (onUndoFulfilmentDone)"
     await settle();
     expect(selected()?.deduction?.state).toBe("none");
     expect(refusalNow()).toBeNull();
+  });
+
+  // -- FR3-7 --
+
+  const UPDATING = "Updating this order for Main…";
+  /** The cart line's controls (its steppers, its quantity, its bin), found from its name (the row's heading). */
+  const lineButtons = (name: string) => {
+    const row = screen.getByText(name, { selector: "h4" }).closest<HTMLElement>("div.rounded-xl");
+    if (!row) throw new Error(`no cart row for ${name}`);
+    const buttons = within(row).getAllByRole("button");
+    expect(buttons).toHaveLength(4);
+    return buttons;
+  };
+
+  it("[FR3-7 (a)] the cart is READ-ONLY from the call until the rebuild answers: no line can change, and the notice says the order is updating", async () => {
+    act(() => {
+      useWorkbench.getState().addItem({ id: 601, name: "Extra A", currentQuantity: 5 } as unknown as ProductWithQuantity, 2, "manual");
+    });
+    renderPage();
+    await flush();
+    // Before: the hand-added line is editable, and nothing says it is updating.
+    expect(lineButtons("Extra A").some((button) => !(button as HTMLButtonElement).disabled)).toBe(true);
+    expect(screen.queryByText(UPDATING)).toBeNull();
+    jest.clearAllMocks();
+
+    let state!: { settled: boolean; rejected: boolean };
+    act(() => {
+      state = track(undoDone()("ord-1"));
+    });
+    await settle();
+    // Held while the stock is re-read: every control of the line is disabled.
+    expect(state.settled).toBe(false);
+    for (const button of lineButtons("Extra A")) expect(button).toBeDisabled();
+    expect(screen.getByText(UPDATING)).toBeInTheDocument();
+    // A tap on the line's bin does nothing.
+    fireEvent.click(lineButtons("Extra A")[lineButtons("Extra A").length - 1]);
+    expect(useWorkbench.getState().orderItems.map((item) => item.product.name)).toEqual(["Extra A"]);
+
+    // Held while the order is re-read too.
+    let releaseOrder!: () => void;
+    orderAnswer = () =>
+      new Promise<Response>((resolve) => {
+        releaseOrder = () => resolve(okResponse(ORDER_UNDONE));
+      });
+    await productsReads[0].land(STOCK_AFTER);
+    await settle();
+    expect(orderReads()).toHaveLength(1);
+    for (const button of lineButtons("Extra A")) expect(button).toBeDisabled();
+    expect(screen.getByText(UPDATING)).toBeInTheDocument();
+
+    await act(async () => {
+      releaseOrder();
+    });
+    await settle();
+    expect(state).toEqual({ settled: true, rejected: false });
+    // Rebuilt from the order, and released: the notice is gone, the hand line went (and was named).
+    expect(useWorkbench.getState().orderItems.map((item) => item.product.name)).toEqual(["Widget 10mg"]);
+    expect(screen.queryByText(UPDATING)).toBeNull();
+    expect(toastMock().info).toHaveBeenCalledWith(`${REBUILT} Removed from the cart: Extra A.`);
+  });
+
+  it("[FR3-7 (b)] a products read that brought no fresh rows: NO rebuild (no order read), the order is re-checked, no toast, and the hold is released", async () => {
+    const before = useWorkbench.getState();
+    const state = await undoneOnPage();
+    expect(screen.getByText(UPDATING)).toBeInTheDocument();
+    await productsReads[0].fail();
+    await settle();
+    expect(state).toEqual({ settled: true, rejected: false });
+    expect(orderReads()).toHaveLength(0);
+    // The re-check: the order's queue read, once.
+    expect(queueCalls().map(([u]) => String(u))).toEqual(["/api/workbench/queue?orderId=ord-1"]);
+    expect(refusalNow()).toBe(CHANGED_SINCE_OPEN);
+    expect(useWorkbench.getState().selectionSeq).toBe(before.selectionSeq);
+    expect(useWorkbench.getState().orderItems).toBe(before.orderItems);
+    expect(toastCalls()).toBe(0);
+    expect(screen.queryByText(UPDATING)).toBeNull();
+  });
+
+  it("[FR3-7 (b)] the build uses the stock the read RETURNED, even while the hook's rows on screen lag behind", async () => {
+    const state = await undoneOnPage();
+    await productsReads[0].landLagging(STOCK_AFTER);
+    await settle();
+    // The hook's rows on screen are still the old ones ...
+    expect(stock.rows).toBe(STOCK_BEFORE);
+    expect(state).toEqual({ settled: true, rejected: false });
+    // ... yet the cart was built from the returned rows: the restored units, no "none in stock here".
+    const items = useWorkbench.getState().orderItems;
+    expect(items).toHaveLength(1);
+    expect(items[0].product).toMatchObject({ id: 501, currentQuantity: 2 });
+    expect(useWorkbench.getState().unmappedExternalItems).toEqual([]);
+    expect(selected()?.builtAtLocationId).toBe(1);
+    expect(toastMock().info).toHaveBeenCalledWith(REBUILT);
+
+    // The rows arriving on screen later rebuild nothing.
+    const built = useWorkbench.getState().selectionSeq;
+    await showRows(STOCK_AFTER);
+    await settle();
+    expect(useWorkbench.getState().selectionSeq).toBe(built);
+    expect(orderReads()).toHaveLength(1);
+  });
+});
+
+describe("[FR3-7 (b)] the products key the undo rebuild reads is the REAL products hook's", () => {
+  it("useInventoryProducts({ locationId, sortBy: 'baseNameNumeric', sortOrder: 'asc' }) keeps its rows under ['inventory-products', locationId, 'baseNameNumeric', 'asc'], fresh once its refetch resolves true", async () => {
+    const { useInventoryProducts: realHook } = jest.requireActual("@/hooks/use-inventory-products") as {
+      useInventoryProducts: (options: { locationId: number | null; sortBy?: string; sortOrder?: "asc" | "desc" }) => {
+        data?: ProductWithQuantity[];
+        refetch: () => Promise<boolean>;
+      };
+    };
+    let quantity = 0;
+    fetchMock = jest.fn(async (input: unknown) => {
+      const url = String(input);
+      if (url.startsWith("/api/products")) return okResponse({ products: [{ id: 501, name: "Widget 10mg" }] });
+      if (url.startsWith("/api/inventory/current-fast")) return okResponse({ inventory: [{ productId: 501, quantity, version: 1 }] });
+      return okResponse({});
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => realHook({ locationId: 1, sortBy: "baseNameNumeric", sortOrder: "asc" }), { wrapper });
+    await waitFor(() => expect(result.current.data).toHaveLength(1));
+    quantity = 2;
+    let fresh = false;
+    await act(async () => {
+      fresh = await result.current.refetch();
+    });
+    expect(fresh).toBe(true);
+    expect(client.getQueryData<ProductWithQuantity[]>(["inventory-products", 1, "baseNameNumeric", "asc"])?.[0]).toMatchObject({
+      id: 501,
+      currentQuantity: 2,
+    });
+    client.clear();
   });
 });

@@ -14,6 +14,11 @@
 //     the exact refresh after every outcome but rate-limited, and one POST per
 //     tap (the latch). It never throws.
 //
+// FR3 (UF-UCR-1, UF-UOC-1): the read never re-reads behind the operator (no
+// refetch on focus, reconnect or mount); the POST runs on the house write
+// clock (`MOVE_TIMEOUT_MS` through `timeoutSignal`), so a POST that never
+// answers settles as `unknown` when it fires, and the latch lets go.
+//
 // A REAL QueryClient over a fetch stub.
 
 import { act, renderHook, waitFor } from "@testing-library/react";
@@ -33,6 +38,7 @@ import {
   type UndoSubmitItem,
   type UndoSubmitOutcome,
 } from "@/hooks/use-undo-fulfilment";
+import { MOVE_TIMEOUT_MS } from "@/lib/reconciliation/move-timeout";
 import type { UndoFulfilmentReply } from "@/types/undo-fulfilment";
 
 type Answer = () => Promise<Response>;
@@ -127,6 +133,21 @@ describe("useUndoFulfilmentRead — the key, the URL and the options", () => {
     const options = query.options as { staleTime?: number; refetchOnWindowFocus?: boolean };
     expect(options.staleTime).toBe(0);
     expect(options.refetchOnWindowFocus).toBe(false);
+  });
+
+  it("FR3 (UF-UCR-1): no refetch on reconnect or on mount either — nothing re-reads behind the operator", async () => {
+    const { result } = renderRead();
+    await waitFor(() => expect(result.current.state).toBe("ok"));
+    const query = client.getQueryCache().find({ queryKey: ["undo-fulfilment", "ord-1"] })!;
+    const options = query.options as { refetchOnReconnect?: boolean; refetchOnMount?: boolean };
+    expect(options.refetchOnReconnect).toBe(false);
+    expect(options.refetchOnMount).toBe(false);
+
+    // A second observer mounting over the cached reply reads nothing new.
+    const second = renderHook(() => useUndoFulfilmentRead("ord-1", true), { wrapper });
+    await act(async () => {});
+    expect(second.result.current.state).toBe("ok");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("reads nothing while disabled (the dialog is closed)", async () => {
@@ -362,6 +383,52 @@ describe("useUndoFulfilmentSubmit — the refresh after each outcome", () => {
 
   it("invalidateInventoryCaches already carries ['workbench-queue']", async () => {
     expect(EXPECTED_KEYS).toContain(JSON.stringify(["workbench-queue"]));
+  });
+});
+
+describe("FR3 (UF-UOC-1): the POST runs on the house write clock", () => {
+  /** A POST that never answers, unless its signal aborts it (as a real fetch does). */
+  const hung = jest.fn((_url: unknown, init?: RequestInit) =>
+    new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      signal?.addEventListener("abort", () => reject(signal.reason ?? new DOMException("aborted", "AbortError")));
+    })
+  );
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it("the POST carries a signal; a hung POST settles as `unknown` exactly when MOVE_TIMEOUT_MS passes, and the latch lets go", async () => {
+    expect(MOVE_TIMEOUT_MS).toBe(60_000);
+    fetchMock.mockImplementation(hung);
+    const { result } = renderSubmit();
+    jest.useFakeTimers();
+    let outcome: UndoSubmitOutcome | undefined;
+    let settled = false;
+    act(() => {
+      void result.current.submit(ITEMS, NOTES).then((o) => {
+        outcome = o;
+        settled = true;
+      });
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect((fetchMock.mock.calls[0][1] as RequestInit).signal).toBeInstanceOf(AbortSignal);
+    expect(result.current.busy).toBe(true);
+
+    await act(async () => {
+      jest.advanceTimersByTime(MOVE_TIMEOUT_MS - 1);
+    });
+    expect(settled).toBe(false);
+    expect(result.current.busy).toBe(true);
+
+    await act(async () => {
+      jest.advanceTimersByTime(1);
+    });
+    jest.useRealTimers();
+    await waitFor(() => expect(settled).toBe(true));
+    expect(outcome).toEqual({ kind: "unknown" });
+    expect(result.current.busy).toBe(false);
   });
 });
 
