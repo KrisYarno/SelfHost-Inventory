@@ -384,6 +384,39 @@ export const REVERSE_USE_UNFULFILL_COPY =
   "This batch was fulfilled — put it back through unfulfill, not here.";
 
 /**
+ * VERBATIM (undo fulfilment U-7, the plan's Copy "Reconciliation link", approved
+ * by Kris): when the batch names an order that still exists, the sentence above
+ * stops pointing at an action no screen offered and links to the place that
+ * now does — the Orders page's Undo fulfilment, opened by its `?order=` deep
+ * link. Split in three so only "the order" is the link; the three read as ONE
+ * sentence: "This batch was fulfilled. Undo it on the order instead."
+ */
+export const REVERSE_UNDO_ON_ORDER_BEFORE = "This batch was fulfilled. Undo it on ";
+export const REVERSE_UNDO_ON_ORDER_LINK = "the order";
+export const REVERSE_UNDO_ON_ORDER_AFTER = " instead.";
+
+/** The Orders page's deep link (UF-OC-10). The id is ENCODED: it is a query value. */
+export const UNDO_ON_ORDER_HREF = (orderRecordId: string): string =>
+  `/orders?order=${encodeURIComponent(orderRecordId)}`;
+
+/**
+ * THE ORDER THE LINK WOULD OPEN, or null when there is none to open.
+ *
+ * `fulfilledAgainst` names the order the batch's rows are stamped with. It is
+ * NOT proof the order is still there: the stamp is a soft reference, so the
+ * same row carries the tombstone `order: { orderMissing: true }` when a sync
+ * deleted it. `fulfillmentTargetMissing` is the R2b lock's own gone-target fact
+ * (CR-1). Either one keeps today's sentence — a link to an order that no longer
+ * exists would only open "That order isn't available."
+ */
+function undoOrderIdOf(row: AttributionRow): string | null {
+  const orderRecordId = row.fulfilledAgainst?.orderRecordId;
+  if (!orderRecordId || row.fulfillmentTargetMissing) return null;
+  if (row.order !== null && "orderMissing" in row.order) return null;
+  return orderRecordId;
+}
+
+/**
  * THE MOVE'S TWO "not this batch" SENTENCES (pack CB2c.3, the OC-1 rule —
  * narrowed from three by CB2.5e.3).
  *
@@ -451,6 +484,7 @@ export function AttributionDrilldown({
   const anyNullLocation = nullLocationRowIds.length > 0;
   const spansManyLocations = distinctLocationIds.length > 1;
   const writable = detailReady && row.canAttribute && !row.fulfilled;
+  const undoOrderId = undoOrderIdOf(row);
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -549,13 +583,29 @@ export function AttributionDrilldown({
           )}
 
           {/* CB2.5e.3: ONE sentence for a fulfilled batch, not two. Both controls
-              are hidden by the same fact, and it is stated once. */}
+              are hidden by the same fact, and it is stated once. Undo
+              fulfilment (U-7): when the batch names an order that still exists,
+              that sentence links to the order's Undo fulfilment instead. */}
           {detailReady && row.fulfilled && (
             <p
               className="text-body-sm text-muted-foreground"
               data-testid="drilldown-reverse-unavailable"
             >
-              {REVERSE_USE_UNFULFILL_COPY}
+              {undoOrderId === null ? (
+                REVERSE_USE_UNFULFILL_COPY
+              ) : (
+                <>
+                  {REVERSE_UNDO_ON_ORDER_BEFORE}
+                  <Link
+                    href={UNDO_ON_ORDER_HREF(undoOrderId)}
+                    className="underline"
+                    data-testid="drilldown-undo-on-order-link"
+                  >
+                    {REVERSE_UNDO_ON_ORDER_LINK}
+                  </Link>
+                  {REVERSE_UNDO_ON_ORDER_AFTER}
+                </>
+              )}
             </p>
           )}
 

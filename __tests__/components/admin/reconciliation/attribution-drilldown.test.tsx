@@ -71,6 +71,9 @@ import {
   AttributionDrilldown,
   MOVE_MULTI_LOCATION_COPY,
   MOVE_NULL_LOCATION_COPY,
+  REVERSE_UNDO_ON_ORDER_AFTER,
+  REVERSE_UNDO_ON_ORDER_BEFORE,
+  REVERSE_UNDO_ON_ORDER_LINK,
   REVERSE_USE_UNFULFILL_COPY,
 } from "@/components/admin/reconciliation/attribution-drilldown";
 
@@ -985,6 +988,136 @@ describe("the Reverse… control", () => {
     expect(screen.getByTestId("drilldown-move-null-location")).toHaveTextContent(
       MOVE_NULL_LOCATION_COPY([11]),
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// THE LINK TO UNDO FULFILMENT (undo fulfilment U-7, M4)
+// ---------------------------------------------------------------------------
+
+describe("the fulfilled batch's sentence links to Undo fulfilment", () => {
+  // The approved copy, spelled out here rather than rebuilt from the constants,
+  // so a drift in any one of the three parts reads as a failure.
+  const APPROVED = "This batch was fulfilled. Undo it on the order instead.";
+  // Characters a query value must not carry raw: `&` and `=` would split the
+  // param, `/` and the space are encoded by `encodeURIComponent` too.
+  const ORDER_ID = "ord 7&x=1/a";
+  const ENCODED_HREF = "/orders?order=ord%207%26x%3D1%2Fa";
+
+  function renderRow(row: Partial<AttributionRow> = {}) {
+    render(
+      <AttributionDrilldown
+        row={makeRow(row)}
+        open
+        onOpenChange={jest.fn()}
+        onAttribute={jest.fn()}
+      />,
+    );
+  }
+
+  /** A stamped fulfilment whose order is still there (`buildRow`'s live arm). */
+  const LIVE: Partial<AttributionRow> = {
+    fulfilled: true,
+    canAttribute: false,
+    fulfilledAgainst: { orderRecordId: ORDER_ID, orderNumber: "1042" },
+    order: {
+      id: ORDER_ID,
+      orderNumber: "1042",
+      internalStatus: "COMPLETED",
+      platform: "woocommerce",
+      externalCreatedAt: null,
+    },
+  };
+
+  it("the three exported parts ARE the approved sentence", () => {
+    expect(
+      REVERSE_UNDO_ON_ORDER_BEFORE + REVERSE_UNDO_ON_ORDER_LINK + REVERSE_UNDO_ON_ORDER_AFTER,
+    ).toBe(APPROVED);
+    expect(REVERSE_UNDO_ON_ORDER_LINK).toBe("the order");
+  });
+
+  it("a fulfilled batch whose order still exists: the new sentence, exactly, with 'the order' linking to it", () => {
+    renderRow(LIVE);
+
+    const sentence = screen.getByTestId("drilldown-reverse-unavailable");
+    expect(sentence.textContent).toBe(APPROVED);
+    expect(sentence).not.toHaveTextContent(REVERSE_USE_UNFULFILL_COPY);
+
+    const link = screen.getByTestId("drilldown-undo-on-order-link");
+    expect(link.tagName).toBe("A");
+    expect(link.textContent).toBe("the order");
+    // ENCODED: the raw id would read as `order=ord 7` plus a stray `x=1` param.
+    expect(link).toHaveAttribute("href", ENCODED_HREF);
+    // ONE link in the sentence, and it is the only thing that is.
+    expect(sentence.querySelectorAll("a")).toHaveLength(1);
+    expect(sentence).toContainElement(link);
+    // The controls stay hidden: the gating is untouched.
+    expect(screen.queryByTestId("reverse-drilldown-batch-1")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("move-drilldown-batch-1")).not.toBeInTheDocument();
+  });
+
+  it("links on a plain id too, unchanged by the encoding", () => {
+    renderRow({
+      ...LIVE,
+      fulfilledAgainst: { orderRecordId: "cm0rder123", orderNumber: null },
+      order: null,
+    });
+
+    expect(screen.getByTestId("drilldown-undo-on-order-link")).toHaveAttribute(
+      "href",
+      "/orders?order=cm0rder123",
+    );
+  });
+
+  it("no fulfilledAgainst: today's sentence, exactly, and no link", () => {
+    renderRow({ fulfilled: true, canAttribute: false, fulfilledAgainst: null });
+
+    const sentence = screen.getByTestId("drilldown-reverse-unavailable");
+    expect(sentence.textContent).toBe(
+      "This batch was fulfilled — put it back through unfulfill, not here.",
+    );
+    expect(screen.queryByTestId("drilldown-undo-on-order-link")).toBeNull();
+    expect(sentence.querySelectorAll("a")).toHaveLength(0);
+  });
+
+  it("the target is missing: today's sentence AND the missing-target sentence, and no link", () => {
+    renderRow({ ...LIVE, fulfillmentTargetMissing: true });
+
+    const sentence = screen.getByTestId("drilldown-reverse-unavailable");
+    expect(sentence.textContent).toBe(REVERSE_USE_UNFULFILL_COPY);
+    expect(screen.getByTestId("drilldown-target-missing").textContent).toBe(
+      "fulfillment target missing — the named order no longer exists",
+    );
+    expect(screen.queryByTestId("drilldown-undo-on-order-link")).toBeNull();
+    expect(screen.queryByText(/Undo it on/)).toBeNull();
+  });
+
+  // The stamp is a soft reference: `buildRow` keeps `fulfilledAgainst` for a
+  // stamped fulfilment whose order a sync deleted, and says so on `order`.
+  it("the stamped order is gone (the orderMissing tombstone): today's sentence, and no link", () => {
+    renderRow({ ...LIVE, order: { orderMissing: true } });
+
+    expect(screen.getByTestId("drilldown-reverse-unavailable").textContent).toBe(
+      REVERSE_USE_UNFULFILL_COPY,
+    );
+    expect(screen.queryByTestId("drilldown-undo-on-order-link")).toBeNull();
+  });
+
+  it("an unfulfilled batch renders neither sentence", () => {
+    renderRow({ ...LIVE, fulfilled: false, canAttribute: true });
+
+    expect(screen.queryByTestId("drilldown-reverse-unavailable")).toBeNull();
+    expect(screen.queryByTestId("drilldown-undo-on-order-link")).toBeNull();
+    expect(screen.queryByText(REVERSE_USE_UNFULFILL_COPY)).toBeNull();
+    expect(screen.queryByText(/Undo it on/)).toBeNull();
+  });
+
+  it("waits for the detail, as the old sentence did", () => {
+    useBatchDetailMock.mockReturnValue({ data: undefined, isLoading: true, isError: false });
+    renderRow(LIVE);
+
+    expect(screen.queryByTestId("drilldown-reverse-unavailable")).toBeNull();
+    expect(screen.queryByTestId("drilldown-undo-on-order-link")).toBeNull();
   });
 });
 
