@@ -1,7 +1,8 @@
 "use client";
 
-import { useState, useCallback, useEffect, useLayoutEffect, useMemo } from "react";
+import { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import Link from "next/link";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { toast } from "sonner";
 import { Package, RefreshCw, Loader2, Plug } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -11,7 +12,7 @@ import { Page } from "@/components/layout/page";
 import { ExternalOrderCard } from "@/components/orders/external-order-card";
 import { OrderFilters } from "@/components/orders/order-filters";
 import { ExternalOrderDetailsSheet } from "@/components/orders/external-order-details-sheet";
-import { useExternalOrders, useUserCompanies } from "@/hooks/use-external-orders";
+import { useExternalOrder, useExternalOrders, useUserCompanies } from "@/hooks/use-external-orders";
 import { useCSRF } from "@/hooks/use-csrf";
 import { useDebounce } from "@/hooks/use-debounce";
 import { cn } from "@/lib/utils";
@@ -21,6 +22,10 @@ import type { ExternalOrder, PlatformType, InternalOrderStatus } from "@/types/e
 // client caps it: past 200, search or filter narrows the list instead.
 const ORDERS_PAGE_STEP = 50;
 const ORDERS_PAGE_CAP = 200;
+
+// Undo fulfilment UF-OC-10 (plan 2026-12-07-undo-fulfilment, "Copy"): a deep
+// link to an order that is missing or another company's.
+const ORDER_NOT_AVAILABLE = "That order isn't available.";
 
 export default function OrdersPage() {
   // State for filters
@@ -35,6 +40,40 @@ export default function OrdersPage() {
   const [selectedOrder, setSelectedOrder] = useState<ExternalOrder | null>(null);
   const [isSheetOpen, setIsSheetOpen] = useState(false);
   const { token: csrfToken } = useCSRF();
+
+  // THE DEEP LINK (undo fulfilment UF-OC-10, U-7): `?order=<id>` opens that
+  // order's sheet from its OWN read (`["external-order", id]`), never from the
+  // loaded list, so an order of another company, or older than the list, still
+  // opens. A failed read (missing, or not this user's: one 404) says so once and
+  // opens nothing. Closing removes the param with `router.replace` (no reload).
+  // A card still opens its sheet exactly as before, through `selectedOrder`.
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const deepLinkId = searchParams?.get("order") || null;
+  const deepLinkQuery = useExternalOrder(deepLinkId);
+  const deepLinkOrder = deepLinkId !== null ? deepLinkQuery.data ?? null : null;
+  // The sheet closes at once; the param goes with the navigation that follows.
+  const [closedDeepLink, setClosedDeepLink] = useState<string | null>(null);
+  if (deepLinkId === null && closedDeepLink !== null) setClosedDeepLink(null);
+  const deepLinkOpen = deepLinkOrder !== null && closedDeepLink !== deepLinkId;
+
+  const toastedDeepLinkRef = useRef<string | null>(null);
+  const deepLinkFailed = deepLinkId !== null && deepLinkQuery.isError && deepLinkQuery.data === undefined;
+  useEffect(() => {
+    if (!deepLinkFailed || toastedDeepLinkRef.current === deepLinkId) return;
+    toastedDeepLinkRef.current = deepLinkId;
+    toast.error(ORDER_NOT_AVAILABLE);
+  }, [deepLinkFailed, deepLinkId]);
+
+  const closeDeepLink = useCallback(() => {
+    setClosedDeepLink(deepLinkId);
+    const params = new URLSearchParams(searchParams?.toString() ?? "");
+    params.delete("order");
+    const query = params.toString();
+    const base = pathname ?? "/orders";
+    router.replace(query ? `${base}?${query}` : base, { scroll: false });
+  }, [deepLinkId, searchParams, pathname, router]);
 
   // Fetch user's companies
   const companiesQuery = useUserCompanies();
@@ -136,6 +175,23 @@ export default function OrdersPage() {
     await refetch();
   }, [refetch]);
 
+  const { refetch: refetchDeepLink } = deepLinkQuery;
+  const handleDeepLinkRefresh = useCallback(async () => {
+    await Promise.all([refetchDeepLink(), refetch()]);
+  }, [refetchDeepLink, refetch]);
+
+  const deepLinkSheet = deepLinkOrder && (
+    <ExternalOrderDetailsSheet
+      order={deepLinkOrder}
+      open={deepLinkOpen}
+      onOpenChange={(open) => {
+        if (!open) closeDeepLink();
+      }}
+      onRefresh={handleDeepLinkRefresh}
+      csrfToken={csrfToken || undefined}
+    />
+  );
+
   // Issue 1b fix: when the orders list refetches, find the currently-selected
   // order in the new list and rebind selectedOrder to the fresh version.
   // Without this, the detail sheet keeps rendering stale data after a mapping
@@ -175,6 +231,7 @@ export default function OrdersPage() {
         >
           {() => null}
         </QueryState>
+        {deepLinkSheet}
       </Page>
     );
   }
@@ -309,6 +366,7 @@ export default function OrdersPage() {
             csrfToken={csrfToken || undefined}
           />
         )}
+        {deepLinkSheet}
       </div>
     </Page>
   );

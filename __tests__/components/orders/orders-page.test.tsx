@@ -27,15 +27,40 @@ jest.mock("next/link", () => {
   return { __esModule: true, default: MockLink };
 });
 jest.mock("@/hooks/use-csrf", () => ({ useCSRF: () => ({ token: null }) }));
+// Undo fulfilment M2 (UF-OC-10): the page reads `?order=` and closes it with
+// `router.replace`. With no param (every suite above the deep-link one) the
+// page behaves exactly as before.
+let mockSearchParams = new URLSearchParams();
+const mockReplace = jest.fn();
+jest.mock("next/navigation", () => ({
+  useSearchParams: () => mockSearchParams,
+  useRouter: () => ({ replace: mockReplace, push: jest.fn() }),
+  usePathname: () => "/orders",
+}));
 const mockToastError = jest.fn();
 jest.mock("sonner", () => ({ toast: { error: (...a: unknown[]) => mockToastError(...a) } }));
+// The card opens its order on a click; the sheet renders its order while open
+// (undo fulfilment M2's deep-link suite). Neither changes a suite that never
+// clicks a card and never sets `?order=`.
 jest.mock("@/components/orders/external-order-card", () => ({
-  ExternalOrderCard: ({ order }: { order: { orderNumber: string } }) => (
-    <div data-testid="order-card">{order.orderNumber}</div>
+  ExternalOrderCard: ({ order, onSelect }: { order: { orderNumber: string }; onSelect: (o: unknown) => void }) => (
+    <div data-testid="order-card" onClick={() => onSelect(order)}>
+      {order.orderNumber}
+    </div>
   ),
 }));
 jest.mock("@/components/orders/external-order-details-sheet", () => ({
-  ExternalOrderDetailsSheet: () => null,
+  ExternalOrderDetailsSheet: (p: {
+    order: { id: string; orderNumber: string };
+    open: boolean;
+    onOpenChange: (open: boolean) => void;
+  }) =>
+    p.open ? (
+      <div data-testid="order-sheet" data-order-id={p.order.id}>
+        {p.order.orderNumber}
+        <button onClick={() => p.onOpenChange(false)}>close sheet</button>
+      </div>
+    ) : null,
 }));
 jest.mock("@/components/orders/order-filters", () => ({
   OrderFilters: (p: {
@@ -516,5 +541,133 @@ describe("FR1-8 — the Orders empty copy", () => {
     await waitFor(() => expect(lastOrderRequest().searchParams.get("search")).toBe("10"));
     expect(await screen.findByText(FILTERED)).toBeInTheDocument();
     expect(screen.queryByText(CONNECT)).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Undo fulfilment M2 (plan 2026-12-07-undo-fulfilment REV 1.4, U-7, UF-OC-10)
+// — THE DEEP LINK `/orders?order=<id>`. The page opens that order's sheet from
+// its OWN read (`useExternalOrder`, `["external-order", id]`), never from the
+// loaded list, so an order outside the list still opens. A failed read (a
+// missing order, or another company's: one 404) says "That order isn't
+// available." and opens nothing. Closing removes the param with
+// `router.replace`. A card opens its sheet exactly as before. After an undo,
+// the sheet shows fresh data (the dialog invalidates `["external-order", id]`
+// and `["external-orders"]`).
+// ---------------------------------------------------------------------------
+
+describe("UF-OC-10 — the Orders deep link ?order=<id>", () => {
+  const NOT_AVAILABLE = "That order isn't available.";
+  /** How `/api/orders/external/<id>` answers. */
+  let detail: (id: string) => Promise<Response>;
+  /** When set, the list's first order comes back with this number. */
+  let freshListNumber: string | null;
+  /** Every request, the detail reads included (the list's also reach `fetchMock`). */
+  let wrapped: jest.Mock;
+  const detailReads = () =>
+    wrapped.mock.calls
+      .map(([u]) => new URL(String(u), "http://x").pathname)
+      .filter((p) => /^\/api\/orders\/external\/[^/]+$/.test(p));
+
+  beforeEach(() => {
+    mockReplace.mockReset();
+    freshListNumber = null;
+    detail = async (id) =>
+      ({ ok: true, status: 200, json: async () => ({ id, orderNumber: "7777", items: [] }) }) as unknown as Response;
+    const base = fetchMock;
+    wrapped = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://x");
+      const match = url.pathname.match(/^\/api\/orders\/external\/([^/]+)$/);
+      if (match) return detail(match[1]);
+      const res = await base(input, init);
+      if (url.pathname === "/api/orders/external" && freshListNumber !== null) {
+        const body = await res.json();
+        body.orders[0] = { ...body.orders[0], orderNumber: freshListNumber };
+        return { ok: true, json: async () => body } as Response;
+      }
+      return res;
+    });
+    global.fetch = wrapped as unknown as typeof fetch;
+  });
+
+  afterEach(() => {
+    mockSearchParams = new URLSearchParams();
+  });
+
+  it("opens the sheet for an order NOT in the loaded list, from its own read", async () => {
+    mockSearchParams = new URLSearchParams("order=deep-1");
+    renderPage();
+    await loaded(50);
+    const sheet = await screen.findByTestId("order-sheet");
+    expect(sheet).toHaveAttribute("data-order-id", "deep-1");
+    expect(sheet).toHaveTextContent("7777");
+    expect(detailReads()).toContain("/api/orders/external/deep-1");
+    expect(orderRequests().every((u) => u.searchParams.get("search") === null)).toBe(true);
+  });
+
+  it("a 404 (missing, or another company's): `That order isn't available.` once, and nothing opens", async () => {
+    mockSearchParams = new URLSearchParams("order=gone-1");
+    detail = async () => ({ ok: false, status: 404, json: async () => ({ error: "Order not found" }) }) as unknown as Response;
+    renderPage();
+    await loaded(50);
+    await waitFor(() => expect(mockToastError).toHaveBeenCalledWith(NOT_AVAILABLE));
+    expect(mockToastError).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("order-sheet")).toBeNull();
+  });
+
+  it("closing removes ?order with router.replace (no reload), keeping any other param", async () => {
+    mockSearchParams = new URLSearchParams("order=deep-1&foo=bar");
+    renderPage();
+    await loaded(50);
+    await screen.findByTestId("order-sheet");
+    fireEvent.click(screen.getByRole("button", { name: "close sheet" }));
+    expect(mockReplace).toHaveBeenCalledWith("/orders?foo=bar", { scroll: false });
+    expect(screen.queryByTestId("order-sheet")).toBeNull();
+  });
+
+  it("closing the only param replaces with the bare path", async () => {
+    mockSearchParams = new URLSearchParams("order=deep-1");
+    renderPage();
+    await loaded(50);
+    await screen.findByTestId("order-sheet");
+    fireEvent.click(screen.getByRole("button", { name: "close sheet" }));
+    expect(mockReplace).toHaveBeenCalledWith("/orders", { scroll: false });
+  });
+
+  it("after an undo the deep-linked sheet shows fresh data (the `[\"external-order\", id]` invalidation)", async () => {
+    mockSearchParams = new URLSearchParams("order=deep-1");
+    renderPage();
+    await loaded(50);
+    expect(await screen.findByTestId("order-sheet")).toHaveTextContent("7777");
+    detail = async (id) =>
+      ({ ok: true, status: 200, json: async () => ({ id, orderNumber: "7778", items: [] }) }) as unknown as Response;
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: ["external-order", "deep-1"] });
+    });
+    await waitFor(() => expect(screen.getByTestId("order-sheet")).toHaveTextContent("7778"));
+  });
+
+  it("a card still opens its own sheet exactly as before: no detail read, no URL change", async () => {
+    renderPage();
+    await loaded(50);
+    fireEvent.click(screen.getAllByTestId("order-card")[0]);
+    const sheet = await screen.findByTestId("order-sheet");
+    expect(sheet).toHaveAttribute("data-order-id", "o1");
+    expect(detailReads()).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "close sheet" }));
+    expect(screen.queryByTestId("order-sheet")).toBeNull();
+    expect(mockReplace).not.toHaveBeenCalled();
+  });
+
+  it("after an undo a card-opened sheet shows fresh data (the `[\"external-orders\"]` invalidation and the rebind)", async () => {
+    renderPage();
+    await loaded(50);
+    fireEvent.click(screen.getAllByTestId("order-card")[0]);
+    expect(await screen.findByTestId("order-sheet")).toHaveTextContent("#1");
+    freshListNumber = "#1 fresh";
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: ["external-orders"] });
+    });
+    await waitFor(() => expect(screen.getByTestId("order-sheet")).toHaveTextContent("#1 fresh"));
   });
 });
