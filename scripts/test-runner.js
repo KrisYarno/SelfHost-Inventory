@@ -92,7 +92,7 @@ const testSuites = {
   },
   // The real-DB CONCURRENCY gate (overhaul plan P-2): its own jest project, its own
   // globalSetup/globalTeardown, NO positional pattern — that config's testMatch decides
-  // what runs. Boots a throwaway mysql:8.4 container and drives the lib cores directly
+  // what runs. Boots a throwaway mysql:8.4.8 container and drives the lib cores directly
   // over two independent PrismaClient sessions; no app, no ports, no checksum bracket
   // (business writes are the POINT here, which is exactly why it is not the launch gate).
   concurrency: {
@@ -101,7 +101,7 @@ const testSuites = {
     stateEnv: 'CONCURRENCY_GATE_STATE_FILE',
     statePrefix: 'concurrency-gate-',
     description:
-      'real-DB concurrency proofs for the supply-order primitive (throwaway mysql:8.4; lib cores driven directly)',
+      'real-DB concurrency proofs for the supply-order primitive (throwaway mysql:8.4.8; lib cores driven directly)',
   },
   all: {
     name: 'All Tests',
