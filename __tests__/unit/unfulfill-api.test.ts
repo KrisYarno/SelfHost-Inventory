@@ -1829,10 +1829,13 @@ describe('unfulfill — expect: "ledger" (undo fulfilment U-9, K-6, UF-OCR-8)', 
   })
 
   // -------------------------------------------------------------------------
-  // FR1-4: a partial undo under the flag clears the order's fulfilled signals
+  // FR1-4 as narrowed by FR2 (UF-FD1-1): a partial undo under the flag clears
+  // the order's FULFILLED pair; stockedOut and its stamps keep the legacy rule,
+  // because the store's delete webhook keeps an order only while stockedOut is
+  // true (webhooks/[integrationId]/route.ts, the `protected` answer)
   // -------------------------------------------------------------------------
 
-  describe('the order’s fulfilled signals after a partial undo (FR1-4, UF-OCC-3)', () => {
+  describe('the order’s fulfilled signals after a partial undo (FR1-4, UF-OCC-3; FR2, UF-FD1-1)', () => {
     const STOCKED_AT = new Date('2026-12-05T10:00:00.000Z')
     const FULFILLED_AT = new Date('2026-12-05T10:00:00.000Z')
     /** A fully fulfilled order (item-1 5 of 5, item-2 3 of 3), stocked out and fulfilled. */
@@ -1840,6 +1843,8 @@ describe('unfulfill — expect: "ledger" (undo fulfilment U-9, K-6, UF-OCR-8)', 
       ledgerOrder({ stockedOut: true, stockedOutAt: STOCKED_AT, stockedOutBy: 7, fulfilledAt: FULFILLED_AT, fulfilledBy: 7 })
     const CLEARED = { stockedOut: false, stockedOutAt: null, stockedOutBy: null, fulfilledAt: null, fulfilledBy: null }
     const KEPT = { stockedOut: true, stockedOutAt: STOCKED_AT, stockedOutBy: 7, fulfilledAt: FULFILLED_AT, fulfilledBy: 7 }
+    /** Stock still out, the order no longer fully fulfilled: the stamps stay, the fulfilled pair goes. */
+    const STILL_OUT_NOT_FULFILLED = { stockedOut: true, stockedOutAt: STOCKED_AT, stockedOutBy: 7, fulfilledAt: null, fulfilledBy: null }
 
     /** One undo of 2 of item-1's 5; the order's lines afterwards are `after`. */
     async function partialUndo(withFlag: boolean, after: Array<{ quantity: number; fulfilledQty: number }>) {
@@ -1856,17 +1861,19 @@ describe('unfulfill — expect: "ledger" (undo fulfilment U-9, K-6, UF-OCR-8)', 
       { quantity: 3, fulfilledQty: 3 },
     ]
 
-    it('under the flag, a partial undo clears stockedOut and fulfilledAt (the all-undone write)', async () => {
+    it('under the flag, a partial undo keeps stockedOut true with its stamps and clears fulfilledAt/fulfilledBy', async () => {
       const update = await partialUndo(true, PARTIAL)
-      expect(update).toEqual({ where: { id: 'order-1' }, data: CLEARED })
+      expect(update).toEqual({ where: { id: 'order-1' }, data: STILL_OUT_NOT_FULFILLED })
+      // The exact field the delete webhook reads: still true, so a store delete answers `protected`.
+      expect(update.data.stockedOut).toBe(true)
     })
 
-    it('without the flag, the same partial undo keeps them (today’s behaviour)', async () => {
+    it('without the flag, the same partial undo keeps all five (today’s behaviour)', async () => {
       const update = await partialUndo(false, PARTIAL)
       expect(update).toEqual({ where: { id: 'order-1' }, data: KEPT })
     })
 
-    it('under the flag, an order with every line still full keeps them (the clear follows a short line, not the flag alone)', async () => {
+    it('under the flag, an order with every line still full keeps all five (the clear follows a short line, not the flag alone)', async () => {
       const update = await partialUndo(true, [
         { quantity: 5, fulfilledQty: 5 },
         { quantity: 3, fulfilledQty: 3 },
@@ -1874,7 +1881,7 @@ describe('unfulfill — expect: "ledger" (undo fulfilment U-9, K-6, UF-OCR-8)', 
       expect(update).toEqual({ where: { id: 'order-1' }, data: KEPT })
     })
 
-    it('everything undone clears them with or without the flag, as before', async () => {
+    it('everything undone clears all five with or without the flag, as before', async () => {
       const none = [
         { quantity: 5, fulfilledQty: 0 },
         { quantity: 3, fulfilledQty: 0 },
@@ -1883,6 +1890,25 @@ describe('unfulfill — expect: "ledger" (undo fulfilment U-9, K-6, UF-OCR-8)', 
       rawCalls.length = 0
       jest.clearAllMocks()
       expect((await partialUndo(false, none)).data).toEqual(CLEARED)
+    })
+
+    it('a flagged partial, then an unflagged partial on what it wrote: never stockedOut with null stamps (UF-FD1-2)', async () => {
+      // Step 1: the flagged partial (item-1 5 -> 3).
+      const first = (await partialUndo(true, PARTIAL)).data
+      rawCalls.length = 0
+      jest.clearAllMocks()
+      // Step 2: the toast's unflagged partial (item-1 3 -> 1) on the order exactly as step 1 left it.
+      const tx = arrange(ledgerOrder(first))
+      tx.externalOrderItem.findMany.mockResolvedValue([
+        { quantity: 5, fulfilledQty: 1 },
+        { quantity: 3, fulfilledQty: 3 },
+      ] as any)
+      const answer = await send({ items: [{ ...ITEM_1, quantity: 2 }] })
+      expect(answer.status).toBe(200)
+      const second = (tx.externalOrder.update as jest.Mock).mock.calls[0][0].data
+      expect(second).toEqual(STILL_OUT_NOT_FULFILLED)
+      expect(second.stockedOutAt).not.toBeNull()
+      expect(second.stockedOutBy).not.toBeNull()
     })
   })
 

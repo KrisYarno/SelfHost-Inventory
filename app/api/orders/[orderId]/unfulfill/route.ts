@@ -558,11 +558,20 @@ export const POST = apiHandler(async (
       // clear stockedOut. If some remain fulfilled, keep it true.
       const stillStockedOut = totalFulfilled > 0;
 
-      // Undo fulfilment FR1-4 (UF-OCC-3), UNDER THE FLAG ONLY: an undo that
-      // leaves ANY line short of its quantity also clears the order's
-      // fulfilled signals, the same write as when everything is undone, so the
-      // Orders page offers Fulfill again. Without the flag (the toast, the
-      // rollback) this is `stillStockedOut`, exactly as before.
+      // Undo fulfilment FR1-4 (UF-OCC-3) as narrowed by FR2 (UF-FD1-1), UNDER
+      // THE FLAG ONLY: an undo that leaves ANY line short of its quantity clears
+      // the order's FULFILLED pair, which fulfil sets only on a full deduction
+      // (`lib/fulfillment.ts`), so "Fulfilled by X at T" stops showing on an
+      // order that is no longer fully fulfilled. (The Orders sheet still keys
+      // its Fulfill button on `stockedOut`, as after any partial fulfil:
+      // registered as UF-REG-2 (a); re-packing goes through the workbench.)
+      // `stockedOut` and its stamps NEVER follow the flag: they mean "any stock
+      // is out for this order", and the store's delete webhook keeps an order
+      // only while `stockedOut` is true (`webhooks/[integrationId]/route.ts`,
+      // the `protected` answer). Clearing it while units are still out would
+      // let a store delete hard-delete the order and orphan its ledger rows.
+      // Without the flag (the toast, the rollback) all five fields are
+      // `stillStockedOut`, exactly as before.
       const keepFulfilled =
         stillStockedOut &&
         !(ledgerChecked && allItems.some((item) => item.fulfilledQty < item.quantity));
@@ -570,9 +579,9 @@ export const POST = apiHandler(async (
       await tx.externalOrder.update({
         where: { id: params.orderId },
         data: {
-          stockedOut: keepFulfilled,
-          stockedOutAt: keepFulfilled ? order.stockedOutAt : null,
-          stockedOutBy: keepFulfilled ? order.stockedOutBy : null,
+          stockedOut: stillStockedOut,
+          stockedOutAt: stillStockedOut ? order.stockedOutAt : null,
+          stockedOutBy: stillStockedOut ? order.stockedOutBy : null,
           fulfilledAt: keepFulfilled ? order.fulfilledAt : null,
           fulfilledBy: keepFulfilled ? order.fulfilledBy : null,
         },

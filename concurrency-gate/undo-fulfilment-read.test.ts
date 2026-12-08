@@ -67,10 +67,16 @@
  *   (m) cancelled ON THE WIRE: a native-cancelled order with a paid internal
  *       status, POSTed with the flag through the real handler, is a 400
  *       `ORDER_CANCELLED` with exactly `{ error, code }`, CHECKSUM-identical;
- *   (n) THE PARTIAL RACE (FR1-1, FR1-4): two flagged POSTs each undoing 2 of 5
- *       with `expectedUnits: 5`, observed queued as in (i): one 200, one 409;
- *       the stock +2 once, `fulfilledQty` 3, and the order no longer
- *       stocked-out or fulfilled;
+ *   (n) THE PARTIAL RACE (FR1-1, FR1-4 as narrowed by FR2): two flagged POSTs
+ *       each undoing 2 of 5 with `expectedUnits: 5`, observed queued as in (i):
+ *       one 200, one 409; the stock +2 once, `fulfilledQty` 3; the order no
+ *       longer fulfilled (`fulfilledAt`/`fulfilledBy` cleared) but STILL
+ *       stocked out with its stamps, because 3 units are still out (UF-FD1-1).
+ *       The proof that matters: the store's REAL delete webhook
+ *       (`POST /api/webhooks/[integrationId]`, `order.deleted`, the body
+ *       HMAC-signed with this file's store secret and verified by the real
+ *       WooCommerce adapter, as `concurrency-4.test.ts` scenario 11c does)
+ *       then answers `protected`, and the order and its line are still there;
  *   (o) a re-sent identical partial body after a success (FR1-1): the 409,
  *       CHECKSUM-identical;
  *   (p) a pre-stamping history (FR1-2): the same ledger, offered while its
@@ -99,7 +105,9 @@
  * names a 95xx id or a `ufr-` id, grepped 2026-12-07). Everything the routes
  * wrote is taken back in `afterAll` by those ids, by the batch ids derived
  * from this file's own ledger rows, by this file's store (the link (k)'s
- * POST mints) and by this file's users (the mapping events (k) files); the
+ * POST mints) and by this file's users (the mapping events (k) files); (n)'s
+ * webhook delivery claim goes by this file's store (a `protected` delete
+ * files no event; its health fields live on this file's own integration); the
  * last test proves the residue is zero,
  * so no table-wide count another gate file pins (`concurrency.test.ts`
  * scenario 2's absolute audit count) moves.
@@ -107,6 +115,8 @@
  * AUTHORED IN M1a (the read) AND M1b (the write), RUN BY THE CONCURRENCY GATE
  * (the disposable-fixture carve-out).
  */
+
+import { createHmac } from "crypto";
 
 import type { PrismaClient } from "@prisma/client";
 import { NextRequest } from "next/server";
@@ -175,6 +185,8 @@ let unfulfillRoute: ParamRoute<{ orderId: string }>;
 let deductSimpleRoute: SingleArgRoute;
 let reverseRoute: ParamRoute<{ batchId: string }>;
 let linksRoute: LinksRoute;
+/** FR2 (UF-FD1-1): the store's delete webhook, driven with a REALLY signed body. */
+let webhookRoute: ParamRoute<{ integrationId: string }>;
 let requireApprovedMock: jest.Mock;
 let pushOrderStatus: jest.Mock;
 let pushStock: jest.Mock;
@@ -195,6 +207,8 @@ const COMPANY_X = "ufr-company-x";
 const COMPANY_IDS = [COMPANY, COMPANY_X];
 const INT = "ufr-int";
 const INTEGRATION_IDS = [INT];
+/** (n): the store's webhook signing secret (a test value in the throwaway container). */
+const UFR_WEBHOOK_SECRET = "ufr-webhook-secret";
 
 /** The routes' session; reads as an admin. */
 const ADMIN = { id: 9501, isAdmin: true };
@@ -294,8 +308,16 @@ async function seedFixture(): Promise<void> {
       { userId: FOREIGN.id, companyId: COMPANY_X },
     ],
   });
+  // The signing secret is stored PLAIN (`resolveWebhookSecret` accepts both shapes; no ENCRYPTION_KEY), for (n)'s webhook.
   await client.integration.create({
-    data: { id: INT, companyId: COMPANY, platform: "WOOCOMMERCE", name: "UFR Store", storeUrl: "https://ufr-store-url-secret.invalid" },
+    data: {
+      id: INT,
+      companyId: COMPANY,
+      platform: "WOOCOMMERCE",
+      name: "UFR Store",
+      storeUrl: "https://ufr-store-url-secret.invalid",
+      webhookSecret: UFR_WEBHOOK_SECRET,
+    },
   });
   // `lowStockThreshold` has NO default since lane 3, so every row names it.
   await client.product.createMany({
@@ -424,6 +446,8 @@ async function removeFixture(): Promise<void> {
   // The links' BundleComponents cascade; (k)'s POST minted one more link under this file's store.
   await client.productLink.deleteMany({ where: { OR: [{ id: { in: LINK_IDS } }, { integrationId: { in: INTEGRATION_IDS } }] } });
   await client.externalOrder.deleteMany({ where: { id: { in: ORDER_IDS } } });
+  // (n)'s webhook delivery claim (it would cascade with the store; named so the residue can say so).
+  await client.webhookDelivery.deleteMany({ where: { integrationId: { in: INTEGRATION_IDS } } });
   await client.integration.deleteMany({ where: { id: { in: INTEGRATION_IDS } } });
   await client.userCompany.deleteMany({ where: { userId: { in: USER_IDS } } });
   await client.product_locations.deleteMany({ where: { productId: { in: PRODUCT_IDS } } });
@@ -452,6 +476,9 @@ beforeAll(async () => {
     batchId: string;
   }>;
   linksRoute = (await import("@/app/api/products/[id]/links/route")) as unknown as LinksRoute;
+  webhookRoute = (await import("@/app/api/webhooks/[integrationId]/route")) as unknown as ParamRoute<{
+    integrationId: string;
+  }>;
   // The SAME registry the routes resolved: (l) swaps the session for one call.
   requireApprovedMock = (await import("@/lib/api-utils")).requireApproved as unknown as jest.Mock;
   // The SAME registry the routes resolved: these are the mocks they call (M1b's K-6 pins).
@@ -738,6 +765,29 @@ async function fulfilledSignals(orderId: string) {
   });
   if (row === null) throw new Error(`no order ${orderId}`);
   return row;
+}
+
+/**
+ * FR2 (UF-FD1-1): the store's `order.deleted` delivery for one of this file's
+ * orders, through the REAL webhook route. The body is Base64 HMAC-SHA256
+ * signed with the store's secret, exactly as WooCommerce signs a delivery, and
+ * verified by the REAL adapter (`concurrency-4.test.ts` scenario 11c's idiom).
+ * The dedup key is sha256(body), so each order gets one delivery.
+ */
+async function postDeleteWebhook(orderId: string): Promise<RouteAnswer> {
+  const rawBody = JSON.stringify({ id: `ext-${orderId}` });
+  const request = new NextRequest(`http://concurrency-gate.invalid/api/webhooks/${INT}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "X-WC-Webhook-Signature": createHmac("sha256", UFR_WEBHOOK_SECRET).update(rawBody).digest("base64"),
+      "X-WC-Webhook-Topic": "order.deleted",
+      "X-WC-Webhook-ID": `ufr-wh-${orderId}`,
+    },
+    body: rawBody,
+  });
+  const response = await webhookRoute.POST(request, { params: { integrationId: INT } });
+  return { status: response.status, body: (await response.json()) as Record<string, any> };
 }
 
 /**
@@ -1197,14 +1247,16 @@ describe("the undo fulfilment read on real MySQL, over the real writers' ledgers
     expect(await unfulfilEvents(w.order)).toBe(0);
   });
 
-  test("(n) THE PARTIAL RACE: two flagged POSTs each undoing 2 of 5 (expectedUnits 5), observed queued — one 200, one 409; stock +2 once, fulfilledQty 3, the order no longer fulfilled", async () => {
+  test("(n) THE PARTIAL RACE: two flagged POSTs each undoing 2 of 5 (expectedUnits 5), observed queued — one 200, one 409; stock +2 once, fulfilledQty 3, the order no longer fulfilled but still stocked out, so the store's delete webhook answers protected", async () => {
     const w = WRITE_CASES.n;
     const [n] = w.lines;
     await fulfil(w.order, n.item, 5, L1);
     const reply = await read(w.order);
     expect(reply.lines).toEqual([single(n, P.n, L1, 5)]);
-    expect(await fulfilledSignals(w.order)).toMatchObject({ stockedOut: true, stockedOutBy: ADMIN.id, fulfilledBy: ADMIN.id });
-    expect((await fulfilledSignals(w.order)).fulfilledAt).not.toBeNull();
+    const stamped = await fulfilledSignals(w.order);
+    expect(stamped).toMatchObject({ stockedOut: true, stockedOutBy: ADMIN.id, fulfilledBy: ADMIN.id });
+    expect(stamped.stockedOutAt).not.toBeNull();
+    expect(stamped.fulfilledAt).not.toBeNull();
 
     const before = await stock();
     const { bothQueued, answers } = await raceOnTheOrderLock(w.order, partialBody(reply.lines[0], 2));
@@ -1222,14 +1274,29 @@ describe("the undo fulfilment read on real MySQL, over the real writers' ledgers
     expect(moved(before, await stock())).toEqual({ [`${P.n}@${L1}`]: 2 });
     expect(await fulfilledQty(n.item)).toBe(3);
     expect(await unfulfilEvents(w.order)).toBe(1);
-    // FR1-4: a line is short of its quantity, so the order is no longer stocked out or fulfilled.
-    expect(await fulfilledSignals(w.order)).toEqual({
-      stockedOut: false,
-      stockedOutAt: null,
-      stockedOutBy: null,
+    // FR1-4 as narrowed by FR2 (UF-FD1-1): a line is short of its quantity, so the order is no longer
+    // FULFILLED; but 3 units are still out, so it stays stocked out with the fulfil's own stamps.
+    const signals = await fulfilledSignals(w.order);
+    expect(signals).toEqual({
+      stockedOut: true,
+      stockedOutAt: stamped.stockedOutAt,
+      stockedOutBy: stamped.stockedOutBy,
       fulfilledAt: null,
       fulfilledBy: null,
     });
+    // `stockedOut` is the exact field the store's delete webhook decides `protected` from
+    // (`app/api/webhooks/[integrationId]/route.ts`, `if (existing.stockedOut)`): drive it for real.
+    const deleted = await postDeleteWebhook(w.order);
+    expect(deleted.status).toBe(200);
+    expect(deleted.body).toMatchObject({ success: true, protected: true });
+    expect(deleted.body.deleted).toBeUndefined();
+    // The order and its line are still there, untouched by the delivery, and the claim says it was processed.
+    expect(await fulfilledSignals(w.order)).toEqual(signals);
+    expect(await client.externalOrderItem.count({ where: { orderId: w.order } })).toBe(1);
+    expect(await fulfilledQty(n.item)).toBe(3);
+    expect(
+      await client.webhookDelivery.findMany({ where: { integrationId: INT }, select: { status: true } }),
+    ).toEqual([{ status: "PROCESSED" }]);
     // FR1-5 on the real row: the event says it was ledger-checked.
     const [event] = await client.auditLog.findMany({
       where: { actionType: "EXTERNAL_ORDER_UNFULFILLMENT", entityType: "ORDER", entityId: w.order },
@@ -1322,6 +1389,7 @@ describe("the undo fulfilment read on real MySQL, over the real writers' ledgers
       client.productLink.count({ where: { OR: [{ id: { in: LINK_IDS } }, { integrationId: { in: INTEGRATION_IDS } }] } }),
       client.bundleComponent.count({ where: { productLinkId: { in: LINK_IDS } } }),
       client.externalOrder.count({ where: { id: { in: ORDER_IDS } } }),
+      client.webhookDelivery.count({ where: { integrationId: { in: INTEGRATION_IDS } } }),
       client.integration.count({ where: { id: { in: INTEGRATION_IDS } } }),
       client.userCompany.count({ where: { userId: { in: USER_IDS } } }),
       client.product_locations.count({ where: { productId: { in: PRODUCT_IDS } } }),
@@ -1329,6 +1397,6 @@ describe("the undo fulfilment read on real MySQL, over the real writers' ledgers
       client.user.count({ where: { id: { in: USER_IDS } } }),
       client.company.count({ where: { id: { in: COMPANY_IDS } } }),
     ]);
-    expect(residue).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    expect(residue).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
   });
 });
