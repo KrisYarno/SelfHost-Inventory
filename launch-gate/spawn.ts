@@ -3,7 +3,7 @@
  * pack T8; seam S11).
  *
  * Owns the four disposable resources this gate creates and destroys on EVERY run:
- * a throwaway `mysql:8.4` container, the app under test (`next dev` on 3100), the
+ * a throwaway `mysql:8.4.8` container, the app under test (`next dev` on 3100), the
  * MCP sidecar (3101) and the choreography shim (3102). Nothing here touches the dev
  * compose stack — the container carries a generated name, the processes bind
  * loopback test ports, and `stopAll()` removes all of it.
@@ -51,7 +51,7 @@ export const MCP_PORT = 3101;
 export const SHIM_PORT = 3102;
 export const GATE_PORTS = [APP_PORT, MCP_PORT, SHIM_PORT] as const;
 
-const MYSQL_IMAGE = "mysql:8.4";
+const MYSQL_IMAGE = "mysql:8.4.8";
 const CONTAINER_PREFIX = "launch-gate-";
 const DIST_GATE_PATH = path.join(REPO_ROOT, "mcp", "dist-gate");
 
@@ -107,7 +107,7 @@ export async function preflight(): Promise<void> {
     execFileSync("docker", ["version", "--format", "{{.Server.Version}}"], { stdio: "pipe" });
   } catch {
     throw new Error(
-      "the launch gate needs a working Docker daemon (it boots a throwaway mysql:8.4 " +
+      "the launch gate needs a working Docker daemon (it boots a throwaway mysql:8.4.8 " +
         "container). Start Docker and re-run `node scripts/test-runner.js launch`.",
     );
   }

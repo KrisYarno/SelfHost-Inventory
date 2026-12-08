@@ -1,6 +1,6 @@
 /**
  * concurrency-gate/db.ts — the ONE disposable resource this gate creates and
- * destroys on every run: a throwaway `mysql:8.4` container (plan P-2; pack
+ * destroys on every run: a throwaway `mysql:8.4.8` container (plan P-2; pack
  * C7a.1).
  *
  * Nothing here touches the dev compose stack or StagingProduction. The container
@@ -35,7 +35,7 @@ import {
   writeState,
 } from "./state";
 
-const MYSQL_IMAGE = "mysql:8.4";
+const MYSQL_IMAGE = "mysql:8.4.8";
 
 export const REPO_ROOT = path.resolve(__dirname, "..");
 
@@ -77,7 +77,7 @@ function preflight(): void {
     execFileSync("docker", ["version", "--format", "{{.Server.Version}}"], { stdio: "pipe" });
   } catch {
     throw new Error(
-      "the concurrency gate needs a working Docker daemon (it boots a throwaway mysql:8.4 " +
+      "the concurrency gate needs a working Docker daemon (it boots a throwaway mysql:8.4.8 " +
         "container). Start Docker and re-run `node scripts/test-runner.js concurrency`.",
     );
   }
@@ -163,7 +163,7 @@ export async function bootDatabase(): Promise<string> {
   log(`starting throwaway ${MYSQL_IMAGE} container ${name}`);
 
   const ip = await phase("container boot", async () => {
-    // The IMAGE NAME PRECEDES the server args: everything before `mysql:8.4` is a
+    // The IMAGE NAME PRECEDES the server args: everything before `mysql:8.4.8` is a
     // Docker CLI option, everything after is argv for mysqld inside the container.
     const containerId = execFileSync(
       "docker",

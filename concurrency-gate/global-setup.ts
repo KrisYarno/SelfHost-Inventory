@@ -3,7 +3,7 @@
  *
  * Order is contractual:
  *   fail closed unless the runner minted a state file
- *   -> throwaway mysql:8.4 container + `prisma migrate deploy`
+ *   -> throwaway mysql:8.4.8 container + `prisma migrate deploy`
  *   -> the fixture seed.
  *
  * FAILURE SAFETY (G2P-5): a globalSetup rejection makes jest SKIP globalTeardown

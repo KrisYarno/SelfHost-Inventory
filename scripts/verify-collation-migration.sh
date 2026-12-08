@@ -13,7 +13,7 @@ NEWDIR=$(ls -d prisma/migrations/*_storage_hygiene_collation_indexes 2>/dev/null
 [ -n "$NEWDIR" ] && [ "$(echo "$NEWDIR" | wc -l)" = 1 ] || { echo "COLLATION FIXTURE: FAIL exactly one *_storage_hygiene_collation_indexes dir expected" >&2; exit 1; }
 # chain lengths are DERIVED (the next migration must not turn this fixture red)
 CHAIN_TOTAL=$(ls -d prisma/migrations/*/ | wc -l); CHAIN_MINUS_ONE=$((CHAIN_TOTAL-1))
-docker run -d --name "$NAME" -e MYSQL_ROOT_PASSWORD=proof -e MYSQL_DATABASE=fresh mysql:8.4 >/dev/null
+docker run -d --name "$NAME" -e MYSQL_ROOT_PASSWORD=proof -e MYSQL_DATABASE=fresh mysql:8.4.8 >/dev/null
 n=0; until docker exec "$NAME" mysqladmin ping -uroot -pproof --silent 2>/dev/null; do sleep 2; n=$((n+1)); [ $n -lt 60 ] || { echo "COLLATION FIXTURE: FAIL mysql never answered ping" >&2; exit 1; }; done
 IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$NAME")
 n=0; until [ -n "$IP" ] && bash -c "exec 3<>/dev/tcp/${IP}/3306" 2>/dev/null; do sleep 1; n=$((n+1)); [ $n -lt 120 ] || { echo "COLLATION FIXTURE: FAIL mysql TCP never came up" >&2; exit 1; }; done
