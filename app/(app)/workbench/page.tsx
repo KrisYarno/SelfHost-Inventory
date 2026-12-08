@@ -1675,22 +1675,35 @@ export default function WorkbenchPage() {
             and Complete (2026-12-02 hotfix: on a 1080p screen a full To pack
             list pushed them below the edge, where nothing could scroll to
             them). The top block (the queue and the current order) is the part
-            that gives: it scrolls when the screen is short; the cart keeps a
-            floor of 8rem; the actions never shrink. With room to spare,
-            nothing changes. `min-h-0` lets the stacked tablet layout shrink it
-            too; its own `overflow-y-auto` is the last resort when even the
-            cart's floor and the actions do not fit (a very high zoom). */}
+            that gives; the cart keeps a floor of 8rem; the actions never
+            shrink. With room to spare, nothing changes. `min-h-0` lets the
+            stacked tablet layout shrink it too; its own `overflow-y-auto` is
+            the last resort when even the cart's floor and the actions do not
+            fit (a very high zoom).
+            F3 PANEL-1: inside the top block one flex column runs down to the
+            To pack list's region (the Current Order block, the Tabs root and
+            the To pack panel each `min-h-0`), so when the screen is short the
+            region is the part that shrinks and scrolls, down to its floor,
+            while the queue, the header, the help, Find any order and the
+            search keep their height: one scroller, not a list scrolling
+            inside a scrolling block. Below the region's floor the top block
+            scrolls, as before. The top block owns the border and the paint so
+            they follow its scroll box, and it never scrolls sideways
+            (PANEL-4). */}
         {!isMobile && (
           <div
             data-testid="order-panel"
             className="w-full lg:w-96 border-t lg:border-t-0 lg:border-l border-border bg-muted/5 flex min-h-0 flex-col overflow-y-auto"
           >
-            <div data-testid="order-panel-top" className="min-h-0 shrink overflow-y-auto">
-              {/* Order Queue */}
+            <div
+              data-testid="order-panel-top"
+              className="flex min-h-0 shrink flex-col overflow-y-auto overflow-x-hidden border-b bg-background"
+            >
+              {/* Order Queue: keeps its content height. */}
               <OrderQueue />
 
               {/* Order Header with Order Source Toggle */}
-              <div className="p-4 border-b bg-background">
+              <div className="p-4 flex min-h-0 flex-col">
                 <h2 className="text-lg font-semibold mb-3">Current Order</h2>
 
                 {/* Order Source Tabs — F3 S1 (plan M3-4): To pack first, Manual
@@ -1699,6 +1712,7 @@ export default function WorkbenchPage() {
                   <Tabs
                     value={orderSource}
                     onValueChange={handleOrderSourceChange}
+                    className="flex min-h-0 flex-col"
                   >
                     <TabsList className="w-full mb-3">
                       <TabsTrigger value="wc-order" className="flex-1">To pack</TabsTrigger>
@@ -1719,8 +1733,11 @@ export default function WorkbenchPage() {
                       </div>
                     </TabsContent>
 
-                    {/* To pack tab: the queue (F3 S1, plan M3-3) */}
-                    <TabsContent value="wc-order">
+                    {/* To pack tab: the queue (F3 S1, plan M3-3). F3 PANEL-1
+                        (G1-2): a flex column only while active; Radix keeps
+                        the inactive panel mounted with `hidden`, which a bare
+                        `flex` would override. */}
+                    <TabsContent value="wc-order" className="min-h-0 flex-col data-[state=active]:flex">
                       <ToPackList
                         onOrderSelected={openExternalOrder}
                         selectedOrder={selectedExternalOrder}

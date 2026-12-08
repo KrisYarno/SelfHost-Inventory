@@ -2,8 +2,8 @@
 //
 // 2026-12-02 hotfix (prod 96dde77): THE ORDER PANEL ALWAYS LEAVES ROOM FOR
 // CLEAR AND COMPLETE. The desktop panel is exactly as tall as the screen. On a
-// 1080p screen a full To pack list (its region capped at 40vh) plus the queue
-// and the Current Order header outgrew it: the cart shrank to 0 and the
+// 1080p screen a full To pack list (its region then capped at 40vh) plus the
+// queue and the Current Order header outgrew it: the cart shrank to 0 and the
 // actions were pushed below the edge, clipped by the section's
 // overflow-hidden, with nothing that could scroll to them. Measured on dev in
 // a real browser (1920x940, a full list): Complete's bottom at 1016 px on a
@@ -18,6 +18,18 @@
 // shrink (min-h-0) so the stacked tablet layout fits too, and scrolls itself
 // only when even the cart's floor and the actions do not fit (very high zoom;
 // review G1-3).
+//
+// F3 PANEL-1 (plan REV 1.1): one scroll area. The hotfix left the list (then
+// capped at 40vh) scrolling INSIDE the scrolling top block. Now a flex column
+// runs from the top block down to the list's region: the top block, the
+// Current Order block, the Tabs root and the To pack panel are each a flex
+// column with min-h-0, so the region (pinned with ToPackList's own suite)
+// fills the free space and is the part that shrinks and scrolls. The To pack
+// panel is a flex column only while active (data-[state=active]:flex, never a
+// bare flex: Radix keeps the inactive panel mounted with `hidden`, which a
+// bare flex would override; G1-2); the Manual panel is unchanged. The border
+// and the paint sit on the top block, the scroller (G1-3), and it never
+// scrolls sideways (overflow-x-hidden, PANEL-4).
 
 import * as React from "react";
 import { render, screen, waitFor, within } from "@testing-library/react";
@@ -109,12 +121,66 @@ describe("hotfix 2026-12-02 — the desktop order panel always leaves room for C
     renderPage();
     await waitFor(() => expect(screen.getByTestId("to-pack-list-stub")).toBeInTheDocument());
     const top = screen.getByTestId("order-panel-top");
-    expect(top).toHaveClass("min-h-0", "shrink", "overflow-y-auto");
+    // PANEL-1: a flex column that owns the border and the paint (G1-3) and
+    // never scrolls sideways (PANEL-4).
+    expect(top).toHaveClass(
+      "flex",
+      "flex-col",
+      "min-h-0",
+      "shrink",
+      "overflow-y-auto",
+      "overflow-x-hidden",
+      "border-b",
+      "bg-background",
+    );
     expect(top).not.toHaveClass("shrink-0");
     expect(within(top).getByTestId("order-queue-stub")).toBeInTheDocument();
     expect(within(top).getByRole("heading", { name: "Current Order" })).toBeInTheDocument();
     expect(within(top).getByRole("tab", { name: "To pack" })).toBeInTheDocument();
     expect(within(top).getByTestId("to-pack-list-stub")).toBeInTheDocument();
+  });
+
+  it("PANEL-1: a min-h-0 flex column runs from the top block to the To pack panel; the Manual panel is unchanged", async () => {
+    renderPage();
+    await waitFor(() => expect(screen.getByTestId("to-pack-list-stub")).toBeInTheDocument());
+    const top = screen.getByTestId("order-panel-top");
+
+    // The queue and the Current Order block are the top block's two children,
+    // in that order.
+    expect(Array.from(top.children)).toEqual([
+      screen.getByTestId("order-queue-stub"),
+      within(top).getByRole("heading", { name: "Current Order" }).parentElement,
+    ]);
+
+    // The Current Order block: a flex column that may shrink; the border and
+    // the paint moved to the top block (G1-3).
+    const currentOrder = within(top).getByRole("heading", { name: "Current Order" }).parentElement as HTMLElement;
+    expect(currentOrder.parentElement).toBe(top);
+    expect(currentOrder).toHaveClass("p-4", "flex", "min-h-0", "flex-col");
+    expect(currentOrder).not.toHaveClass("border-b");
+    expect(currentOrder).not.toHaveClass("bg-background");
+
+    // The Tabs root (the tab list's parent): a flex column that may shrink.
+    const tabsRoot = within(top).getByRole("tablist").parentElement as HTMLElement;
+    expect(tabsRoot.parentElement).toBe(currentOrder);
+    expect(tabsRoot).toHaveClass("flex", "min-h-0", "flex-col");
+
+    // The To pack panel: a flex column only while active, never a bare flex.
+    const toPackPanel = screen.getByTestId("to-pack-list-stub").parentElement as HTMLElement;
+    expect(toPackPanel).toHaveAttribute("role", "tabpanel");
+    expect(toPackPanel.parentElement).toBe(tabsRoot);
+    expect(toPackPanel).toHaveAttribute("data-state", "active");
+    expect(toPackPanel).toHaveClass("min-h-0", "flex-col", "data-[state=active]:flex");
+    expect(toPackPanel).not.toHaveClass("flex");
+
+    // The Manual panel: mounted but hidden while To pack is active, and its
+    // classes are TabsContent's own (no flex of any kind).
+    const manualTab = within(top).getByRole("tab", { name: "Manual" });
+    const manualPanel = document.getElementById(manualTab.getAttribute("aria-controls") ?? "") as HTMLElement;
+    expect(manualPanel).not.toBeNull();
+    expect(manualPanel.parentElement).toBe(tabsRoot);
+    expect(manualPanel).toHaveAttribute("hidden");
+    expect(manualPanel.className).not.toMatch(/flex|min-h-0/);
   });
 
   it("the cart keeps a floor and takes the spare room", async () => {

@@ -58,6 +58,7 @@ import {
   makeQueueListReply,
   makeQueueRow,
 } from "../../fixtures/workbench-queue";
+import { shrinkableChildren } from "../../support/flex-shrink";
 
 // ---------------------------------------------------------------------------
 // Radix's menu in jsdom (the recipe of product-actions-menu.test.tsx)
@@ -439,6 +440,12 @@ describe("[A2-7, FV-9, FV-12] the lines, from the To pack read's echo", () => {
     const stale = await screen.findByText(/couldn't refresh/);
     expect(stale.compareDocumentPosition(scopeLine()!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(scopeLine()).toHaveTextContent("Showing Awake only.");
+    // F3 PANEL-1 CR-5 (FD1-2): the stale and scope lines are direct children of
+    // the list's flex column and keep their content height; only the region shrinks.
+    const listRoot = region().parentElement as HTMLElement;
+    expect(stale.parentElement).toBe(listRoot);
+    expect(scopeLine()!.parentElement).toBe(listRoot);
+    expect(shrinkableChildren(listRoot, region())).toEqual([]);
   });
 
   it("named, several: names in the list's order", async () => {
@@ -458,6 +465,10 @@ describe("[A2-7, FV-9, FV-12] the lines, from the To pack read's echo", () => {
     // Directly under the header row: the row holding Find any order comes right before it.
     expect(notLoaded.previousElementSibling!.contains(screen.getByRole("button", { name: "Find any order" }))).toBe(true);
     expect(within(notLoaded.parentElement!).queryByRole("button", { name: /retry/i })).toBeNull();
+    // F3 PANEL-1 CR-5 (FD1-2): the "Couldn't load" and scope lines keep their content height too.
+    expect(notLoaded.parentElement).toBe(region().parentElement);
+    expect(scopeLine()!.parentElement).toBe(region().parentElement);
+    expect(shrinkableChildren(region().parentElement!, region())).toEqual([]);
     // The choice still went out: the server checks it.
     expect(listCalls("to-pack")[0].searchParams.get("companies")).toBe("co-b");
   });

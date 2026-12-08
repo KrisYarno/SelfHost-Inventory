@@ -1,18 +1,14 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useWorkbench } from "@/hooks/use-workbench";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { ChevronDown, ChevronUp, ListOrdered, Plus, X } from "lucide-react";
-import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 
 export function OrderQueue() {
-  const [isExpanded, setIsExpanded] = useState(true);
-  const [inputValue, setInputValue] = useState("");
-
   const {
     orderQueue,
     orderReference,
@@ -24,6 +20,18 @@ export function OrderQueue() {
 
   const queuePosition = getQueuePosition();
   const totalInQueue = orderQueue.length;
+  const hasQueued = totalInQueue > 0;
+
+  // F3 PANEL-1 (Kris P-1, G1-5): collapsed when nothing is queued, so the
+  // panel's room goes to To pack. It opens by itself when the queue goes from
+  // empty to non-empty (a belt: today a reference is queued only from this
+  // queue's own input, which is open), and it never closes by itself.
+  const [isExpanded, setIsExpanded] = useState(() => hasQueued);
+  const [inputValue, setInputValue] = useState("");
+
+  useEffect(() => {
+    if (hasQueued) setIsExpanded(true);
+  }, [hasQueued]);
 
   const handleAdd = () => {
     const trimmed = inputValue.trim();
@@ -52,6 +60,8 @@ export function OrderQueue() {
     <div className="border-b bg-background">
       {/* Collapsible Header */}
       <button
+        type="button"
+        aria-expanded={isExpanded}
         onClick={() => setIsExpanded(!isExpanded)}
         className="w-full flex items-center justify-between p-4 hover:bg-muted/50 transition-colors"
       >
@@ -76,13 +86,9 @@ export function OrderQueue() {
         )}
       </button>
 
-      {/* Collapsible Content */}
-      <div
-        className={cn(
-          "overflow-hidden transition-all duration-200",
-          isExpanded ? "max-h-80" : "max-h-0"
-        )}
-      >
+      {/* Collapsible Content: not rendered while collapsed (G1-4), so no
+          hidden control sits in the tab order. */}
+      {isExpanded && (
         <div className="px-4 pb-4 space-y-3">
           {/* Add to Queue Input */}
           <div className="flex gap-2">
@@ -157,7 +163,7 @@ export function OrderQueue() {
             </p>
           )}
         </div>
-      </div>
+      )}
     </div>
   );
 }
