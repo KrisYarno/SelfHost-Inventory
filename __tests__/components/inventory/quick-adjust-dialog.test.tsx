@@ -26,6 +26,10 @@
  * the field gate, the two new 409 notices) and its FR2 pins (row 130: the 409
  * notice kept until the count is edited, the draft it keeps open, the version
  * read that never retries on its own) close that section.
+ *
+ * The undo-fulfilment plan's U-8 — the Note nudge ("Is {n} the order
+ * number?") under Remove + Order with an empty order field — is the very last
+ * section.
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -2951,5 +2955,188 @@ describe("the count: dismissal", () => {
     expect(screen.getByRole("button", { name: "Remove" })).toHaveAttribute("aria-pressed", "true");
     await tapCount(user);
     expect(countField()).toHaveValue("");
+  });
+});
+
+// ===========================================================================
+// THE NOTE NUDGE (undo-fulfilment plan U-8, K-4; R-1 (a))
+// ===========================================================================
+//
+// Order #1041 was removed with "1041" typed in the Note instead of the order
+// field, saved unlinked, and completed again later. Under Remove + Order with
+// the order field EMPTY, a Note holding exactly one plausible order number
+// (`orderNumberInNote`, pinned in its own unit suite) gets asked about it, in
+// the "won't be linked" line's place, with `Use {n}`. `Use` takes the typed
+// path; it never edits the Note, and the nudge never blocks the save.
+//
+// While it shows, the footer holds a THIRD button ahead of Cancel, so the
+// action is found here by its name, never by `actionButton()`'s position.
+
+const NUDGE_1041 = "Is 1041 the order number? Put it in the order field to link it.";
+const NOT_LINKED = "No order number — this removal won't be linked to an order.";
+const useNoteNumber = () => screen.queryByTestId("adjust-use-note-number");
+const removeThree = () => within(footer()).getByRole("button", { name: "Remove 3 units" });
+
+/** Remove + Order, quantity 3, and the Note typed. */
+async function nudgeReady(user: User, note: string) {
+  await ready(user);
+  await intoOrder(user);
+  await user.type(noteField(), note);
+}
+
+describe("the Note nudge (U-8)", () => {
+  it("Remove + Order + a Note of `order #1041` + an empty field: the nudge REPLACES the won't-be-linked line, with `Use 1041`", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    await ready(user);
+    await intoOrder(user);
+    expect(orderLine()).toBe(NOT_LINKED);
+
+    await user.type(noteField(), "order #1041");
+    expect(orderLine()).toBe(NUDGE_1041);
+    expect(screen.getAllByTestId("adjust-order-line")).toHaveLength(1);
+    expect(document.body).not.toHaveTextContent("won't be linked");
+
+    const use = within(footer()).getByRole("button", { name: "Use 1041" });
+    expect(use).toBe(useNoteNumber());
+    expect(use).toHaveAttribute("type", "button");
+    expect(use).toHaveClass("min-h-[44px]");
+    // `variant="outline" size="sm"`.
+    expect(use).toHaveClass("border-input", "h-8", "text-xs");
+  });
+
+  it("two candidates (`1041 and 1042`): the won't-be-linked line, and no button", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    await nudgeReady(user, "1041 and 1042");
+    expect(orderLine()).toBe(NOT_LINKED);
+    expect(useNoteNumber()).toBeNull();
+  });
+
+  it("no candidate (`1 damaged`): the won't-be-linked line, and no button", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    await nudgeReady(user, "1 damaged");
+    expect(orderLine()).toBe(NOT_LINKED);
+    expect(useNoteNumber()).toBeNull();
+  });
+
+  it("the Note is read as it stands: the nudge follows its edits", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    await nudgeReady(user, "1041 and 1042");
+    expect(useNoteNumber()).toBeNull();
+    await user.clear(noteField());
+    await user.type(noteField(), "  #1041  ");
+    expect(orderLine()).toBe(NUDGE_1041);
+    await user.type(noteField(), "1042");
+    expect(orderLine()).toBe(NOT_LINKED);
+    expect(useNoteNumber()).toBeNull();
+  });
+
+  it.each([
+    ["no chip", null],
+    ["Other", "Other"],
+    ["Damage / loss", "Damage / loss"],
+  ])("under %s: no nudge (no order line at all)", async (_label, chip) => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    await ready(user);
+    if (chip) await tapChip(user, chip);
+    await user.type(noteField(), "order #1041");
+    expect(orderLine()).toBeNull();
+    expect(useNoteNumber()).toBeNull();
+  });
+
+  it("under Add and under Count: no nudge; back on Remove + Order it returns (hide, don't clear)", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    await nudgeReady(user, "order #1041");
+    expect(orderLine()).toBe(NUDGE_1041);
+
+    await tapDirection(user, "Add");
+    expect(orderLine()).toBeNull();
+    expect(useNoteNumber()).toBeNull();
+
+    await tapCount(user);
+    await stockReady();
+    expect(orderLine()).toBeNull();
+    expect(useNoteNumber()).toBeNull();
+
+    await tapDirection(user, "Remove");
+    expect(orderLine()).toBe(NUDGE_1041);
+    expect(useNoteNumber()).not.toBeNull();
+  });
+
+  it("a typed number (`2000`) hides it; clearing the field brings it back", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    await nudgeReady(user, "order #1041");
+    await typeOrder(user, "2000");
+    expect(orderLine()).toBe("Order number to save: 2000");
+    expect(useNoteNumber()).toBeNull();
+
+    await user.clear(orderField());
+    expect(orderLine()).toBe(NUDGE_1041);
+    expect(useNoteNumber()).not.toBeNull();
+  });
+
+  it("text that is not an order number hides it too (the field's own blocker shows)", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    await nudgeReady(user, "order #1041");
+    await user.type(orderField(), "x");
+    expect(orderLine()).toBeNull();
+    expect(useNoteNumber()).toBeNull();
+    expect(message()).toBe("Order number: 1–20 digits only — fix it or clear it.");
+  });
+
+  it("a pick hides it; Change back to the empty field brings it back", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    await nudgeReady(user, "order #1041");
+    await pickOrder(user);
+    expect(orderLine()).toBe("Order 2044 · North Shop");
+    expect(useNoteNumber()).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Change" }));
+    await user.clear(orderField());
+    expect(orderLine()).toBe(NUDGE_1041);
+  });
+
+  it("`Use 1041` fills the field; the line becomes the number to save; the Note is unchanged", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    await nudgeReady(user, "order #1041");
+    await user.click(within(footer()).getByRole("button", { name: "Use 1041" }));
+
+    expect(orderField()).toHaveValue("1041");
+    expect(orderLine()).toBe("Order number to save: 1041");
+    expect(useNoteNumber()).toBeNull();
+    expect(noteField()).toHaveValue("order #1041");
+    await waitFor(() => expect(screen.getByTestId("order-number-status")).not.toHaveTextContent("Checking…"));
+  });
+
+  it("saving after `Use 1041`: `orderReference: \"1041\"` and the Note as typed, no `selectedExternalOrderId`", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    await nudgeReady(user, "order #1041");
+    await user.click(within(footer()).getByRole("button", { name: "Use 1041" }));
+    await waitFor(() => expect(screen.getByTestId("order-number-status")).not.toHaveTextContent("Checking…"));
+
+    const body = await submit(user);
+    expect(body).toEqual({
+      productId: 42,
+      locationId: 2,
+      delta: -3,
+      intent: "order",
+      orderReference: "1041",
+      notes: "order #1041",
+    });
+    expect("selectedExternalOrderId" in body).toBe(false);
+  });
+
+  it("the nudge blocks nothing: Save is enabled while it shows, and saving untapped links nothing", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    await nudgeReady(user, "order #1041");
+    expect(useNoteNumber()).not.toBeNull();
+    expect(removeThree()).toBeEnabled();
+    expect(message()).toBeNull();
+
+    await user.click(removeThree());
+    await waitFor(() => expect(adjustCalls()).toHaveLength(1));
+    const body = bodyOf(adjustCalls()[0]);
+    expect(body).toEqual({ productId: 42, locationId: 2, delta: -3, intent: "order", notes: "order #1041" });
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledTimes(1));
+    expect(toastSuccess.mock.calls[0]).toEqual(["Removed 3 units of AOD 2mg at Office — not linked to an order."]);
   });
 });
