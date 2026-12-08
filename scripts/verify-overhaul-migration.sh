@@ -31,7 +31,7 @@ FIRST_STMT=$(grep -v '^--' "$NEWDIR/migration.sql" | grep -v '^[[:space:]]*$' | 
 WANT_FIRST='ALTER TABLE `inbound_shipments` ADD COLUMN `feesCents` INTEGER NULL,'
 [ "$FIRST_STMT" = "$WANT_FIRST" ] || { echo "OVERHAUL FIXTURE: FAIL [first statement pin] the migration no longer starts with inbound_shipments.feesCents; got: $FIRST_STMT" >&2; exit 1; }
 
-docker run -d --name "$NAME" -e MYSQL_ROOT_PASSWORD=proof -e MYSQL_DATABASE=fresh mysql:8.4 >/dev/null
+docker run -d --name "$NAME" -e MYSQL_ROOT_PASSWORD=proof -e MYSQL_DATABASE=fresh mysql:8.4.8 >/dev/null
 n=0; until docker exec "$NAME" mysqladmin ping -uroot -pproof --silent 2>/dev/null; do sleep 2; n=$((n+1)); [ $n -lt 60 ] || { echo "OVERHAUL FIXTURE: FAIL mysql never answered ping" >&2; exit 1; }; done
 IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$NAME")
 # The docker entrypoint answers `mysqladmin ping` over its socket during init, BEFORE TCP is up.

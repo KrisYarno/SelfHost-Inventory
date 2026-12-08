@@ -3,7 +3,7 @@
  *
  * Order is contractual:
  *   preflight (docker + ports, FAIL CLOSED with an actionable message)
- *   -> throwaway mysql:8.4 container + `prisma migrate deploy` + the sentinel seed
+ *   -> throwaway mysql:8.4.8 container + `prisma migrate deploy` + the sentinel seed
  *   -> the D8 checksum BASELINE (captured before ANY test file runs, so the bracket
  *      is independent of jest's file ordering)
  *   -> shim + MCP + app, each polled to readiness
