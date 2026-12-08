@@ -109,7 +109,7 @@ const LINE_KEYS = exactKeys<UndoLine>()([
   "maxUnits",
   "isBundle",
 ] as const);
-const COMPONENT_KEYS = exactKeys<UndoComponent>()(["productId", "productName", "units"] as const);
+const COMPONENT_KEYS = exactKeys<UndoComponent>()(["productId", "productName", "units", "perBundle"] as const);
 const REFUSED_KEYS = exactKeys<UndoRefusedLine>()(["itemId", "lineName", "reason"] as const);
 const MANUAL_LEG_KEYS = exactKeys<NonNullable<UndoFulfilmentReply["manualLeg"]>>()(["units"] as const);
 
@@ -241,7 +241,7 @@ type FakeRow = {
   logType: string;
   changeTime: Date;
 };
-type FakeAudit = { id: number; batchId: string; actionType: string } & typeof AUDIT_PII;
+type FakeAudit = { id: number; batchId: string | null; actionType: string; entityType: string } & typeof AUDIT_PII;
 type FakeAttempt = { id: number; batchId: string; evidence: string | null; attemptedAt: Date };
 
 type FakeDb = {
@@ -259,6 +259,14 @@ type FakeDb = {
  * The rich order: a single line fulfilled at L1 (undoable), a bundle at L1
  * (undoable), an unmapped line, a line split across L1/L2, a line at 0
  * (nowhere), and a manual leg of 4 units with one batch reverse of 1.
+ *
+ * The unmapped line c's fulfil units (3 of product 4) sit on a product no line
+ * expects. Line c is REFUSED, so the counted manual leg stands (FR1-3, the
+ * narrow rule); the pruned-line case is its own wire pin below.
+ *
+ * Its fulfil events are `ORDER` events whose `entityId` is the audit PII
+ * marker, so the completeness read (FR1-2, by entity) finds none of them; the
+ * completeness verdict on the wire is its own case below.
  */
 function seed(order: Partial<FakeOrder> = {}): FakeDb {
   let rowId = 100;
@@ -314,7 +322,7 @@ function seed(order: Partial<FakeOrder> = {}): FakeDb {
   };
   const fulfil = (batchId: string, takes: Array<[number, number, number]>) => {
     rows(batchId, "SALE", takes, -1);
-    data.audit.push({ id: auditId++, batchId, actionType: "EXTERNAL_ORDER_FULFILLMENT", ...AUDIT_PII });
+    data.audit.push({ id: auditId++, batchId, actionType: "EXTERNAL_ORDER_FULFILLMENT", entityType: "ORDER", ...AUDIT_PII });
     data.attempts.push({ id: attemptId++, batchId, evidence: "fulfillment", attemptedAt: at() });
   };
 
@@ -339,9 +347,10 @@ function seed(order: Partial<FakeOrder> = {}): FakeDb {
   data.attempts.push({ id: attemptId++, batchId: "m1", evidence: "selected", attemptedAt: at() });
   rows("m2", "ADJUSTMENT", [[7, L2, 2]], -1);
   rows("r1", "CORRECTION", [[7, L2, 1]], 1);
-  data.audit.push({ id: auditId++, batchId: "r1", actionType: "INVENTORY_BATCH_REVERSE", ...AUDIT_PII });
+  data.audit.push({ id: auditId++, batchId: "r1", actionType: "INVENTORY_BATCH_REVERSE", entityType: "INVENTORY", ...AUDIT_PII });
   return data;
 }
+
 
 const ROWS_SQL_TEXT = undoRowsSql("x", 1).sql;
 const isPopulation = (row: FakeRow) =>
@@ -375,11 +384,24 @@ function install(data: FakeDb): void {
       .slice(0, limit)
       .map((row) => ({ ...row }));
   });
+  // Two reads: the batches' evidence (by batch id) and the completeness read (by entity, FR1-2).
   db.auditLog.findMany.mockImplementation(
-    async ({ where }: { where: { batchId: { in: string[] }; actionType: { in: string[] } } }) =>
+    async ({
+      where,
+      take,
+    }: {
+      where: { batchId?: { in: string[] }; entityType?: string; entityId?: string; actionType: { in: string[] } };
+      take?: number;
+    }) =>
       data.audit
-        .filter((row) => where.batchId.in.includes(row.batchId) && where.actionType.in.includes(row.actionType))
+        .filter(
+          (row) =>
+            (where.batchId === undefined || (row.batchId !== null && where.batchId.in.includes(row.batchId))) &&
+            (where.entityType === undefined || (row.entityType === where.entityType && row.entityId === where.entityId)) &&
+            where.actionType.in.includes(row.actionType),
+        )
         .sort((a, b) => a.id - b.id)
+        .slice(0, take)
         .map((row) => ({ ...row })),
   );
   db.orderAttributionAttempt.findMany.mockImplementation(async ({ where }: { where: { batchId: { in: string[] } } }) =>
@@ -607,6 +629,8 @@ describe("scope, before any other read (K-2: any approved member)", () => {
     expect(res.body.orderId).toBe(ORDER);
     expect(db.externalOrderItem.findMany.mock.calls[0][0].where.orderId).toBe(ORDER);
     expect(db.$queryRaw.mock.calls[0][0].values[0]).toBe(ORDER);
+    // FR1-2: the completeness read names the order by the canonical id.
+    expect(db.auditLog.findMany.mock.calls[1][0].where).toMatchObject({ entityType: "ORDER", entityId: ORDER });
   });
 });
 
@@ -685,8 +709,8 @@ describe("the reply", () => {
           productId: null,
           productName: null,
           components: [
-            { productId: 5, productName: "Product 5", units: 1 },
-            { productId: 6, productName: "Product 6", units: 2 },
+            { productId: 5, productName: "Product 5", units: 1, perBundle: 1 },
+            { productId: 6, productName: "Product 6", units: 2, perBundle: 2 },
           ],
           locationId: L1,
           locationName: "Main",
@@ -716,10 +740,19 @@ describe("the reply", () => {
     });
     expect(options.timeout).toBeGreaterThanOrEqual(500);
     expect(options.timeout).toBeLessThanOrEqual(READ_BUDGET_MS);
-    const order = READ_FNS().map((fn) => {
-      expect(fn).toHaveBeenCalledTimes(1);
-      return fn.mock.invocationCallOrder[0];
-    });
+    // Every read once, the audit table twice (FR1-2): the evidence, then the completeness read.
+    for (const fn of READ_FNS()) expect(fn).toHaveBeenCalledTimes(fn === db.auditLog.findMany ? 2 : 1);
+    const order = [
+      db.externalOrder.findUnique.mock.invocationCallOrder[0],
+      db.userCompany.findFirst.mock.invocationCallOrder[0],
+      db.externalOrderItem.findMany.mock.invocationCallOrder[0],
+      db.$queryRaw.mock.invocationCallOrder[0],
+      db.auditLog.findMany.mock.invocationCallOrder[0],
+      db.orderAttributionAttempt.findMany.mock.invocationCallOrder[0],
+      db.auditLog.findMany.mock.invocationCallOrder[1],
+      db.product.findMany.mock.invocationCallOrder[0],
+      db.location.findMany.mock.invocationCallOrder[0],
+    ];
     expect(db.$transaction.mock.invocationCallOrder[0]).toBeLessThan(order[0]);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
   });
@@ -748,6 +781,59 @@ describe("the reply", () => {
     install(seed({ internalStatus: "cancelled" }));
     const res = await get();
     expect(sorted(Object.keys(res.body))).toEqual(sorted(REPLY_KEYS));
+    expect(isUndoFulfilmentReply(res.body)).toBe(true);
+  });
+
+  it("FR1-6 on the wire: a bundle line's components carry perBundle; units = maxUnits x perBundle", async () => {
+    const data = seed();
+    data.items.find((i) => i.id === "b")!.fulfilledQty = 2;
+    for (const row of data.rows) if (row.batchId === "f1" && (row.productId === 5 || row.productId === 6)) row.delta *= 2;
+    install(data);
+    const res = await get();
+    expect(res.status).toBe(200);
+    expect(res.body.lines.find((line: UndoLine) => line.itemId === "b")).toMatchObject({
+      maxUnits: 2,
+      components: [
+        { productId: 5, productName: "Product 5", units: 2, perBundle: 1 },
+        { productId: 6, productName: "Product 6", units: 4, perBundle: 2 },
+      ],
+    });
+    expect(isUndoFulfilmentReply(res.body)).toBe(true);
+  });
+
+  it("FR1-3 on the wire: lines c and d pruned by the store sync, nothing refused — their fulfil units on products no line expects make the manual leg unknown; the lines stand", async () => {
+    const data = seed();
+    // The sync deleted the two lines; their stamped fulfil rows (products 4 and 2) stay in the ledger.
+    data.items = data.items.filter((i) => i.id !== "c" && i.id !== "d");
+    install(data);
+    const res = await get();
+    expect(res.status).toBe(200);
+    expect(res.body.refused).toEqual([]);
+    expect(res.body.lines.map((line: UndoLine) => line.itemId)).toEqual(["a", "b"]);
+    expect(res.body.manualLeg).toBeNull();
+    expect(isUndoFulfilmentReply(res.body)).toBe(true);
+  });
+
+  it("FR1-2 on the wire: an ORDER fulfil event whose batch is not in the stamped ledger refuses EVERY fulfilled line untraceable; the manual leg as computed", async () => {
+    const data = seed();
+    data.audit.push({
+      id: 900,
+      batchId: "f-before-stamping",
+      actionType: "EXTERNAL_ORDER_FULFILLMENT",
+      entityType: "ORDER",
+      ...AUDIT_PII,
+      entityId: ORDER,
+    });
+    install(data);
+    const res = await get();
+    expect(res.status).toBe(200);
+    expect(res.body.lines).toEqual([]);
+    expect(res.body.refused).toEqual(
+      ["a", "b", "c", "d"].map((itemId) => ({ itemId, lineName: `Line ${itemId}`, reason: "untraceable" })),
+    );
+    expect(res.body.manualLeg).toEqual({ units: 4 });
+    expect(db.product.findMany).not.toHaveBeenCalled();
+    expect(db.location.findMany).not.toHaveBeenCalled();
     expect(isUndoFulfilmentReply(res.body)).toBe(true);
   });
 
@@ -862,7 +948,7 @@ describe("isUndoFulfilmentReply", () => {
         lineName: "Line b",
         productId: null,
         productName: null,
-        components: [{ productId: 5, productName: "Product 5", units: 1 }],
+        components: [{ productId: 5, productName: "Product 5", units: 1, perBundle: 1 }],
         locationId: 3,
         locationName: "Main",
         maxUnits: 1,
@@ -891,6 +977,21 @@ describe("isUndoFulfilmentReply", () => {
     ["a bundle with a productId", () => ({ ...good(), lines: [{ ...good().lines[1], productId: 5 }] })],
     ["a bundle with no components", () => ({ ...good(), lines: [{ ...good().lines[1], components: [] }] })],
     ["a single line with components", () => ({ ...good(), lines: [{ ...good().lines[0], components: [] }] })],
+    ...(
+      [
+        ["no perBundle", undefined],
+        ["a zero perBundle", 0],
+        ["a negative perBundle", -1],
+        ["a fractional perBundle", 1.5],
+        ["a string perBundle", "1"],
+      ] as const
+    ).map(([label, perBundle]): [string, () => any] => [
+      `a bundle component with ${label} (FR1-6)`,
+      () => ({
+        ...good(),
+        lines: [good().lines[0], { ...good().lines[1], components: [{ ...good().lines[1].components[0], perBundle }] }],
+      }),
+    ]),
     ["a non-boolean cancelled", () => ({ ...good(), cancelled: "no" })],
   ])("rejects %s", (_label, make) => {
     expect(isUndoFulfilmentReply(make())).toBe(false);

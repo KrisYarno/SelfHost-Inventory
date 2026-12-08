@@ -82,3 +82,23 @@ describe('orderNumberInNote — the boundaries', () => {
     expect(orderNumberInNote(note)).toBe(expected);
   });
 });
+
+describe('orderNumberInNote — a list of numbers in one token (FR1-7, UF-CR-6a)', () => {
+  it.each<[string, string | null]>([
+    // Every part 3+ digits: a list, so two or more on its own.
+    ['1041,1042', null],
+    ['1041,1042 1043', null],
+    ['1043 1041,1042', null],
+    ['1041.1042', null],
+    ['#1041,1042,1043', null],
+    ['100,000 for 1041', null],
+    // Any part under 3 digits: one number with a separator, not counted.
+    ['100.00 1043', '1043'],
+    ['1,041 1043', '1043'],
+    ['1041.5 1043', '1043'],
+    // Attached to a letter: no token at all, so not a list either.
+    ['x1041,1042 1043', '1043'],
+  ])('%j → %j', (note, expected) => {
+    expect(orderNumberInNote(note)).toBe(expected);
+  });
+});

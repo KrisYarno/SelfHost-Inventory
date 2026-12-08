@@ -56,6 +56,27 @@
  *       DETERMINISTICALLY the 409; the stock restored once;
  *   (j) a bundle undone under the flag at its ONE location (L2, never a
  *       default): every component restored there, exactly.
+ *
+ * THE FIX ROUND (FR1, after the server-side code review):
+ *   (k) a REMAP through the real product-links route (DELETE the line's link,
+ *       POST a link for the same store product to another product, whose
+ *       backfill re-links the line): the read refuses the line `untraceable`
+ *       and, the line being refused, the manual leg keeps its count (FR1-3's
+ *       narrow rule); a flagged POST with the old product is the 409;
+ *   (l) a NON-ADMIN member's flagged POST: 200, written as that member;
+ *   (m) cancelled ON THE WIRE: a native-cancelled order with a paid internal
+ *       status, POSTed with the flag through the real handler, is a 400
+ *       `ORDER_CANCELLED` with exactly `{ error, code }`, CHECKSUM-identical;
+ *   (n) THE PARTIAL RACE (FR1-1, FR1-4): two flagged POSTs each undoing 2 of 5
+ *       with `expectedUnits: 5`, observed queued as in (i): one 200, one 409;
+ *       the stock +2 once, `fulfilledQty` 3, and the order no longer
+ *       stocked-out or fulfilled;
+ *   (o) a re-sent identical partial body after a success (FR1-1): the 409,
+ *       CHECKSUM-identical;
+ *   (p) a pre-stamping history (FR1-2): the same ledger, offered while its
+ *       older fulfil and undo rows are stamped to the order, refused once they
+ *       are not (the shape written before the rows were stamped), and the
+ *       flagged POST of what was offered is the 409.
  * They live in this file, not their own, so the lane keeps ONE fixture
  * products writer for `no-mirror-writes.test.ts`'s allowlist to name.
  *
@@ -73,11 +94,13 @@
  * the egress mock held is the last test. Both pushes are jest.fns, so the
  * write cases also prove K-6 on the real route.
  *
- * ISOLATION: users 9501-9503, products 9501-9513, and every company,
+ * ISOLATION: users 9501-9503, products 9501-9520, and every company,
  * integration, link, order and item id prefixed `ufr-` (no other gate file
  * names a 95xx id or a `ufr-` id, grepped 2026-12-07). Everything the routes
- * wrote is taken back in `afterAll` by those ids and by the batch ids derived
- * from this file's own ledger rows; the last test proves the residue is zero,
+ * wrote is taken back in `afterAll` by those ids, by the batch ids derived
+ * from this file's own ledger rows, by this file's store (the link (k)'s
+ * POST mints) and by this file's users (the mapping events (k) files); the
+ * last test proves the residue is zero,
  * so no table-wide count another gate file pins (`concurrency.test.ts`
  * scenario 2's absolute audit count) moves.
  *
@@ -102,9 +125,21 @@ const mockUfrSession = {
   defaultLocationId: 1,
 };
 
+/** (l): a member of the order's company, not an admin (a real user row). */
+const mockUfrMemberSession = {
+  id: 9502,
+  email: "ufr-user-9502@concurrency.invalid",
+  name: "UFR Member",
+  isAdmin: false,
+  isApproved: true,
+  defaultLocationId: 1,
+};
+
 jest.mock("@/lib/api-utils", () => ({
   ...jest.requireActual("@/lib/api-utils"),
   requireApproved: jest.fn(async () => ({ user: mockUfrSession })),
+  // (k): the product-links route asks for an admin; the real one would call the real session.
+  requireAdmin: jest.fn(async () => ({ user: mockUfrSession })),
   requireCSRF: jest.fn(async () => undefined),
 }));
 
@@ -128,6 +163,9 @@ type GuardModule = typeof import("@/types/undo-fulfilment");
 type PiiModule = typeof import("@/lib/reconciliation/pii");
 type SingleArgRoute = { POST: (request: NextRequest) => Promise<Response> };
 type ParamRoute<P> = { POST: (request: NextRequest, ctx: { params: P }) => Promise<Response> };
+type LinksRoute = ParamRoute<{ id: string }> & {
+  DELETE: (request: NextRequest, ctx: { params: { id: string } }) => Promise<Response>;
+};
 
 let undo: UndoModule;
 let guard: GuardModule;
@@ -136,6 +174,8 @@ let fulfillRoute: ParamRoute<{ orderId: string }>;
 let unfulfillRoute: ParamRoute<{ orderId: string }>;
 let deductSimpleRoute: SingleArgRoute;
 let reverseRoute: ParamRoute<{ batchId: string }>;
+let linksRoute: LinksRoute;
+let requireApprovedMock: jest.Mock;
 let pushOrderStatus: jest.Mock;
 let pushStock: jest.Mock;
 let client: PrismaClient;
@@ -179,6 +219,14 @@ const P = {
   i: 9511,
   j1: 9512,
   j2: 9513,
+  // FR1's cases: (k) is remapped from k to k2.
+  k: 9514,
+  k2: 9515,
+  l: 9516,
+  m: 9517,
+  n: 9518,
+  o: 9519,
+  p: 9520,
 } as const;
 const PRODUCT_IDS: number[] = Object.values(P);
 const productName = (id: number) => `UFR product ${id}`;
@@ -193,8 +241,8 @@ const CASES = {
 };
 type WriteLine = { item: string; link: string; quantity: number; productId: number | null };
 
-/** M1b's write cases: one order each; (g) carries TWO single lines, (j) one bundle line. */
-const WRITE_CASES: Record<"g" | "h" | "i" | "j", { order: string; lines: WriteLine[] }> = {
+/** M1b's and FR1's write cases: one order each; (g) carries TWO single lines, (j) one bundle line. */
+const WRITE_CASES: Record<"g" | "h" | "i" | "j" | "k" | "l" | "m" | "n" | "o" | "p", { order: string; lines: WriteLine[] }> = {
   g: {
     order: "ufr-order-g",
     lines: [
@@ -205,6 +253,12 @@ const WRITE_CASES: Record<"g" | "h" | "i" | "j", { order: string; lines: WriteLi
   h: { order: "ufr-order-h", lines: [{ item: "ufr-item-h", link: "ufr-link-h", quantity: 2, productId: P.h }] },
   i: { order: "ufr-order-i", lines: [{ item: "ufr-item-i", link: "ufr-link-i", quantity: 4, productId: P.i }] },
   j: { order: "ufr-order-j", lines: [{ item: "ufr-item-j", link: "ufr-link-j", quantity: 2, productId: null }] },
+  k: { order: "ufr-order-k", lines: [{ item: "ufr-item-k", link: "ufr-link-k", quantity: 2, productId: P.k }] },
+  l: { order: "ufr-order-l", lines: [{ item: "ufr-item-l", link: "ufr-link-l", quantity: 2, productId: P.l }] },
+  m: { order: "ufr-order-m", lines: [{ item: "ufr-item-m", link: "ufr-link-m", quantity: 2, productId: P.m }] },
+  n: { order: "ufr-order-n", lines: [{ item: "ufr-item-n", link: "ufr-link-n", quantity: 5, productId: P.n }] },
+  o: { order: "ufr-order-o", lines: [{ item: "ufr-item-o", link: "ufr-link-o", quantity: 5, productId: P.o }] },
+  p: { order: "ufr-order-p", lines: [{ item: "ufr-item-p", link: "ufr-link-p", quantity: 4, productId: P.p }] },
 };
 const WRITE_LINES = Object.values(WRITE_CASES).flatMap((w) => w.lines.map((line) => ({ ...line, order: w.order })));
 const WRITE_ORDER_IDS = Object.values(WRITE_CASES).map((w) => w.order);
@@ -357,11 +411,18 @@ async function removeFixture(): Promise<void> {
   await client.inventory_logs.deleteMany({ where: { productId: { in: PRODUCT_IDS } } });
   await client.orderAttributionAttempt.deleteMany({ where: { batchId: { in: batchIds } } });
   await client.auditLog.deleteMany({
-    where: { OR: [{ batchId: { in: batchIds } }, { entityType: "ORDER", entityId: { in: ORDER_IDS } }] },
+    where: {
+      OR: [
+        { batchId: { in: batchIds } },
+        { entityType: "ORDER", entityId: { in: ORDER_IDS } },
+        // (k)'s MAPPING events, filed by this file's admin.
+        { userId: { in: USER_IDS } },
+      ],
+    },
   });
   await client.externalOrderItem.deleteMany({ where: { id: { in: ITEM_IDS } } });
-  // The links' BundleComponents cascade.
-  await client.productLink.deleteMany({ where: { id: { in: LINK_IDS } } });
+  // The links' BundleComponents cascade; (k)'s POST minted one more link under this file's store.
+  await client.productLink.deleteMany({ where: { OR: [{ id: { in: LINK_IDS } }, { integrationId: { in: INTEGRATION_IDS } }] } });
   await client.externalOrder.deleteMany({ where: { id: { in: ORDER_IDS } } });
   await client.integration.deleteMany({ where: { id: { in: INTEGRATION_IDS } } });
   await client.userCompany.deleteMany({ where: { userId: { in: USER_IDS } } });
@@ -390,6 +451,9 @@ beforeAll(async () => {
   reverseRoute = (await import("@/app/api/inventory/batches/[batchId]/reverse/route")) as unknown as ParamRoute<{
     batchId: string;
   }>;
+  linksRoute = (await import("@/app/api/products/[id]/links/route")) as unknown as LinksRoute;
+  // The SAME registry the routes resolved: (l) swaps the session for one call.
+  requireApprovedMock = (await import("@/lib/api-utils")).requireApproved as unknown as jest.Mock;
   // The SAME registry the routes resolved: these are the mocks they call (M1b's K-6 pins).
   pushOrderStatus = (await import("@/lib/external-orders/shared")).pushOrderStatusToExternal as unknown as jest.Mock;
   pushStock = (await import("@/lib/external-orders/stock-sync")).pushStockForProducts as unknown as jest.Mock;
@@ -558,7 +622,10 @@ function postUnfulfill(orderId: string, body: unknown): Promise<RouteAnswer> {
   return postParam(unfulfillRoute, `/api/orders/${orderId}/unfulfill`, { orderId }, body);
 }
 
-/** The dialog's body (U-4): the read's own lines, the host's notes, the flag; a bundle sends components[0] (UF-OCR-5). */
+/**
+ * The dialog's body (U-4): the read's own lines, the host's notes, the flag; a bundle sends components[0]
+ * (UF-OCR-5); every item carries the `maxUnits` it read as `expectedUnits` (FR1-1).
+ */
 function undoBody(lines: any[]): { items: Array<Record<string, number | string>>; notes: string; expect: "ledger" } {
   return {
     items: lines.map((line) => ({
@@ -566,6 +633,7 @@ function undoBody(lines: any[]): { items: Array<Record<string, number | string>>
       productId: line.isBundle ? line.components[0].productId : line.productId,
       quantity: line.maxUnits,
       locationId: line.locationId,
+      expectedUnits: line.maxUnits,
     })),
     notes: "Undone from the Orders page",
     expect: "ledger",
@@ -649,6 +717,73 @@ const MISMATCH_BODY = {
   error: "The order changed while this was open. Nothing was put back.",
   code: "UNDO_LEDGER_MISMATCH",
 };
+
+// --------------------------------------------------------------------------
+// FR1's helpers
+// --------------------------------------------------------------------------
+
+const CANCELLED_BODY = { error: "Cannot unfulfill cancelled order", code: "ORDER_CANCELLED" };
+
+/** A partial undo of ONE read line, as the dialog sends it: `quantity` of it, the `maxUnits` it read as `expectedUnits`. */
+function partialBody(line: any, quantity: number): ReturnType<typeof undoBody> {
+  const body = undoBody([line]);
+  return { ...body, items: [{ ...body.items[0], quantity }] };
+}
+
+/** The order's fulfilled signals (FR1-4). */
+async function fulfilledSignals(orderId: string) {
+  const row = await client.externalOrder.findUnique({
+    where: { id: orderId },
+    select: { stockedOut: true, stockedOutAt: true, stockedOutBy: true, fulfilledAt: true, fulfilledBy: true },
+  });
+  if (row === null) throw new Error(`no order ${orderId}`);
+  return row;
+}
+
+/**
+ * Two POSTs of the same body, OBSERVED queued together on the order lock,
+ * exactly as case (i) arranges them: a third session holds the order's row lock
+ * while both are sent and lets go only once the engine shows both waiting.
+ */
+async function raceOnTheOrderLock(orderId: string, body: unknown): Promise<{ bothQueued: boolean; answers: RouteAnswer[] }> {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let held!: () => void;
+  const holding = new Promise<void>((resolve) => {
+    held = resolve;
+  });
+  const holder = client.$transaction(
+    async (tx) => {
+      await tx.$queryRawUnsafe("SELECT id FROM external_orders WHERE id = ? FOR UPDATE", orderId);
+      held();
+      await released;
+    },
+    { maxWait: 10_000, timeout: 60_000 },
+  );
+  let racers: Promise<RouteAnswer[]> | undefined;
+  let bothQueued = false;
+  try {
+    await holding;
+    racers = Promise.all([postUnfulfill(orderId, body), postUnfulfill(orderId, body)]);
+    bothQueued = await waitForOrderLockWaiters(client, 2);
+  } finally {
+    release();
+    await holder;
+  }
+  return { bothQueued, answers: await racers };
+}
+
+/** The REAL product-links route's DELETE: unlink `linkId` from `productId`. */
+async function deleteLink(productId: number, linkId: string): Promise<RouteAnswer> {
+  const request = new NextRequest(
+    `http://concurrency-gate.invalid/api/products/${productId}/links?linkId=${encodeURIComponent(linkId)}`,
+    { method: "DELETE" },
+  );
+  const response = await linksRoute.DELETE(request, { params: { id: String(productId) } });
+  return { status: response.status, body: (await response.json()) as Record<string, any> };
+}
 
 // --------------------------------------------------------------------------
 
@@ -758,8 +893,8 @@ describe("the undo fulfilment read on real MySQL, over the real writers' ledgers
         productId: null,
         productName: null,
         components: [
-          { productId: P.f1, productName: productName(P.f1), units: 1 },
-          { productId: P.f2, productName: productName(P.f2), units: 2 },
+          { productId: P.f1, productName: productName(P.f1), units: 1, perBundle: 1 },
+          { productId: P.f2, productName: productName(P.f2), units: 2, perBundle: 2 },
         ],
         locationId: L1,
         locationName: "Gate Main",
@@ -943,8 +1078,8 @@ describe("the undo fulfilment read on real MySQL, over the real writers' ledgers
         productId: null,
         productName: null,
         components: [
-          { productId: P.j1, productName: productName(P.j1), units: 2 },
-          { productId: P.j2, productName: productName(P.j2), units: 4 },
+          { productId: P.j1, productName: productName(P.j1), units: 2, perBundle: 1 },
+          { productId: P.j2, productName: productName(P.j2), units: 4, perBundle: 2 },
         ],
         locationId: L2,
         locationName: "Gate Overflow",
@@ -974,6 +1109,195 @@ describe("the undo fulfilment read on real MySQL, over the real writers' ledgers
     expect(await read(w.order)).toMatchObject({ lines: [], refused: [], manualLeg: { units: 0 } });
   });
 
+  // ------------------------------------------------------------------------
+  // FR1: the fix round's cases on real MySQL
+  // ------------------------------------------------------------------------
+
+  test("(k) a remap through the real product-links route: the read refuses the line untraceable, the manual leg counted; a flagged POST with the old product is the 409", async () => {
+    const w = WRITE_CASES.k;
+    const [k] = w.lines;
+    await fulfil(w.order, k.item, 2, L1);
+    const before = await read(w.order);
+    expect(before.lines).toEqual([single(k, P.k, L1, 2)]);
+
+    // The remap a user makes: unlink the store product from k, link it to k2. The POST's backfill re-links the line.
+    expect((await deleteLink(P.k, k.link)).status).toBe(200);
+    const created = await postParam(linksRoute, `/api/products/${P.k2}/links`, { id: String(P.k2) }, {
+      integrationId: INT,
+      externalProductId: `ext-${k.link}`,
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.backfilledCount).toBe(1);
+    const relinked = await client.externalOrderItem.findUnique({
+      where: { id: k.item },
+      select: { isMapped: true, fulfilledQty: true, productLink: { select: { internalProductId: true } } },
+    });
+    expect(relinked).toEqual({ isMapped: true, fulfilledQty: 2, productLink: { internalProductId: P.k2 } });
+
+    const after = await read(w.order);
+    expect(after.lines).toEqual([]);
+    expect(after.refused).toEqual([{ itemId: k.item, lineName: `UFR line ${k.item}`, reason: "untraceable" }]);
+    // FR1-3 (narrow): k's fulfil units are expected by no line now, but the refused row discloses them, so the count stands.
+    expect(after.manualLeg).toEqual({ units: 0 });
+
+    const sums = await checksums();
+    const answer = await postUnfulfill(w.order, undoBody(before.lines));
+    expect(answer).toEqual({ status: 409, body: MISMATCH_BODY });
+    expect(await checksums()).toEqual(sums);
+    expect(await short(P.k, L1)).toBe(2);
+    expect(await fulfilledQty(k.item)).toBe(2);
+  });
+
+  test("(l) a NON-ADMIN member of the order's company undoes a line with the flag: 200, written as that member", async () => {
+    const w = WRITE_CASES.l;
+    const [l] = w.lines;
+    await fulfil(w.order, l.item, 2, L1);
+    const reply = await read(w.order, MEMBER);
+    expect(reply.lines).toEqual([single(l, P.l, L1, 2)]);
+
+    requireApprovedMock.mockImplementationOnce(async () => ({ user: mockUfrMemberSession }));
+    const answer = await postUnfulfill(w.order, undoBody(reply.lines));
+
+    expect(answer.status).toBe(200);
+    expect(answer.body.ledgerChecked).toBe(true);
+    expect(answer.body.skipped).toEqual([]);
+    expect(answer.body.restored.map((r: any) => [r.itemId, r.productId, r.quantity, r.locationId])).toEqual([[l.item, P.l, 2, L1]]);
+    expect(await onHand(P.l, L1)).toBe(OPENING);
+    // Written as the member, not as this file's admin.
+    expect(
+      await client.inventory_logs.findMany({ where: { productId: P.l, logType: "CORRECTION" }, select: { userId: true, delta: true } }),
+    ).toEqual([{ userId: MEMBER.id, delta: 2 }]);
+    expect(
+      await client.auditLog.findMany({
+        where: { actionType: "EXTERNAL_ORDER_UNFULFILLMENT", entityType: "ORDER", entityId: w.order },
+        select: { userId: true },
+      }),
+    ).toEqual([{ userId: MEMBER.id }]);
+  });
+
+  test("(m) cancelled on the wire: a native-cancelled order with a paid internal status, flagged, is a 400 ORDER_CANCELLED with exactly { error, code }, CHECKSUM-identical", async () => {
+    const w = WRITE_CASES.m;
+    const [m] = w.lines;
+    await fulfil(w.order, m.item, 2, L1);
+    const reply = await read(w.order);
+    expect(reply.lines).toEqual([single(m, P.m, L1, 2)]);
+
+    // The store sync's write when Woo cancels the order after the fulfilment; the internal status stays paid.
+    await client.externalOrder.update({ where: { id: w.order }, data: { nativeStatus: "cancelled" } });
+    expect(await read(w.order)).toMatchObject({ cancelled: true, lines: [], refused: [], manualLeg: null });
+
+    const sums = await checksums();
+    const stockBefore = await stock();
+    const answer = await postUnfulfill(w.order, undoBody(reply.lines));
+    expect(answer).toEqual({ status: 400, body: CANCELLED_BODY });
+    expect(Object.keys(answer.body).sort()).toEqual(["code", "error"]);
+    expect(await checksums()).toEqual(sums);
+    expect(await stock()).toEqual(stockBefore);
+    expect(await fulfilledQty(m.item)).toBe(2);
+    expect(await unfulfilEvents(w.order)).toBe(0);
+  });
+
+  test("(n) THE PARTIAL RACE: two flagged POSTs each undoing 2 of 5 (expectedUnits 5), observed queued — one 200, one 409; stock +2 once, fulfilledQty 3, the order no longer fulfilled", async () => {
+    const w = WRITE_CASES.n;
+    const [n] = w.lines;
+    await fulfil(w.order, n.item, 5, L1);
+    const reply = await read(w.order);
+    expect(reply.lines).toEqual([single(n, P.n, L1, 5)]);
+    expect(await fulfilledSignals(w.order)).toMatchObject({ stockedOut: true, stockedOutBy: ADMIN.id, fulfilledBy: ADMIN.id });
+    expect((await fulfilledSignals(w.order)).fulfilledAt).not.toBeNull();
+
+    const before = await stock();
+    const { bothQueued, answers } = await raceOnTheOrderLock(w.order, partialBody(reply.lines[0], 2));
+    expect(bothQueued).toBe(true);
+
+    expect(answers.map((a) => a.status).sort()).toEqual([200, 409]);
+    const winner = answers.find((a) => a.status === 200) as RouteAnswer;
+    const loser = answers.find((a) => a.status === 409) as RouteAnswer;
+    expect(loser.body).toEqual(MISMATCH_BODY);
+    expect(winner.body.ledgerChecked).toBe(true);
+    expect(winner.body.skipped).toEqual([]);
+    expect(winner.body.restored.map((r: any) => [r.itemId, r.quantity, r.locationId])).toEqual([[n.item, 2, L1]]);
+
+    // Restored ONCE.
+    expect(moved(before, await stock())).toEqual({ [`${P.n}@${L1}`]: 2 });
+    expect(await fulfilledQty(n.item)).toBe(3);
+    expect(await unfulfilEvents(w.order)).toBe(1);
+    // FR1-4: a line is short of its quantity, so the order is no longer stocked out or fulfilled.
+    expect(await fulfilledSignals(w.order)).toEqual({
+      stockedOut: false,
+      stockedOutAt: null,
+      stockedOutBy: null,
+      fulfilledAt: null,
+      fulfilledBy: null,
+    });
+    // FR1-5 on the real row: the event says it was ledger-checked.
+    const [event] = await client.auditLog.findMany({
+      where: { actionType: "EXTERNAL_ORDER_UNFULFILLMENT", entityType: "ORDER", entityId: w.order },
+      select: { details: true },
+    });
+    expect(event.details).toMatchObject({ ledgerChecked: true });
+    // The rest stays undoable, at what is left.
+    expect((await read(w.order)).lines).toEqual([single(n, P.n, L1, 3)]);
+  });
+
+  test("(o) a re-sent identical partial body after a success: the 409, CHECKSUM-identical", async () => {
+    const w = WRITE_CASES.o;
+    const [o] = w.lines;
+    await fulfil(w.order, o.item, 5, L1);
+    const reply = await read(w.order);
+    expect(reply.lines).toEqual([single(o, P.o, L1, 5)]);
+    const body = partialBody(reply.lines[0], 2);
+
+    const first = await postUnfulfill(w.order, body);
+    expect(first.status).toBe(200);
+    expect(first.body.restored.map((r: any) => [r.itemId, r.quantity, r.locationId])).toEqual([[o.item, 2, L1]]);
+
+    // The reply was lost, say, and the same body goes again: 2 still fits the 3 left, but it read 5.
+    const sums = await checksums();
+    const again = await postUnfulfill(w.order, body);
+    expect(again).toEqual({ status: 409, body: MISMATCH_BODY });
+    expect(await checksums()).toEqual(sums);
+    expect(await short(P.o, L1)).toBe(3);
+    expect(await fulfilledQty(o.item)).toBe(3);
+    expect(await unfulfilEvents(w.order)).toBe(1);
+  });
+
+  test("(p) a pre-stamping history (FR1-2): offered while the older fulfil and undo rows are stamped to the order, refused once they are not; the flagged POST of the offer is the 409", async () => {
+    const w = WRITE_CASES.p;
+    const [p] = w.lines;
+    // An older fulfil at L2 and the toast's undo of it, then a refulfil at L1 (case (c)'s shape).
+    await fulfil(w.order, p.item, 2, L2);
+    await unfulfil(w.order, { itemId: p.item, productId: P.p, quantity: 2, locationId: L2 });
+    const olderBatches = (
+      await client.auditLog.findMany({
+        where: { entityType: "ORDER", entityId: w.order },
+        orderBy: { id: "asc" },
+        select: { batchId: true },
+      })
+    ).map((event) => event.batchId);
+    expect(olderBatches).toHaveLength(2);
+    await fulfil(w.order, p.item, 2, L1);
+    const offered = await read(w.order);
+    expect(offered.lines).toEqual([single(p, P.p, L1, 2)]);
+
+    // The same ledger as written before the rows were stamped to the order: the events still name it, the rows do not.
+    const unstamped = await client.inventory_logs.updateMany({
+      where: { batchId: { in: olderBatches as string[] }, orderRecordId: w.order },
+      data: { orderRecordId: null },
+    });
+    expect(unstamped.count).toBe(2);
+    const refused = await read(w.order);
+    expect(refused.lines).toEqual([]);
+    expect(refused.refused).toEqual([{ itemId: p.item, lineName: `UFR line ${p.item}`, reason: "untraceable" }]);
+    expect(refused.manualLeg).toEqual({ units: 0 });
+
+    const sums = await checksums();
+    const answer = await postUnfulfill(w.order, undoBody(offered.lines));
+    expect(answer).toEqual({ status: 409, body: MISMATCH_BODY });
+    expect(await checksums()).toEqual(sums);
+    expect(await short(P.p, L1)).toBe(2);
+  });
+
   test("the egress mock held: no platform write attempt and no PLATFORM_WRITE_ATTEMPT audit row for this file's store", async () => {
     const attempts = await client.$queryRawUnsafe<Array<{ n: unknown }>>(
       "SELECT COUNT(*) AS n FROM platform_write_attempts WHERE integrationId = ?",
@@ -995,7 +1319,7 @@ describe("the undo fulfilment read on real MySQL, over the real writers' ledgers
       client.auditLog.count({ where: { userId: { in: USER_IDS } } }),
       client.orderAttributionAttempt.count({ where: { actorUserId: { in: USER_IDS } } }),
       client.externalOrderItem.count({ where: { id: { in: ITEM_IDS } } }),
-      client.productLink.count({ where: { id: { in: LINK_IDS } } }),
+      client.productLink.count({ where: { OR: [{ id: { in: LINK_IDS } }, { integrationId: { in: INTEGRATION_IDS } }] } }),
       client.bundleComponent.count({ where: { productLinkId: { in: LINK_IDS } } }),
       client.externalOrder.count({ where: { id: { in: ORDER_IDS } } }),
       client.integration.count({ where: { id: { in: INTEGRATION_IDS } } }),

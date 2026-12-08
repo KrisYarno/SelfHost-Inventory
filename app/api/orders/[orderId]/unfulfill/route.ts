@@ -45,12 +45,16 @@ export const dynamic = 'force-dynamic';
  *   2. The derivation; an over-large ledger is `UNDO_TOO_LARGE`, never a partial
  *      check.
  *   3. Every body item against the derived lines, by `itemId`. A missing line
- *      (refused, nothing fulfilled, unknown), another location, another product
- *      on a single line, or units past `maxUnits` summed per `itemId` across the
- *      whole body (duplicates included) refuses the WHOLE request. A bundle line
- *      is checked by its location only: the bundle branch reads the item's frozen
- *      snapshot, never the body's `productId` (the dialog sends its first
- *      component's, UF-OCR-5).
+ *      (refused, nothing fulfilled, unknown), an `expectedUnits` that is absent
+ *      or no longer the line's `maxUnits` (FR1-1: the dialog sends the
+ *      `maxUnits` it read, so a second dialog or a re-sent body after a partial
+ *      undo no longer matches; every duplicate of an `itemId` must carry it
+ *      too), another location, another product on a single line, or units past
+ *      `maxUnits` summed per `itemId` across the whole body (duplicates
+ *      included) refuses the WHOLE request. A bundle line is checked by its
+ *      location only: the bundle branch reads the item's frozen snapshot, never
+ *      the body's `productId` (the dialog sends its first component's,
+ *      UF-OCR-5).
  * The refusal names no item: `AppError` carries only `{ error, code }`, and the
  * dialog re-reads after every outcome.
  */
@@ -76,6 +80,7 @@ async function assertMatchesLedger(
     unitsByItem.set(item.itemId, units);
     if (
       line === undefined ||
+      item.expectedUnits !== line.maxUnits ||
       item.locationId !== line.locationId ||
       (!line.isBundle && item.productId !== line.productId) ||
       units > line.maxUnits
@@ -553,14 +558,23 @@ export const POST = apiHandler(async (
       // clear stockedOut. If some remain fulfilled, keep it true.
       const stillStockedOut = totalFulfilled > 0;
 
+      // Undo fulfilment FR1-4 (UF-OCC-3), UNDER THE FLAG ONLY: an undo that
+      // leaves ANY line short of its quantity also clears the order's
+      // fulfilled signals, the same write as when everything is undone, so the
+      // Orders page offers Fulfill again. Without the flag (the toast, the
+      // rollback) this is `stillStockedOut`, exactly as before.
+      const keepFulfilled =
+        stillStockedOut &&
+        !(ledgerChecked && allItems.some((item) => item.fulfilledQty < item.quantity));
+
       await tx.externalOrder.update({
         where: { id: params.orderId },
         data: {
-          stockedOut: stillStockedOut,
-          stockedOutAt: stillStockedOut ? order.stockedOutAt : null,
-          stockedOutBy: stillStockedOut ? order.stockedOutBy : null,
-          fulfilledAt: stillStockedOut ? order.fulfilledAt : null,
-          fulfilledBy: stillStockedOut ? order.fulfilledBy : null,
+          stockedOut: keepFulfilled,
+          stockedOutAt: keepFulfilled ? order.stockedOutAt : null,
+          stockedOutBy: keepFulfilled ? order.stockedOutBy : null,
+          fulfilledAt: keepFulfilled ? order.fulfilledAt : null,
+          fulfilledBy: keepFulfilled ? order.fulfilledBy : null,
         },
       });
 
@@ -598,6 +612,10 @@ export const POST = apiHandler(async (
             skipped,
             notes: body.notes,
             batchId,
+            // Undo fulfilment FR1-5 (UF-OCC-4): the audit row says the undo was
+            // checked against the ledger, set here, never from the body. Without
+            // the flag the details are exactly as before.
+            ...(ledgerChecked ? { ledgerChecked: true } : {}),
           },
           affectedCount: restored.length,
           batchId,

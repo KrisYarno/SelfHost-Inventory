@@ -42,6 +42,7 @@ import { deductedSideSql, rowWhereSql } from "@/lib/reconciliation/population";
 import {
   UNDO_ATTEMPT_SELECT,
   UNDO_AUDIT_SELECT,
+  UNDO_COMPLETENESS_SELECT,
   UNDO_ITEM_SELECT,
   UNDO_LOCATION_SELECT,
   UNDO_ORDER_SELECT,
@@ -86,7 +87,14 @@ type FakeRow = {
   logType: string;
   changeTime: Date;
 };
-type FakeAudit = { id: number; batchId: string; actionType: string; entityId: string | null; details: unknown };
+type FakeAudit = {
+  id: number;
+  batchId: string | null;
+  actionType: string;
+  entityType: string;
+  entityId: string | null;
+  details: unknown;
+};
 type FakeAttempt = { id: number; batchId: string; evidence: string | null; attemptedAt: Date };
 
 type Fake = {
@@ -156,7 +164,8 @@ let nextRowId = 100;
 let nextAuditId = 500;
 let nextAttemptId = 700;
 
-function rows(batchId: string | null, takes: Take[], logType: string, sign: 1 | -1, order: string = ORDER): void {
+/** Ledger rows stamped to `order`; `null` is a row written before the rows were stamped to an order. */
+function rows(batchId: string | null, takes: Take[], logType: string, sign: 1 | -1, order: string | null = ORDER): void {
   const at = tick();
   for (const take of takes) {
     fake.rows.push({
@@ -172,8 +181,16 @@ function rows(batchId: string | null, takes: Take[], logType: string, sign: 1 | 
   }
 }
 
-function audit(batchId: string, actionType: string): void {
-  fake.audit.push({ id: nextAuditId++, batchId, actionType, entityId: ORDER, details: { orderId: ORDER, batchId } });
+/** An audit event naming this order. The fulfil and unfulfill routes file theirs as `ORDER` events (FR1-2). */
+function audit(batchId: string | null, actionType: string): void {
+  fake.audit.push({
+    id: nextAuditId++,
+    batchId,
+    actionType,
+    entityType: actionType.startsWith("EXTERNAL_ORDER_") ? "ORDER" : "INVENTORY",
+    entityId: ORDER,
+    details: { orderId: ORDER, batchId },
+  });
 }
 
 function attempt(batchId: string, evidence: string | null): void {
@@ -244,12 +261,29 @@ function makeTx() {
         .slice(0, limit)
         .map((row) => ({ ...row, reasonCode: "REASON-SECRET" }));
     }),
+    // Two reads: the batches' evidence (by batch id) and the completeness read (by entity, FR1-2).
     auditLog: {
-      findMany: jest.fn(async ({ where }: Args<{ batchId: { in: string[] }; actionType: { in: string[] } }>) =>
-        fake.audit
-          .filter((row) => where.batchId.in.includes(row.batchId) && where.actionType.in.includes(row.actionType))
-          .sort((a, b) => a.id - b.id)
-          .map((row) => ({ ...row })),
+      findMany: jest.fn(
+        async ({
+          where,
+          take,
+        }: Args<{
+          batchId?: { in: string[] };
+          entityType?: string;
+          entityId?: string;
+          actionType: { in: string[] };
+        }> & { take?: number }) =>
+          fake.audit
+            .filter(
+              (row) =>
+                (where.batchId === undefined || (row.batchId !== null && where.batchId.in.includes(row.batchId))) &&
+                (where.entityType === undefined ||
+                  (row.entityType === where.entityType && row.entityId === where.entityId)) &&
+                where.actionType.in.includes(row.actionType),
+            )
+            .sort((a, b) => a.id - b.id)
+            .slice(0, take)
+            .map((row) => ({ ...row })),
       ),
     },
     orderAttributionAttempt: {
@@ -380,6 +414,7 @@ describe("the reads: frozen selects passed by identity, ONE of each, no transact
       productLink: { select: { internalProductId: true, isBundle: true } },
     });
     expect(UNDO_AUDIT_SELECT).toEqual({ batchId: true, actionType: true, entityId: true, details: true });
+    expect(UNDO_COMPLETENESS_SELECT).toEqual({ batchId: true });
     expect(UNDO_ATTEMPT_SELECT).toEqual({ batchId: true, evidence: true });
     expect(UNDO_PRODUCT_SELECT).toEqual({ id: true, name: true, deletedAt: true });
     expect(UNDO_LOCATION_SELECT).toEqual({ id: true, name: true });
@@ -389,6 +424,7 @@ describe("the reads: frozen selects passed by identity, ONE of each, no transact
       UNDO_ITEM_SELECT,
       UNDO_ITEM_SELECT.productLink,
       UNDO_AUDIT_SELECT,
+      UNDO_COMPLETENESS_SELECT,
       UNDO_ATTEMPT_SELECT,
       UNDO_PRODUCT_SELECT,
       UNDO_LOCATION_SELECT,
@@ -399,23 +435,31 @@ describe("the reads: frozen selects passed by identity, ONE of each, no transact
     expect(Object.keys(UNDO_ITEM_SELECT)).not.toContain("variantName");
   });
 
-  it("each read once, in order, with the contract's where, order and select", async () => {
+  it("each read once (the audit table twice: the evidence, then the completeness read, FR1-2), in order, with the contract's where, order and select", async () => {
     item({ id: "a", productId: 1, fulfilledQty: 2 });
     fulfil("f1", [{ productId: 1, locationId: L1, units: 2 }]);
     manualSale("m1", [{ productId: 3, locationId: L1, units: 1 }]);
     await derive();
 
-    const order = [
+    for (const fn of [
       tx.externalOrderItem.findMany,
       tx.$queryRaw,
-      tx.auditLog.findMany,
       tx.orderAttributionAttempt.findMany,
       tx.product.findMany,
       tx.location.findMany,
-    ].map((fn) => {
+    ]) {
       expect(fn).toHaveBeenCalledTimes(1);
-      return fn.mock.invocationCallOrder[0];
-    });
+    }
+    expect(tx.auditLog.findMany).toHaveBeenCalledTimes(2);
+    const order = [
+      tx.externalOrderItem.findMany.mock.invocationCallOrder[0],
+      tx.$queryRaw.mock.invocationCallOrder[0],
+      tx.auditLog.findMany.mock.invocationCallOrder[0],
+      tx.orderAttributionAttempt.findMany.mock.invocationCallOrder[0],
+      tx.auditLog.findMany.mock.invocationCallOrder[1],
+      tx.product.findMany.mock.invocationCallOrder[0],
+      tx.location.findMany.mock.invocationCallOrder[0],
+    ];
     expect([...order].sort((a, b) => a - b)).toEqual(order);
 
     expect(tx.externalOrderItem.findMany).toHaveBeenCalledWith({
@@ -424,7 +468,7 @@ describe("the reads: frozen selects passed by identity, ONE of each, no transact
       select: UNDO_ITEM_SELECT,
     });
     expect(tx.externalOrderItem.findMany.mock.calls[0][0].select).toBe(UNDO_ITEM_SELECT);
-    expect(tx.auditLog.findMany).toHaveBeenCalledWith({
+    expect(tx.auditLog.findMany.mock.calls[0][0]).toEqual({
       where: {
         batchId: { in: ["f1", "m1"] },
         actionType: {
@@ -435,6 +479,20 @@ describe("the reads: frozen selects passed by identity, ONE of each, no transact
       select: UNDO_AUDIT_SELECT,
     });
     expect(tx.auditLog.findMany.mock.calls[0][0].select).toBe(UNDO_AUDIT_SELECT);
+    // FR1-2: the order's own events, by entity, batch ids only, under the row limit.
+    expect(tx.auditLog.findMany.mock.calls[1][0]).toEqual({
+      where: {
+        entityType: "ORDER",
+        entityId: ORDER,
+        actionType: {
+          in: ["EXTERNAL_ORDER_FULFILLMENT", "EXTERNAL_ORDER_PARTIAL_FULFILLMENT", "EXTERNAL_ORDER_UNFULFILLMENT"],
+        },
+      },
+      orderBy: { id: "asc" },
+      take: UNDO_ROW_LIMIT + 1,
+      select: UNDO_COMPLETENESS_SELECT,
+    });
+    expect(tx.auditLog.findMany.mock.calls[1][0].select).toBe(UNDO_COMPLETENESS_SELECT);
     expect(tx.orderAttributionAttempt.findMany).toHaveBeenCalledWith({
       where: { batchId: { in: ["f1", "m1"] } },
       orderBy: [{ attemptedAt: "desc" }, { id: "desc" }],
@@ -687,13 +745,162 @@ describe("refusals", () => {
   });
 });
 
+describe("completeness (FR1-2, UF-CR-2): the order's own events must all be in the stamped ledger", () => {
+  it("an ORDER fulfil event with NO batch: EVERY fulfilled line untraceable (an unmapped one too), the manual leg as computed, no product or location read", async () => {
+    item({ id: "a", productId: 1, fulfilledQty: 2 });
+    item({ id: "b", fulfilledQty: 1, isMapped: false });
+    fulfil("f1", [{ productId: 1, locationId: L1, units: 2 }]);
+    manualSale("m1", [{ productId: 3, locationId: L1, units: 3 }]);
+    audit(null, "EXTERNAL_ORDER_FULFILLMENT");
+    expect(await derive()).toEqual({
+      lines: [],
+      refused: [refusedLine("a", "untraceable"), refusedLine("b", "untraceable")],
+      manualLeg: { units: 3 },
+    });
+    expect(tx.product.findMany).not.toHaveBeenCalled();
+    expect(tx.location.findMany).not.toHaveBeenCalled();
+  });
+
+  it("a pre-stamping history: an unstamped fulfil and its unstamped toast undo at L2, then a stamped refulfil at L1 — refused, though the stamped net alone would offer L1", async () => {
+    item({ id: "a", productId: 1, fulfilledQty: 2, quantity: 4 });
+    // Written before the rows were stamped to the order: the events name it, the rows do not.
+    rows("f0", [{ productId: 1, locationId: L2, units: 2 }], "SALE", -1, null);
+    audit("f0", "EXTERNAL_ORDER_FULFILLMENT");
+    rows("u0", [{ productId: 1, locationId: L2, units: 2 }], "CORRECTION", 1, null);
+    audit("u0", "EXTERNAL_ORDER_UNFULFILLMENT");
+    fulfil("f1", [{ productId: 1, locationId: L1, units: 2 }]);
+    expect(await derive()).toEqual({ lines: [], refused: [refusedLine("a", "untraceable")], manualLeg: { units: 0 } });
+
+    // The same ledger with the old rows stamped is the normal, offered history.
+    fake.rows.forEach((row) => (row.orderRecordId = ORDER));
+    tx = makeTx();
+    expect((await derive()).lines).toEqual([single("a", 1, L1, 2)]);
+  });
+
+  it("an unfulfil event whose batch is unstamped refuses too", async () => {
+    item({ id: "a", productId: 1, fulfilledQty: 2 });
+    fulfil("f1", [{ productId: 1, locationId: L1, units: 2 }]);
+    audit("u-old", "EXTERNAL_ORDER_UNFULFILLMENT");
+    expect((await derive()).refused).toEqual([refusedLine("a", "untraceable")]);
+  });
+
+  it("a normal history (fulfil, the toast's undo, refulfil elsewhere; every event stamped) is unaffected", async () => {
+    item({ id: "a", productId: 1, fulfilledQty: 2 });
+    fulfil("f1", [{ productId: 1, locationId: L2, units: 2 }]);
+    unfulfil("u1", [{ productId: 1, locationId: L2, units: 2 }]);
+    fulfil("f2", [{ productId: 1, locationId: L1, units: 2 }]);
+    expect(await derive()).toEqual({ lines: [single("a", 1, L1, 2)], refused: [], manualLeg: { units: 0 } });
+    expect(await tx.auditLog.findMany.mock.results[1].value).toEqual([
+      { id: expect.any(Number), batchId: "f1", actionType: "EXTERNAL_ORDER_FULFILLMENT", entityType: "ORDER", entityId: ORDER, details: expect.anything() },
+      { id: expect.any(Number), batchId: "u1", actionType: "EXTERNAL_ORDER_UNFULFILLMENT", entityType: "ORDER", entityId: ORDER, details: expect.anything() },
+      { id: expect.any(Number), batchId: "f2", actionType: "EXTERNAL_ORDER_FULFILLMENT", entityType: "ORDER", entityId: ORDER, details: expect.anything() },
+    ]);
+  });
+
+  it("other event types naming the order (a manual deduction, a batch reverse) are not read by it", async () => {
+    item({ id: "a", productId: 1, fulfilledQty: 2 });
+    fulfil("f1", [{ productId: 1, locationId: L1, units: 2 }]);
+    audit(null, "INVENTORY_BULK_UPDATE");
+    audit("r-old", "INVENTORY_BATCH_REVERSE");
+    expect((await derive()).lines).toEqual([single("a", 1, L1, 2)]);
+  });
+
+  it("more of the order's events than the row limit: every fulfilled line too-large, the manual leg unknown (never a partial check)", async () => {
+    item({ id: "a", productId: 1, fulfilledQty: 1 });
+    fulfil("f1", [{ productId: 1, locationId: L1, units: 1 }]);
+    audit("f1", "EXTERNAL_ORDER_FULFILLMENT");
+    audit("f1", "EXTERNAL_ORDER_FULFILLMENT");
+    expect(await derive(2)).toEqual({ lines: [], refused: [refusedLine("a", "too-large")], manualLeg: null });
+    expect(tx.auditLog.findMany.mock.calls[1][0].take).toBe(3);
+    // Exactly at the limit is not over it.
+    fake.audit.pop();
+    tx = makeTx();
+    expect((await derive(2)).lines).toEqual([single("a", 1, L1, 1)]);
+  });
+
+  it("nothing fulfilled: the completeness read is skipped (no line to refuse)", async () => {
+    item({ id: "a", productId: 1, fulfilledQty: 0 });
+    fulfil("f1", [{ productId: 1, locationId: L1, units: 2 }]);
+    unfulfil("u1", [{ productId: 1, locationId: L1, units: 2 }]);
+    audit(null, "EXTERNAL_ORDER_FULFILLMENT");
+    expect(await derive()).toEqual({ lines: [], refused: [], manualLeg: { units: 0 } });
+    expect(tx.auditLog.findMany).toHaveBeenCalledTimes(1);
+    expect(tx.auditLog.findMany.mock.calls[0][0].where.batchId).toBeDefined();
+  });
+});
+
+describe("fulfil units no line expects (FR1-3, UF-CR-3 = UF-OCC-5)", () => {
+  it("a fulfil batch on a product with no line (pruned by the store sync): the manual leg is unknown, the other line still offered", async () => {
+    item({ id: "a", productId: 1, fulfilledQty: 2 });
+    fulfil("f1", [
+      { productId: 1, locationId: L1, units: 2 },
+      { productId: 4, locationId: L1, units: 3 },
+    ]);
+    manualSale("m1", [{ productId: 3, locationId: L1, units: 1 }]);
+    expect(await derive()).toEqual({ lines: [single("a", 1, L1, 2)], refused: [], manualLeg: null });
+  });
+
+  it("a REFUSED line beside a pruned line's orphan keeps the count: the refused row already says not everything can be undone here", async () => {
+    item({ id: "a", productId: 1, fulfilledQty: 2 });
+    item({ id: "b", productId: 2, fulfilledQty: 2 });
+    fulfil("f1", [
+      { productId: 1, locationId: L1, units: 2 },
+      { productId: 2, locationId: L1, units: 1 },
+      // The pruned line's units: product 4, which no line expects.
+      { productId: 4, locationId: L1, units: 3 },
+    ]);
+    fulfil("f2", [{ productId: 2, locationId: L2, units: 1 }]);
+    manualSale("m1", [{ productId: 3, locationId: L1, units: 2 }]);
+    expect(await derive()).toEqual({
+      lines: [single("a", 1, L1, 2)],
+      refused: [refusedLine("b", "split-location")],
+      manualLeg: { units: 2 },
+    });
+  });
+
+  it("a normal order keeps its count", async () => {
+    item({ id: "a", productId: 1, fulfilledQty: 2 });
+    fulfil("f1", [{ productId: 1, locationId: L1, units: 2 }]);
+    manualSale("m1", [{ productId: 3, locationId: L1, units: 2 }]);
+    expect(await derive()).toEqual({ lines: [single("a", 1, L1, 2)], refused: [], manualLeg: { units: 2 } });
+  });
+
+  it("a product no line expects whose fulfil was put back in full (a zero net) leaves the count known", async () => {
+    item({ id: "a", productId: 1, fulfilledQty: 2 });
+    fulfil("f1", [
+      { productId: 1, locationId: L1, units: 2 },
+      { productId: 4, locationId: L1, units: 3 },
+    ]);
+    unfulfil("u1", [{ productId: 4, locationId: L1, units: 3 }]);
+    expect(await derive()).toEqual({ lines: [single("a", 1, L1, 2)], refused: [], manualLeg: { units: 0 } });
+  });
+
+  it("a bundle component's fulfil units are expected by its line: the count stays known", async () => {
+    item({ id: "k", fulfilledQty: 1, bundle: snapshot([5, 1]) });
+    fulfil("f1", [{ productId: 5, locationId: L1, units: 1 }]);
+    manualSale("m1", [{ productId: 3, locationId: L1, units: 4 }]);
+    expect((await derive()).manualLeg).toEqual({ units: 4 });
+  });
+});
+
 describe("bundles (UF-OCR-5, UF-G1R-6)", () => {
-  const bundleLine = (itemId: string, locationId: number, maxUnits: number, components: Array<[number, number]>) => ({
+  /** Components as [productId, units, perBundle] (FR1-6), every number written out. */
+  const bundleLine = (
+    itemId: string,
+    locationId: number,
+    maxUnits: number,
+    components: Array<[productId: number, units: number, perBundle: number]>,
+  ) => ({
     itemId,
     lineName: `Line ${itemId}`,
     productId: null,
     productName: null,
-    components: components.map(([productId, units]) => ({ productId, productName: `Product ${productId}`, units })),
+    components: components.map(([productId, units, perBundle]) => ({
+      productId,
+      productName: `Product ${productId}`,
+      units,
+      perBundle,
+    })),
     locationId,
     locationName: locationId === L1 ? "Main" : "Overflow",
     maxUnits,
@@ -707,7 +914,7 @@ describe("bundles (UF-OCR-5, UF-G1R-6)", () => {
       { productId: 6, locationId: L1, units: 4 },
     ]);
     expect(await derive()).toEqual({
-      lines: [bundleLine("k", L1, 2, [[5, 2], [6, 4]])],
+      lines: [bundleLine("k", L1, 2, [[5, 2, 1], [6, 4, 2]])],
       refused: [],
       manualLeg: { units: 0 },
     });
@@ -731,6 +938,30 @@ describe("bundles (UF-OCR-5, UF-G1R-6)", () => {
     item({ id: "k", fulfilledQty: 1, bundle: raw });
     fulfil("f1", [{ productId: 5, locationId: L1, units: 1 }]);
     expect(await derive()).toEqual({ lines: [], refused: [refusedLine("k", "bundle-snapshot")], manualLeg: { units: 0 } });
+  });
+
+  it("FR1-6: perBundle is the snapshot's quantity per bundle (merged when it names a product twice); units = maxUnits x perBundle", async () => {
+    item({ id: "k", fulfilledQty: 3, bundle: snapshot([5, 1], [6, 2], [5, 2]) });
+    fulfil("f1", [
+      { productId: 5, locationId: L1, units: 9 },
+      { productId: 6, locationId: L1, units: 6 },
+    ]);
+    expect((await derive()).lines).toEqual([
+      {
+        itemId: "k",
+        lineName: "Line k",
+        productId: null,
+        productName: null,
+        components: [
+          { productId: 5, productName: "Product 5", units: 9, perBundle: 3 },
+          { productId: 6, productName: "Product 6", units: 6, perBundle: 2 },
+        ],
+        locationId: L1,
+        locationName: "Main",
+        maxUnits: 3,
+        isBundle: true,
+      },
+    ]);
   });
 
   it("the snapshot is parsed by the unfulfill route's own helper with NO live components handed over", async () => {
@@ -758,7 +989,7 @@ describe("bundles (UF-OCR-5, UF-G1R-6)", () => {
     });
     item({ id: "k", fulfilledQty: 2, bundle: "parsed by the spy" });
     fulfil("f1", [{ productId: 5, locationId: L1, units: 2 }]);
-    expect((await derive()).lines).toEqual([bundleLine("k", L1, 2, [[5, 2]])]);
+    expect((await derive()).lines).toEqual([bundleLine("k", L1, 2, [[5, 2, 1]])]);
   });
 
   it("a component's ZERO net at a second location does not refuse the bundle (unfulfil at L2, refulfil at L1)", async () => {
@@ -775,7 +1006,7 @@ describe("bundles (UF-OCR-5, UF-G1R-6)", () => {
       { productId: 5, locationId: L1, units: 1 },
       { productId: 6, locationId: L1, units: 2 },
     ]);
-    expect((await derive()).lines).toEqual([bundleLine("k", L1, 1, [[5, 1], [6, 2]])]);
+    expect((await derive()).lines).toEqual([bundleLine("k", L1, 1, [[5, 1, 1], [6, 2, 2]])]);
   });
 
   it("a deleted component refuses the bundle deleted-product; an untraceable one untraceable", async () => {
@@ -798,7 +1029,7 @@ describe("bundles (UF-OCR-5, UF-G1R-6)", () => {
       { productId: 5, locationId: L1, units: 1 },
       { productId: 6, locationId: L1, units: 1 },
     ]);
-    expect((await derive()).lines).toEqual([single("a", 5, L1, 2), bundleLine("k", L1, 1, [[5, 1], [6, 1]])]);
+    expect((await derive()).lines).toEqual([single("a", 5, L1, 2), bundleLine("k", L1, 1, [[5, 1, 1], [6, 1, 1]])]);
   });
 });
 

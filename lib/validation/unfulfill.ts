@@ -12,6 +12,12 @@ export const UnfulfillItemSchema = z.object({
   productId: z.number().int().positive('Product ID must be a positive integer').max(INT32_MAX),
   quantity: z.number().int().positive('Quantity must be positive'),
   locationId: z.number().int().positive('Location ID must be a positive integer').max(INT32_MAX),
+  // Undo fulfilment FR1-1 (UF-CR-1): the line's `maxUnits` as the dialog read
+  // it. Under `expect: "ledger"` the route requires it on every item and
+  // refuses the request unless it still equals the line's `maxUnits`, so a
+  // stale or re-sent partial undo cannot restore twice. Without the flag it is
+  // read by nothing.
+  expectedUnits: z.number().int().positive().max(INT32_MAX).optional(),
 });
 
 /**

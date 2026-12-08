@@ -56,6 +56,15 @@
  *      spelling (`lib/reconciliation/population.ts`); an UNFULFIL batch carries
  *      an `EXTERNAL_ORDER_UNFULFILLMENT` event (the unfulfill route writes its
  *      CORRECTION rows and that event under ONE minted batch id).
+ *   3b. COMPLETENESS (FR1-2, UF-CR-2), when anything is fulfilled: ONE audit
+ *      read of the order's OWN fulfil and unfulfil events, by entity
+ *      (`entityType: 'ORDER'`, `entityId` = the record id, as both routes
+ *      write them), batch ids only, under the same limit. An event with no
+ *      batch, or whose batch is not among step 2's rows (a history written
+ *      before the rows were stamped to the order), means the ledger does not
+ *      hold the whole history: EVERY fulfilled line is refused `untraceable`,
+ *      the manual leg as computed. Every event counts: both routes record one
+ *      only when they wrote at least one stamped row in the same transaction.
  *   4. NETS per (product, location): out = -delta of the population rows in
  *      fulfil batches; back = delta of the positive CORRECTION rows in unfulfil
  *      batches; net = out - back.
@@ -75,7 +84,11 @@
  *   7. THE MANUAL LEG (K-7, UF-G1R-1): per product, the population rows in
  *      batches WITHOUT fulfilment evidence (SALE and ADJUSTMENT) minus the
  *      positive CORRECTION rows NOT in unfulfil batches, floored at 0, summed.
- *      Any batchless positive CORRECTION makes it `null` (unknown, never 0).
+ *      Any batchless positive CORRECTION makes it `null` (unknown, never 0),
+ *      and so does a product with a net > 0 that NO fulfilled line expects
+ *      when NO fulfilled line is refused (FR1-3: see `orphanedFulfilUnits`).
+ *   A bundle line's components carry `perBundle`, the snapshot's quantity per
+ *   bundle (FR1-6), beside `units` = `maxUnits` x `perBundle`.
  *
  * THE PROJECTION: every select is a deep-frozen module constant, and the reply
  * is built field by field. `lineName` is the item's `name`, never its
@@ -153,6 +166,9 @@ export const UNDO_AUDIT_SELECT = deepFreeze({
   entityId: true,
   details: true,
 } as const);
+
+/** The order's own fulfil and unfulfil events (step 3b): only their batch ids. Never returned. */
+export const UNDO_COMPLETENESS_SELECT = deepFreeze({ batchId: true } as const);
 
 /** The batches' attempts: the latest one's evidence is the fulfilment fact's second half. */
 export const UNDO_ATTEMPT_SELECT = deepFreeze({ batchId: true, evidence: true } as const);
@@ -276,8 +292,8 @@ type ItemRow = {
   productLink: { internalProductId: number | null; isBundle: boolean } | null;
 };
 
-/** A component of a bundle line: its product, and the units the whole line expects of it. */
-type Expectation = { productId: number; units: number };
+/** A component of a bundle line: its product, its quantity per bundle, and the units the whole line expects of it. */
+type Expectation = { productId: number; perBundle: number; units: number };
 
 type Draft =
   | { kind: 'refused'; item: ItemRow; reason: UndoRefusalReason }
@@ -302,14 +318,16 @@ function draftOf(item: ItemRow): Draft {
     // component expecting 0 units expects nothing: it neither refuses the
     // bundle nor is listed (step 6). The snapshot schema's quantities are
     // positive today, so this guards the rule rather than a live shape.
+    // `perBundle` is the merged snapshot quantity (FR1-6); `units` follows from it.
     const byProduct = new Map<number, number>();
     for (const component of resolved.components) {
-      const units = item.fulfilledQty * component.quantity;
-      byProduct.set(component.internalProductId, (byProduct.get(component.internalProductId) ?? 0) + units);
+      byProduct.set(component.internalProductId, (byProduct.get(component.internalProductId) ?? 0) + component.quantity);
     }
-    const components = Array.from(byProduct.entries(), ([productId, units]) => ({ productId, units })).filter(
-      (component) => component.units > 0,
-    );
+    const components = Array.from(byProduct.entries(), ([productId, perBundle]) => ({
+      productId,
+      perBundle,
+      units: item.fulfilledQty * perBundle,
+    })).filter((component) => component.units > 0);
     // Nothing expected anywhere: no location to name, so nothing is traceable.
     if (components.length === 0) return { kind: 'refused', item, reason: 'untraceable' };
     return { kind: 'bundle', item, components };
@@ -374,6 +392,25 @@ function ledgerByProduct(
     }
   }
   return byProduct;
+}
+
+/**
+ * FR1-3 (UF-CR-3 = UF-OCC-5): a product with a net > 0 at any location that NO
+ * fulfilled line expects. Its fulfil units sit in no line and in no count.
+ *
+ * It makes the manual leg unknown ("Other take-outs for this order couldn't be
+ * counted.") ONLY when the reply refuses no line: the case is a line the store
+ * sync pruned or replaced (`lib/external-orders/shared.ts`, the stale-item
+ * cleanup), where nothing else in the dialog would say that units are still
+ * out. When a line IS refused (unlinked, remapped and so untraceable, a bundle
+ * whose snapshot cannot be read, ...), that refused row already says not
+ * everything can be undone here, and the counted manual leg stands: a second
+ * sentence on top would be noise (the orchestrator's ruling on FR1-3).
+ */
+function orphanedFulfilUnits(ledger: Map<number, ProductLedger>, expected: ReadonlyMap<number, number>): boolean {
+  return Array.from(ledger.entries()).some(
+    ([productId, entry]) => !expected.has(productId) && Array.from(entry.nets.values()).some((net) => net > 0),
+  );
 }
 
 type ProductVerdict =
@@ -451,16 +488,17 @@ export async function deriveUndoFulfilment(tx: UndoReader, args: DeriveUndoFulfi
     select: UNDO_ITEM_SELECT,
   });
 
+  /** Every fulfilled line refused for ONE reason: an over-large ledger, or an incomplete one (3b). */
+  const refuseAll = (reason: UndoRefusalReason, manualLeg: UndoDerivation['manualLeg']): UndoDerivation => ({
+    lines: [],
+    refused: items.map((item) => ({ itemId: item.id, lineName: item.name, reason })),
+    manualLeg,
+  });
+
   // 2. The rows; one more than the limit, so an overflow is seen.
   const raw = await tx.$queryRaw<RawUndoRow[]>(undoRowsSql(orderId, rowLimit + 1));
-  if (raw.length > rowLimit) {
-    // Never a partial answer: every fulfilled line is refused, and the manual leg is unknown.
-    return {
-      lines: [],
-      refused: items.map((item) => ({ itemId: item.id, lineName: item.name, reason: 'too-large' })),
-      manualLeg: null,
-    };
-  }
+  // Never a partial answer: every fulfilled line is refused, and the manual leg is unknown.
+  if (raw.length > rowLimit) return refuseAll('too-large', null);
   const rows = raw.map(toLedgerRow);
 
   // 3. The batches' evidence: ONE audit read and ONE attempt read.
@@ -509,6 +547,26 @@ export async function deriveUndoFulfilment(tx: UndoReader, args: DeriveUndoFulfi
     });
   }
 
+  // 3b. Completeness (FR1-2): the order's own fulfil and unfulfil events, by
+  // entity. Skipped when nothing is fulfilled: there is no line to refuse.
+  let incomplete = false;
+  if (items.length > 0) {
+    const events = await tx.auditLog.findMany({
+      where: {
+        entityType: 'ORDER',
+        entityId: orderId,
+        actionType: { in: [...FULFILLMENT_ACTION_TYPE_LIST, UNFULFILMENT_ACTION_TYPE] },
+      },
+      orderBy: { id: 'asc' },
+      take: rowLimit + 1,
+      select: UNDO_COMPLETENESS_SELECT,
+    });
+    // Over the limit is the row read's answer: never a partial check.
+    if (events.length > rowLimit) return refuseAll('too-large', null);
+    const stamped = new Set(batchIds);
+    incomplete = events.some((event) => event.batchId === null || !stamped.has(event.batchId));
+  }
+
   // 4 and 7. The nets and the manual leg.
   const ledger = ledgerByProduct(rows, fulfilBatches, unfulfilBatches);
   const batchless = Array.from(ledger.values()).some((entry) => entry.batchlessCorrection);
@@ -516,7 +574,6 @@ export async function deriveUndoFulfilment(tx: UndoReader, args: DeriveUndoFulfi
   ledger.forEach((entry) => {
     manualUnits += Math.max(0, entry.manualOut - entry.manualBack);
   });
-  const manualLeg = batchless ? null : { units: manualUnits };
 
   // What the fulfilled lines expect, per product: Σ over every line using it.
   const drafts = items.map(draftOf);
@@ -527,6 +584,13 @@ export async function deriveUndoFulfilment(tx: UndoReader, args: DeriveUndoFulfi
     if (draft.kind === 'single') addExpected(draft.productId, draft.item.fulfilledQty);
     else if (draft.kind === 'bundle') for (const c of draft.components) addExpected(c.productId, c.units);
   }
+
+  // The manual leg as counted; FR1-3 can still make it unknown once the refusals are known (step 6).
+  const countedManualLeg = batchless ? null : { units: manualUnits };
+
+  // 3b's verdict: an incomplete history offers nothing, and names no product or
+  // location. Every fulfilled line is refused, so FR1-3 leaves the count as is.
+  if (incomplete) return refuseAll('untraceable', countedManualLeg);
 
   // 8. The product names (and the deleted check): ONE read.
   const productIds = Array.from(expected.keys()).sort((a, b) => a - b);
@@ -597,7 +661,12 @@ export async function deriveUndoFulfilment(tx: UndoReader, args: DeriveUndoFulfi
             productId: null,
             productName: null,
             components: draft.components.map(
-              (c): UndoComponent => ({ productId: c.productId, productName: nameOf(c.productId), units: c.units }),
+              (c): UndoComponent => ({
+                productId: c.productId,
+                productName: nameOf(c.productId),
+                units: c.units,
+                perBundle: c.perBundle,
+              }),
             ),
             isBundle: true,
           }
@@ -620,6 +689,8 @@ export async function deriveUndoFulfilment(tx: UndoReader, args: DeriveUndoFulfi
     const reason = refusedByItem.get(item.id);
     if (reason !== undefined) refused.push({ itemId: item.id, lineName: item.name, reason });
   }
+  // FR1-3: orphaned fulfil units make the manual leg unknown only when no line is refused.
+  const manualLeg = refused.length === 0 && orphanedFulfilUnits(ledger, expected) ? null : countedManualLeg;
   return { lines, refused, manualLeg };
 }
 

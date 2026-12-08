@@ -1494,6 +1494,9 @@ describe('unfulfill — expect: "ledger" (undo fulfilment U-9, K-6, UF-OCR-8)', 
 
   const ITEM_1 = { itemId: 'item-1', productId: 1, quantity: 5, locationId: 1 }
   const ITEM_2 = { itemId: 'item-2', productId: 2, quantity: 3, locationId: 1 }
+  /** FR1-1: the dialog's items carry the `maxUnits` it read as `expectedUnits` (DERIVED: item-1 5, item-2 3). */
+  const LEDGER_1 = { ...ITEM_1, expectedUnits: 5 }
+  const LEDGER_2 = { ...ITEM_2, expectedUnits: 3 }
 
   beforeEach(() => {
     mockDeriveUndo.mockReset()
@@ -1516,6 +1519,19 @@ describe('unfulfill — expect: "ledger" (undo fulfilment U-9, K-6, UF-OCR-8)', 
 
       for (const value of ['other', 'LEDGER', 'ledger ', '', null, true, 1, ['ledger']]) {
         expect(UnfulfillRequestSchema.safeParse({ items: [ITEM_1], expect: value }).success).toBe(false)
+      }
+    })
+
+    it('FR1-1: an item accepts a positive integer expectedUnits up to INT32, leaves an absent one absent, and refuses anything else', () => {
+      const ok = UnfulfillRequestSchema.safeParse({ items: [LEDGER_1], expect: 'ledger' })
+      expect(ok.success && ok.data.items[0].expectedUnits).toBe(5)
+      expect(UnfulfillRequestSchema.safeParse({ items: [{ ...ITEM_1, expectedUnits: 2147483647 }] }).success).toBe(true)
+
+      const absent = UnfulfillRequestSchema.safeParse({ items: [ITEM_1], expect: 'ledger' })
+      expect(absent.success && 'expectedUnits' in absent.data.items[0]).toBe(false)
+
+      for (const value of [0, -1, 1.5, '5', null, 2147483648, Number.NaN]) {
+        expect(UnfulfillRequestSchema.safeParse({ items: [{ ...ITEM_1, expectedUnits: value }] }).success).toBe(false)
       }
     })
 
@@ -1550,18 +1566,31 @@ describe('unfulfill — expect: "ledger" (undo fulfilment U-9, K-6, UF-OCR-8)', 
 
   describe('each mismatch is a 409 UNDO_LEDGER_MISMATCH with zero writes', () => {
     it.each([
-      ['the wrong location', [{ ...ITEM_1, locationId: 2 }]],
-      ['the wrong product on a single line', [{ ...ITEM_1, productId: 2 }]],
-      ['a quantity over maxUnits', [{ ...ITEM_1, quantity: 6 }]],
+      ['the wrong location', [{ ...LEDGER_1, locationId: 2 }]],
+      ['the wrong product on a single line', [{ ...LEDGER_1, productId: 2 }]],
+      ['a quantity over maxUnits', [{ ...LEDGER_1, quantity: 6 }]],
       ['duplicates summing over maxUnits (each one alone fits)', [
-        { ...ITEM_1, quantity: 3 },
-        { ...ITEM_1, quantity: 3 },
+        { ...LEDGER_1, quantity: 3 },
+        { ...LEDGER_1, quantity: 3 },
       ]],
-      ['an itemId the read refused', [{ itemId: 'item-3', productId: 3, quantity: 2, locationId: 1 }]],
-      ['an itemId the read does not know', [{ itemId: 'item-nope', productId: 1, quantity: 1, locationId: 1 }]],
+      ['an itemId the read refused', [{ itemId: 'item-3', productId: 3, quantity: 2, locationId: 1, expectedUnits: 2 }]],
+      ['an itemId the read does not know', [{ itemId: 'item-nope', productId: 1, quantity: 1, locationId: 1, expectedUnits: 1 }]],
       ['one good item, then one bad one (nothing is written for the good one)', [
-        ITEM_1,
-        { ...ITEM_2, locationId: 2 },
+        LEDGER_1,
+        { ...LEDGER_2, locationId: 2 },
+      ]],
+      // FR1-1 (UF-CR-1): the line's maxUnits as the dialog read it.
+      ['no expectedUnits on an item (the toast\'s body, sent with the flag)', [ITEM_1]],
+      ['no expectedUnits on the SECOND item only', [LEDGER_1, ITEM_2]],
+      ['an expectedUnits below maxUnits', [{ ...LEDGER_1, expectedUnits: 4 }]],
+      ['an expectedUnits above maxUnits', [{ ...LEDGER_1, expectedUnits: 6 }]],
+      ['duplicates of one itemId with differing expectedUnits', [
+        { ...LEDGER_1, quantity: 2 },
+        { ...LEDGER_1, quantity: 2, expectedUnits: 4 },
+      ]],
+      ['duplicates of one itemId where only the first carries expectedUnits', [
+        { ...LEDGER_1, quantity: 2 },
+        { ...ITEM_1, quantity: 2 },
       ]],
     ])('%s', async (_label, items) => {
       const tx = arrange()
@@ -1571,10 +1600,25 @@ describe('unfulfill — expect: "ledger" (undo fulfilment U-9, K-6, UF-OCR-8)', 
       expectNothingWritten(tx)
     })
 
+    it('FR1-1: a stale or re-sent partial undo (2 of the 5 it read; the line is now at 3) is refused, though 2 still fits', async () => {
+      const tx = arrange(ledgerOrder(), { ...DERIVED, lines: [singleLine('item-1', 1, 3), singleLine('item-2', 2, 3)] })
+      const answer = await send({ items: [{ ...LEDGER_1, quantity: 2 }], expect: 'ledger' })
+      expectRefused(answer, MISMATCH)
+      expectNothingWritten(tx)
+    })
+
+    it('FR1-1: the same body with the expectedUnits the line now has passes (the check is equality, not a ceiling)', async () => {
+      arrange(ledgerOrder(), { ...DERIVED, lines: [singleLine('item-1', 1, 3), singleLine('item-2', 2, 3)] })
+      const answer = await send({ items: [{ ...LEDGER_1, quantity: 2, expectedUnits: 3 }], expect: 'ledger' })
+      expect(answer.status).toBe(200)
+      expect(answer.body.restored.map((r: any) => [r.itemId, r.quantity])).toEqual([['item-1', 2]])
+    })
+
     it('a bundle line is still held to its location and its maxUnits', async () => {
       for (const item of [
-        { itemId: 'item-b', productId: 10, quantity: 1, locationId: 1 },
-        { itemId: 'item-b', productId: 10, quantity: 2, locationId: 5 },
+        { itemId: 'item-b', productId: 10, quantity: 1, locationId: 1, expectedUnits: 1 },
+        { itemId: 'item-b', productId: 10, quantity: 2, locationId: 5, expectedUnits: 1 },
+        { itemId: 'item-b', productId: 10, quantity: 1, locationId: 5, expectedUnits: 2 },
       ]) {
         rawCalls.length = 0
         jest.clearAllMocks()
@@ -1596,7 +1640,7 @@ describe('unfulfill — expect: "ledger" (undo fulfilment U-9, K-6, UF-OCR-8)', 
       async (productId) => {
         arrange(bundleOrder(), BUNDLE_DERIVED)
         const answer = await send({
-          items: [{ itemId: 'item-b', productId, quantity: 1, locationId: 5 }],
+          items: [{ itemId: 'item-b', productId, quantity: 1, locationId: 5, expectedUnits: 1 }],
           expect: 'ledger',
         })
         expect(answer.status).toBe(200)
@@ -1622,7 +1666,7 @@ describe('unfulfill — expect: "ledger" (undo fulfilment U-9, K-6, UF-OCR-8)', 
         ],
         manualLeg: null,
       })
-      const answer = await send({ items: [ITEM_1], expect: 'ledger' })
+      const answer = await send({ items: [LEDGER_1], expect: 'ledger' })
       expectRefused(answer, TOO_LARGE)
       expectNothingWritten(tx)
     })
@@ -1631,7 +1675,7 @@ describe('unfulfill — expect: "ledger" (undo fulfilment U-9, K-6, UF-OCR-8)', 
       'native %s with internal paid: under the flag a 400 ORDER_CANCELLED, before any derivation, zero writes',
       async (nativeStatus) => {
         const tx = arrange(ledgerOrder({ internalStatus: 'processing', nativeStatus }))
-        const answer = await send({ items: [ITEM_1], expect: 'ledger' })
+        const answer = await send({ items: [LEDGER_1], expect: 'ledger' })
         expectRefused(answer, CANCELLED)
         expect(mockDeriveUndo).not.toHaveBeenCalled()
         expectNothingWritten(tx)
@@ -1658,7 +1702,8 @@ describe('unfulfill — expect: "ledger" (undo fulfilment U-9, K-6, UF-OCR-8)', 
       rawCalls.length = 0
       jest.clearAllMocks()
       const tx = arrange()
-      const answer = await send({ items: [ITEM_1, ITEM_2], ...(withFlag ? { expect: 'ledger' } : {}) })
+      // The SAME items both ways, expectedUnits included: without the flag it is read by nothing (FR1-1).
+      const answer = await send({ items: [LEDGER_1, LEDGER_2], ...(withFlag ? { expect: 'ledger' } : {}) })
       const strip = ({ batchId: _b, ...rest }: any) => rest
       // Each recorded statement with its bound values, read off its own method's calls in order.
       const methodOf = { query: '$queryRaw', execute: '$executeRaw', executeUnsafe: '$executeRawUnsafe' } as const
@@ -1704,7 +1749,9 @@ describe('unfulfill — expect: "ledger" (undo fulfilment U-9, K-6, UF-OCR-8)', 
         'query', 'execute', 'execute', 'execute', 'query', 'execute', 'execute',
       ])
       expect(flagged.logs).toEqual(legacy.logs)
-      expect(flagged.audit).toEqual(legacy.audit)
+      // The audit event is the same, plus the server-set ledgerChecked in its details (FR1-5).
+      expect(flagged.audit).toEqual({ ...legacy.audit, details: { ...legacy.audit.details, ledgerChecked: true } })
+      expect('ledgerChecked' in legacy.audit.details).toBe(false)
       const { ledgerChecked, ...rest } = flagged.answer.body
       expect(ledgerChecked).toBe(true)
       const strip = (body: any) => ({ ...body, restored: body.restored.map(({ inventoryLogId: _l, ...r }: any) => r) })
@@ -1716,8 +1763,8 @@ describe('unfulfill — expect: "ledger" (undo fulfilment U-9, K-6, UF-OCR-8)', 
       modelDecrements({ 'item-1': 5 })
       const answer = await send({
         items: [
-          { ...ITEM_1, quantity: 2 },
-          { ...ITEM_1, quantity: 3 },
+          { ...LEDGER_1, quantity: 2 },
+          { ...LEDGER_1, quantity: 3 },
         ],
         expect: 'ledger',
       })
@@ -1734,7 +1781,7 @@ describe('unfulfill — expect: "ledger" (undo fulfilment U-9, K-6, UF-OCR-8)', 
   describe('the pushes (K-6) and the echo (UF-OCR-8)', () => {
     it('under the flag the order-status push is never called; the stock push still is', async () => {
       arrange()
-      const answer = await send({ items: [ITEM_1], expect: 'ledger' })
+      const answer = await send({ items: [LEDGER_1], expect: 'ledger' })
       expect(answer.status).toBe(200)
       expect(mockPushOrderStatus).not.toHaveBeenCalled()
       expect(mockPushStock).toHaveBeenCalledTimes(1)
@@ -1760,9 +1807,116 @@ describe('unfulfill — expect: "ledger" (undo fulfilment U-9, K-6, UF-OCR-8)', 
       rawCalls.length = 0
       jest.clearAllMocks()
       arrange()
-      const flagged = await send({ items: [ITEM_1], expect: 'ledger' })
+      const flagged = await send({ items: [LEDGER_1], expect: 'ledger' })
       expect(Object.keys(flagged.body)).toEqual([...LEGACY_KEYS, 'ledgerChecked'])
       expect(flagged.body.ledgerChecked).toBe(true)
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // FR1-1 without the flag: expectedUnits is read by nothing
+  // -------------------------------------------------------------------------
+
+  describe('expectedUnits without the flag (FR1-1)', () => {
+    it('a wrong expectedUnits without the flag changes nothing: no derivation, restored as today', async () => {
+      arrange()
+      const answer = await send({ items: [{ ...ITEM_1, expectedUnits: 999 }] })
+      expect(answer.status).toBe(200)
+      expect(mockDeriveUndo).not.toHaveBeenCalled()
+      expect(answer.body.restored.map((r: any) => [r.itemId, r.quantity, r.locationId])).toEqual([['item-1', 5, 1]])
+      expect(Object.keys(answer.body)).toEqual(LEGACY_KEYS)
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // FR1-4: a partial undo under the flag clears the order's fulfilled signals
+  // -------------------------------------------------------------------------
+
+  describe('the order’s fulfilled signals after a partial undo (FR1-4, UF-OCC-3)', () => {
+    const STOCKED_AT = new Date('2026-12-05T10:00:00.000Z')
+    const FULFILLED_AT = new Date('2026-12-05T10:00:00.000Z')
+    /** A fully fulfilled order (item-1 5 of 5, item-2 3 of 3), stocked out and fulfilled. */
+    const fulfilledOrder = () =>
+      ledgerOrder({ stockedOut: true, stockedOutAt: STOCKED_AT, stockedOutBy: 7, fulfilledAt: FULFILLED_AT, fulfilledBy: 7 })
+    const CLEARED = { stockedOut: false, stockedOutAt: null, stockedOutBy: null, fulfilledAt: null, fulfilledBy: null }
+    const KEPT = { stockedOut: true, stockedOutAt: STOCKED_AT, stockedOutBy: 7, fulfilledAt: FULFILLED_AT, fulfilledBy: 7 }
+
+    /** One undo of 2 of item-1's 5; the order's lines afterwards are `after`. */
+    async function partialUndo(withFlag: boolean, after: Array<{ quantity: number; fulfilledQty: number }>) {
+      const tx = arrange(fulfilledOrder())
+      tx.externalOrderItem.findMany.mockResolvedValue(after as any)
+      const answer = await send({ items: [{ ...LEDGER_1, quantity: 2 }], ...(withFlag ? { expect: 'ledger' } : {}) })
+      expect(answer.status).toBe(200)
+      expect(tx.externalOrder.update).toHaveBeenCalledTimes(1)
+      return (tx.externalOrder.update as jest.Mock).mock.calls[0][0]
+    }
+
+    const PARTIAL = [
+      { quantity: 5, fulfilledQty: 3 },
+      { quantity: 3, fulfilledQty: 3 },
+    ]
+
+    it('under the flag, a partial undo clears stockedOut and fulfilledAt (the all-undone write)', async () => {
+      const update = await partialUndo(true, PARTIAL)
+      expect(update).toEqual({ where: { id: 'order-1' }, data: CLEARED })
+    })
+
+    it('without the flag, the same partial undo keeps them (today’s behaviour)', async () => {
+      const update = await partialUndo(false, PARTIAL)
+      expect(update).toEqual({ where: { id: 'order-1' }, data: KEPT })
+    })
+
+    it('under the flag, an order with every line still full keeps them (the clear follows a short line, not the flag alone)', async () => {
+      const update = await partialUndo(true, [
+        { quantity: 5, fulfilledQty: 5 },
+        { quantity: 3, fulfilledQty: 3 },
+      ])
+      expect(update).toEqual({ where: { id: 'order-1' }, data: KEPT })
+    })
+
+    it('everything undone clears them with or without the flag, as before', async () => {
+      const none = [
+        { quantity: 5, fulfilledQty: 0 },
+        { quantity: 3, fulfilledQty: 0 },
+      ]
+      expect((await partialUndo(true, none)).data).toEqual(CLEARED)
+      rawCalls.length = 0
+      jest.clearAllMocks()
+      expect((await partialUndo(false, none)).data).toEqual(CLEARED)
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // FR1-5: the audit event says the undo was ledger-checked
+  // -------------------------------------------------------------------------
+
+  describe('the audit details (FR1-5, UF-OCC-4)', () => {
+    const DETAIL_KEYS = ['orderId', 'items', 'skipped', 'notes', 'batchId']
+
+    async function detailsOf(body: Record<string, unknown>) {
+      const tx = arrange()
+      const answer = await send(body)
+      expect(answer.status).toBe(200)
+      expect(tx.auditLog.create).toHaveBeenCalledTimes(1)
+      return (tx.auditLog.create as jest.Mock).mock.calls[0][0].data.details
+    }
+
+    it('under the flag the details carry ledgerChecked: true, set by the server', async () => {
+      const details = await detailsOf({ items: [LEDGER_1], notes: 'Undone from the Orders page', expect: 'ledger' })
+      expect(Object.keys(details)).toEqual([...DETAIL_KEYS, 'ledgerChecked'])
+      expect(details.ledgerChecked).toBe(true)
+      expect(details.notes).toBe('Undone from the Orders page')
+    })
+
+    it('without the flag the details are exactly the old key set, with no ledgerChecked', async () => {
+      const details = await detailsOf({ items: [ITEM_1], notes: 'toast' })
+      expect(Object.keys(details)).toEqual(DETAIL_KEYS)
+      expect('ledgerChecked' in details).toBe(false)
+    })
+
+    it('a body that sends ledgerChecked itself never reaches the details (the schema strips it)', async () => {
+      const details = await detailsOf({ items: [ITEM_1], notes: 'toast', ledgerChecked: true })
+      expect('ledgerChecked' in details).toBe(false)
     })
   })
 

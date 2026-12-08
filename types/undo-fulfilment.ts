@@ -34,6 +34,12 @@ export type UndoComponent = {
   productName: string;
   /** The line's `maxUnits` x the snapshot's component quantity. */
   units: number;
+  /**
+   * FR1-6 (UF-OCC-6a): the snapshot's quantity of this product per ONE bundle
+   * (summed when the snapshot names the product twice), so the dialog can
+   * count a partial undo's units: `units` = `maxUnits` x `perBundle`.
+   */
+  perBundle: number;
 };
 
 /** A fulfilled line the dialog may put back. */
@@ -126,7 +132,12 @@ function isPositive(x: unknown): x is number {
 
 function isComponent(x: unknown): boolean {
   if (!isObject(x)) return false;
-  return isPositive(x.productId) && typeof x.productName === 'string' && isPositive(x.units);
+  return (
+    isPositive(x.productId) &&
+    typeof x.productName === 'string' &&
+    isPositive(x.units) &&
+    isPositive(x.perBundle)
+  );
 }
 
 function isLine(x: unknown): boolean {
@@ -167,10 +178,11 @@ function isRefusedLine(x: unknown): boolean {
  * True when `x` is a usable undo-fulfilment reply. Unknown keys are ignored.
  * A refusal reason this client does not know fails the guard (fail closed:
  * a line is never shown with a guessed reason). A bundle line must carry
- * `productId: null`, `productName: null` and at least one component; a
- * single line a product and `components: null`. Anything else that parsed as
- * JSON but is not this shape (an error envelope, a proxy's page, a truncated
- * body, an older server's 404) fails here and is never read.
+ * `productId: null`, `productName: null` and at least one component, each
+ * with a positive integer `perBundle` (FR1-6); a single line a product and
+ * `components: null`. Anything else that parsed as JSON but is not this shape
+ * (an error envelope, a proxy's page, a truncated body, an older server's 404)
+ * fails here and is never read.
  */
 export function isUndoFulfilmentReply(x: unknown): x is UndoFulfilmentReply {
   if (!isObject(x) || x.scope !== 'ok') return false;
