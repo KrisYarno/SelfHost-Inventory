@@ -43,7 +43,7 @@ import {
   makeQueueListReply,
   makeQueueRow,
 } from "../../fixtures/workbench-queue";
-import { dropsAutoMinHeight, shrinkableChildren, utilityOf } from "../../support/flex-shrink";
+import { dropsAutoMinHeight, shrinkBlockers, shrinkableChildren, utilityOf } from "../../support/flex-shrink";
 
 // ---------------------------------------------------------------------------
 // The queue hooks, as typed states per view
@@ -397,7 +397,8 @@ describe("M3-3 (G1-9, OC-3) — the list scrolls inside a bounded region", () =>
     expect(listRoot.children).toHaveLength(3);
     expect(shrinkableSiblingsOfRegion(listRoot)).toEqual([]);
     // FD1-4: the region is the one child that must stay shrinkable.
-    expect(region()).not.toHaveClass("shrink-0", "md:shrink-0");
+    // (FD2-1: per class, any variant; jest-dom's multi-class `not.toHaveClass` passes unless ALL are present.)
+    expect(shrinkBlockers(region())).toEqual([]);
     expect(region()).toContainElement(orderRow());
     for (const above of [
       screen.getByPlaceholderText("Search order number"),
@@ -457,7 +458,7 @@ describe("PANEL-1 FD1-1 — the shrink check catches every way a class drops a f
     "min-h-0", "md:min-h-0", "md:!min-h-0", "min-h-[44px]", "min-h-px", "md:min-h-[0px]", "max-lg:min-h-11",
     "overflow-hidden", "overflow-y-auto", "md:overflow-x-clip", "overflow-scroll",
     "truncate", "md:truncate", "line-clamp-2", "contain-strict",
-    "[overflow:hidden]", "md:[min-height:0]", "data-[state=active]:overflow-hidden",
+    "[overflow:hidden]", "md:[min-height:0]", "data-[state=active]:overflow-hidden", "[contain:strict]", "[&:hover]:truncate",
   ])("flags %s", (token) => {
     expect(dropsAutoMinHeight(utilityOf(token))).toBe(true);
   });
@@ -479,6 +480,31 @@ describe("PANEL-1 FD1-1 — the shrink check catches every way a class drops a f
     plain.className = "text-xs text-muted-foreground";
     root.append(plain, styled, keep);
     expect(shrinkableChildren(root, keep)).toEqual([styled]);
+  });
+
+  it("FD2-3: a child-targeting variant on the root reaches every child, so the root is reported", () => {
+    for (const rootClass of ["space-y-2 md:flex md:*:min-h-0", "flex [&>*]:overflow-hidden", "md:*:truncate"]) {
+      const root = document.createElement("div");
+      root.className = rootClass;
+      const keep = document.createElement("div");
+      const plain = document.createElement("p");
+      root.append(plain, keep);
+      expect(shrinkableChildren(root, keep)).toEqual([root]);
+    }
+    const root = document.createElement("div");
+    root.className = "space-y-2 md:flex md:min-h-0 md:flex-col *:text-xs";
+    root.append(document.createElement("p"));
+    expect(shrinkableChildren(root, document.createElement("div"))).toEqual([]);
+  });
+
+  it("FD2-1: the region's shrink blockers are read per class, under any variant", () => {
+    const el = document.createElement("div");
+    for (const cls of ["md:shrink-0", "shrink-0", "lg:flex-none", "md:!shrink-0", "flex-shrink-0", "[flex-shrink:0]"]) {
+      el.className = `overflow-y-auto md:min-h-48 ${cls}`;
+      expect(shrinkBlockers(el)).toEqual([cls]);
+    }
+    el.className = "max-h-[55dvh] space-y-1 overflow-y-auto md:max-h-none md:min-h-48 shrink";
+    expect(shrinkBlockers(el)).toEqual([]);
   });
 });
 
@@ -837,6 +863,11 @@ describe("F3 S1 FR1 (OC-5) — the session ended (a 401 or 403 on the list read)
     expect(screen.getByText(SESSION_ENDED)).toBeInTheDocument();
     expect(screen.queryByText(/couldn't refresh/)).toBeNull();
     expect(orderRow()).toBeInTheDocument();
+    // F3 PANEL-1 (FD2-2): over rows it is a direct child of the list's flex
+    // column and keeps its content height; only the region shrinks.
+    const listRoot = region().parentElement as HTMLElement;
+    expect(screen.getByText(SESSION_ENDED).parentElement).toBe(listRoot);
+    expect(shrinkableChildren(listRoot, region())).toEqual([]);
   });
 
   it("nothing loaded: the sentence in place of the failure, and no Retry (a retry cannot work)", () => {
