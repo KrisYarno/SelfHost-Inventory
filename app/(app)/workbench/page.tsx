@@ -168,6 +168,15 @@ function deductionRefusal(order: SelectedExternalOrder): string | null {
  */
 const isHandAdded = (item: OrderItem): boolean => !item.fulfillmentItemId;
 
+/**
+ * F0-1 (e), FR1-1 (b), F1-10: the selected store order awaits its LOCATION
+ * REBUILD — its cart was built at another location, or at none. One rule for
+ * the page's `rebuildPending` and for the undo's stand-down, which reads it
+ * live (Undo fulfilment FR4-1, the coordinator's ruling on residual 1).
+ */
+const needsLocationRebuild = (order: SelectedExternalOrder | null, locationId: number | null): boolean =>
+  order !== null && (order.builtAtLocationId !== locationId || order.builtAtLocationId === null);
+
 /** Undo fulfilment M3 (plan "Copy", "Workbench rebuild"; approved by Kris 2026-12-07). VERBATIM. */
 const CART_REBUILT_SENTENCE = "The cart was rebuilt from the order.";
 const removedFromCart = (names: readonly string[]) => `Removed from the cart: ${names.join(", ")}.`;
@@ -871,6 +880,13 @@ export default function WorkbenchPage() {
   useEffect(() => {
     stockForBuildRef.current = { products, locationId: rowsLocationId };
   }, [products, rowsLocationId]);
+  /**
+   * Undo fulfilment FR4-1 (UF-FD3-1 = UF-QA-1): the selected location NOW, for
+   * the undo's rebuild, which resumes after an await and must not act for a
+   * location the operator has left. Written each render.
+   */
+  const selectedLocationIdRef = useRef(selectedLocationId);
+  selectedLocationIdRef.current = selectedLocationId;
   /** FR1-1 (f): the latest order read; an older one that resolves later is stale. */
   const orderReadSeqRef = useRef(0);
 
@@ -910,8 +926,21 @@ export default function WorkbenchPage() {
   // today (a refusal can lift); an unrefused order still takes the unknown
   // deduction and its acknowledgement; the status is the detail read's, so a
   // cancellation needs no keep. The open (a new selection) never keeps.
+  //
+  // Undo fulfilment FR4-1 (UF-FD3-1): `stock`, when given, is what the build
+  // reads instead of `stockForBuildRef` (the undo's rebuild passes the rows its
+  // own products read returned). The shared ref is never written for one
+  // caller: a build from rows of a location the operator has since left would
+  // leave every later build reading them. Without it, as every other caller
+  // calls, the build reads the ref as before.
   const refetchExternalOrder = useCallback(
-    async ({ quiet = false }: { quiet?: boolean } = {}): Promise<boolean | "stale"> => {
+    async ({
+      quiet = false,
+      stock: stockOverride,
+    }: {
+      quiet?: boolean;
+      stock?: { products: ProductWithQuantity[]; locationId: number | null };
+    } = {}): Promise<boolean | "stale"> => {
       const orderId = selectedExternalOrder?.id;
       if (!orderId) return false;
       const seq = ++orderReadSeqRef.current;
@@ -934,7 +963,7 @@ export default function WorkbenchPage() {
         }
         const freshOrder = await res.json();
         if (isStale()) return "stale";
-        const stock = stockForBuildRef.current;
+        const stock = stockOverride ?? stockForBuildRef.current;
         const deduction = deductionFrom(deductionReply, orderId);
         // FR3 (FD2-1): an unknown answer cannot disprove the deduction's refusal.
         const current = useWorkbench.getState().selectedExternalOrder;
@@ -1025,10 +1054,7 @@ export default function WorkbenchPage() {
    */
   // F1-10 (F0 FD2-4): a build that read no one location's rows (null) is not
   // built here either — even with no location selected (null/null).
-  const rebuildPending =
-    selectedExternalOrder !== null &&
-    (selectedExternalOrder.builtAtLocationId !== selectedLocationId ||
-      selectedExternalOrder.builtAtLocationId === null);
+  const rebuildPending = needsLocationRebuild(selectedExternalOrder, selectedLocationId);
   const rebuildInFlightRef = useRef<{ target: number | null; seq: number } | null>(null);
   const [rebuildSeq, setRebuildSeq] = useState<number | null>(null);
   const rebuildLive = rebuildSeq !== null && rebuildSeq === selectionSeq;
@@ -1357,11 +1383,22 @@ export default function WorkbenchPage() {
    *      the undo (a product the fulfilment emptied has its units back).
    *      FR3-7 (b) (UF-UCR-8, UF-UOC-13): its answer is READ. No fresh rows
    *      (the read failed): NO rebuild, the order's facts are re-checked
-   *      instead, and no toast. Fresh rows: they are put in
-   *      `stockForBuildRef` (with the location they were read for) BEFORE
-   *      the order read goes out, so the build uses them whether or not the
-   *      page has rendered them yet.
-   *   3. `refetchExternalOrder({ quiet: true })`, whose answer decides:
+   *      instead, and no toast. Fresh rows: the build is handed them (with
+   *      the location they were read for) as its stock, so it uses them
+   *      whether or not the page has rendered them yet.
+   *      FR4-1 (UF-FD3-1 = UF-QA-1): handed, never written into the shared
+   *      `stockForBuildRef`. And when that read answers, the world may have
+   *      moved: the location is no longer the one it read (the live
+   *      `selectedLocationIdRef`), or the selection is no longer the one the
+   *      hold began under (a location rebuild built, the flip-back, any other
+   *      new generation). Then the undo STANDS DOWN: the hold is released and
+   *      nothing is rebuilt or said. A switch leaves the order pending its
+   *      location rebuild, which builds from the stock on screen there. When
+   *      the order is still selected and NO location rebuild is pending for
+   *      it (`needsLocationRebuild`, read live: the flip-back), its facts are
+   *      re-checked instead, as on the `false` path below, so the undo shows
+   *      at once; a pending rebuild speaks for itself and is not re-checked.
+   *   3. `refetchExternalOrder({ quiet: true, stock })`, whose answer decides:
    *      `true` toasts the rebuild (naming the lines that went); `false` (the
    *      order read failed, the cart untouched) re-checks the order's facts,
    *      so the changed-since-open refusal shows at once through its own
@@ -1391,8 +1428,22 @@ export default function WorkbenchPage() {
     // The rows this refetch brings are this render's location's (its key).
     const rowsLocation = selectedLocationId;
     const freshRows = await refetchProducts();
-    if (!stillSelected()) {
+    // FR4-1: stand down when the location or the selection moved meanwhile.
+    if (
+      !stillSelected() ||
+      selectedLocationIdRef.current !== rowsLocation ||
+      useWorkbench.getState().selectionSeq !== heldAt
+    ) {
       release();
+      // FR4 ruling (residual 1): still this order with no location rebuild
+      // to speak for it (the flip-back): its facts are re-checked, so the
+      // undo shows at once. No rebuild, no toast. Read live, after the await.
+      if (
+        stillSelected() &&
+        !needsLocationRebuild(useWorkbench.getState().selectedExternalOrder, selectedLocationIdRef.current)
+      ) {
+        await recheckOrderFacts(orderId);
+      }
       return;
     }
     // FR3-7 (b): the rows that read brought, from its own key; none when it failed.
@@ -1409,8 +1460,7 @@ export default function WorkbenchPage() {
       await recheckOrderFacts(orderId);
       return;
     }
-    stockForBuildRef.current = { products: rows, locationId: rowsLocation };
-    const result = await refetchExternalOrder({ quiet: true });
+    const result = await refetchExternalOrder({ quiet: true, stock: { products: rows, locationId: rowsLocation } });
     release();
     if (result === "stale" || !stillSelected()) return;
     if (result) {

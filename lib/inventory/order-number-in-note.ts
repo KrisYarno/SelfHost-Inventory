@@ -23,6 +23,10 @@
  *     `null` (FR1-7). A separator token with any shorter part (`1,041`,
  *     `1.041`, `100.00`) is one number written with a separator: not a
  *     candidate, and it does not count;
+ *   - a token JOINED to another digit run by `-` or `/` (a digit right
+ *     across it) is part of a COMPOUND, a date above all (`2026-12-07`,
+ *     `12/07/2026`; FR4-5, UF-QA-3): not a candidate, and it does not count.
+ *     A bare 4-digit year stays a candidate: real order numbers reach #2026;
  *   - exactly ONE candidate is the answer; none, or two or more, is `null`.
  *
  * The answer also passes `ORDER_REFERENCE_SHAPE`, the field's own bar, so the
@@ -43,6 +47,10 @@ const CANDIDATE = /^[0-9]{3,20}$/;
 /** A separator token whose parts are all 3+ digits: a list of numbers, so two or more. */
 const LIST = /^[0-9]{3,}(?:[.,][0-9]{3,})+$/;
 
+/** What joins digit runs into one compound (FR4-5): `2026-12-07`, `12/07/2026`. */
+const JOINER = /[-/]/;
+const DIGIT = /[0-9]/;
+
 /** The one plausible order number in `note`, or `null` when there is none or more than one. */
 export function orderNumberInNote(note: string): string | null {
   const candidates: string[] = [];
@@ -55,6 +63,10 @@ export function orderNumberInNote(note: string): string | null {
     if (ATTACHED.test(before) || ATTACHED.test(after)) continue;
     // Two or more numbers in one token: no guess, whatever else the Note holds.
     if (LIST.test(match[0])) return null;
+    // FR4-5 (UF-QA-3): a part of a compound (a date) is no order number.
+    const joinedBefore = start > 1 && JOINER.test(before) && DIGIT.test(note[start - 2]);
+    const joinedAfter = end + 1 < note.length && JOINER.test(after) && DIGIT.test(note[end + 1]);
+    if (joinedBefore || joinedAfter) continue;
     if (CANDIDATE.test(match[0])) candidates.push(match[0]);
   }
   if (candidates.length !== 1) return null;

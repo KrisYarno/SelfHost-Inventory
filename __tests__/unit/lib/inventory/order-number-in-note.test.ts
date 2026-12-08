@@ -8,7 +8,9 @@
  * as amended by UF-G1-10 and UF-OCR-12): exactly ONE standalone run of 3 to 20
  * ASCII digits, where a run touching a letter, a digit or `_` is no run, a run
  * with a `.` or `,` separator is a number but not an order number, and runs of
- * 1-2 or 21+ digits neither nudge nor count toward "two".
+ * 1-2 or 21+ digits neither nudge nor count toward "two". FR4-5 (UF-QA-3): a
+ * run joined to another digit run by `-` or `/` (a date) neither nudges nor
+ * counts either.
  */
 
 import { orderNumberInNote } from '@/lib/inventory/order-number-in-note';
@@ -68,7 +70,10 @@ describe('orderNumberInNote — the boundaries', () => {
     ['SKU12345 1041', '1041'],
     // Anything else is a boundary.
     ['(1041)', '1041'],
-    ['1041/2', '1041'],
+    // A `/` or `-` with no digit across it is a boundary too (FR4-5: with one, a compound, below).
+    ['1041/', '1041'],
+    ['a/1041', '1041'],
+    ['SKU-1041', '1041'],
     ['order:1041!', '1041'],
     ['é1041', '1041'],
     ['  1041  ', '1041'],
@@ -98,6 +103,30 @@ describe('orderNumberInNote — a list of numbers in one token (FR1-7, UF-CR-6a)
     ['1041.5 1043', '1043'],
     // Attached to a letter: no token at all, so not a list either.
     ['x1041,1042 1043', '1043'],
+  ])('%j → %j', (note, expected) => {
+    expect(orderNumberInNote(note)).toBe(expected);
+  });
+});
+
+describe('orderNumberInNote — a compound joined by `-` or `/` (FR4-5, UF-QA-3)', () => {
+  it.each<[string, string | null]>([
+    // A date: every part is joined to a digit run, so none is a candidate.
+    ['damaged 2026-12-07', null],
+    ['dropped 12/07/2026', null],
+    ['2026-12-07', null],
+    // ... and none counts toward "two": the one order number beside it still nudges.
+    ['2026-12-07 order 1041', '1041'],
+    ['order 1041 on 12/07/2026', '1041'],
+    // A compound of two runs is a compound too. `1041/2` nudged 1041 before FR4-5.
+    ['1041-2', null],
+    ['1041/2', null],
+    ['1041-2 1043', '1043'],
+    // A bare 4-digit year is NOT excluded: real order numbers reach #2026.
+    ['2026', '2026'],
+    ['recount 2026', '2026'],
+    // A joiner with a space across it joins nothing.
+    ['1041 - 2', '1041'],
+    ['1041 / 2026', null],
   ])('%j → %j', (note, expected) => {
     expect(orderNumberInNote(note)).toBe(expected);
   });

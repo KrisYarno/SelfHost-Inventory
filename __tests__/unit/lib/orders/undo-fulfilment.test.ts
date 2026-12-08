@@ -745,6 +745,54 @@ describe("refusals", () => {
   });
 });
 
+// FR4-6 (UF-QA-5): the two pins above for the NULL-location and the
+// negative-net rules also break the net-equals-expected rule, so removing
+// either rule alone leaves them green. These states break ONLY their rule.
+describe("isolating pins (FR4-6, UF-QA-5): a state only ONE rule refuses", () => {
+  it("the NULL-location rule: a consistent fulfil of 2 at L1 for a line of 2, plus a NULL-location manual-leg row on the SAME product, is untraceable", async () => {
+    item({ id: "a", productId: 1, fulfilledQty: 2 });
+    fulfil("f1", [{ productId: 1, locationId: L1, units: 2 }]);
+    // The workbench's manual leg, stamped to the order, with no location: it is
+    // in no fulfil batch, so it enters the manual leg and NO net.
+    manualSale("m1", [{ productId: 1, locationId: null, units: 1 }]);
+    // Every other rule passes on this state: the product row exists and is not
+    // deleted; ONE location (L1) has a net > 0, so not split; no net is
+    // negative; that net (2) equals what the line expects (fulfilledQty 2); no
+    // batchless positive CORRECTION names it; the order's one fulfil event's
+    // batch (f1) is stamped, so the ledger is complete; and the product is
+    // expected by a line, so it is no orphan. Only its NULL-location row refuses.
+    expect(await derive()).toEqual({ lines: [], refused: [refusedLine("a", "untraceable")], manualLeg: { units: 1 } });
+
+    // Control: the same manual-leg row AT a location leaves the line undoable.
+    fake = freshFake();
+    tx = makeTx();
+    item({ id: "a", productId: 1, fulfilledQty: 2 });
+    fulfil("f1", [{ productId: 1, locationId: L1, units: 2 }]);
+    manualSale("m1", [{ productId: 1, locationId: L1, units: 1 }]);
+    expect(await derive()).toEqual({ lines: [single("a", 1, L1, 2)], refused: [], manualLeg: { units: 1 } });
+  });
+
+  it("the negative-net rule: a fulfil of 2 at L1 and a put-back of 1 at L2 in an unfulfil batch, with fulfilledQty 2, is untraceable", async () => {
+    // SYNTHETIC: the ledger disagrees with fulfilledQty (the put-back did not
+    // lower it), as a crafted legacy unfulfil could leave it. The positive net
+    // at L1 (2) equals what the line expects, it is the only positive net (not
+    // split), the product exists, both events' batches are stamped (complete),
+    // there is no NULL location and no batchless CORRECTION: only L2's
+    // negative net (-1) refuses.
+    item({ id: "a", productId: 1, fulfilledQty: 2 });
+    fulfil("f1", [{ productId: 1, locationId: L1, units: 2 }]);
+    unfulfil("u1", [{ productId: 1, locationId: L2, units: 1 }]);
+    expect(await derive()).toEqual({ lines: [], refused: [refusedLine("a", "untraceable")], manualLeg: { units: 0 } });
+
+    // Control: with no put-back the same line is undoable at L1.
+    fake = freshFake();
+    tx = makeTx();
+    item({ id: "a", productId: 1, fulfilledQty: 2 });
+    fulfil("f1", [{ productId: 1, locationId: L1, units: 2 }]);
+    expect(await derive()).toEqual({ lines: [single("a", 1, L1, 2)], refused: [], manualLeg: { units: 0 } });
+  });
+});
+
 describe("completeness (FR1-2, UF-CR-2): the order's own events must all be in the stamped ledger", () => {
   it("an ORDER fulfil event with NO batch: EVERY fulfilled line untraceable (an unmapped one too), the manual leg as computed, no product or location read", async () => {
     item({ id: "a", productId: 1, fulfilledQty: 2 });

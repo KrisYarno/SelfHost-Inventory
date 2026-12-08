@@ -34,6 +34,13 @@
 //   - FR3-11: the input's and the checkbox's names, select on focus, the
 //     phone layout and the sticky footer.
 //
+// FR4 (fix-delta FD3 + Q/A):
+//   - FR4-2 (UF-FD3-2): a changed line resets its quantity, but a row the
+//     operator unticked stays unticked (and out of N and the body);
+//   - FR4-3 (UF-FD3-5): once there is a result, Close is described by it;
+//   - FR4-4 (UF-QA-2): an unknown manual leg is said with no lines and no
+//     refusals too, beside "Nothing to undo".
+//
 // A REAL QueryClient, the real hooks, over a fetch stub. Copy is asserted
 // byte-for-byte.
 
@@ -447,6 +454,17 @@ describe("the manual leg (K-7) and the always-lines (U-3, K-6)", () => {
     expect(await screen.findByText(C.manualLegUnknown)).toBeInTheDocument();
   });
 
+  it("FR4-4 (UF-QA-2): null with NO lines and NO refusals: `Nothing to undo on this order.` AND, beside it, the unknown sentence (units may still be out)", async () => {
+    readAnswer = answer(200, makeReply({ lines: [], refused: [], manualLeg: null }));
+    renderDialog();
+    const nothing = await screen.findByText(C.nothingToUndo);
+    const unknown = screen.getByText(C.manualLegUnknown);
+    expect(nothing.nextElementSibling).toBe(unknown);
+    expect(within(dialog()).queryByRole("button", { name: /^Put back/ })).toBeNull();
+    expect(screen.queryByText(C.notPackedAgain)).toBeNull();
+    expect(screen.queryByText(C.storeUnchanged)).toBeNull();
+  });
+
   it("0: no manual-leg line at all", async () => {
     renderDialog();
     await loaded();
@@ -721,12 +739,15 @@ describe("FR3-1 (UF-UCR-1): a re-read keeps the edits of every line it leaves un
     expect(confirmButton()).toHaveTextContent(C.confirm(5));
   });
 
-  it("a changed maxUnits resets THAT row only (ticked, at the new maxUnits); the other row keeps its edit", async () => {
+  // FR4-2 (UF-FD3-2) replaces FR3-1's "ticked, at the new maxUnits" for an
+  // UNTICKED row: its quantity resets, its untick stays.
+  it("FR4-2: a changed maxUnits resets THAT row's quantity to the new maxUnits, but a row the operator unticked STAYS unticked and N excludes it; the other row keeps its edit", async () => {
     renderDialog();
     await loaded();
     fireEvent.change(quantities()[0], { target: { value: "5" } });
     fireEvent.click(checkboxes()[0]);
     fireEvent.change(quantities()[1], { target: { value: "2" } });
+    expect(confirmButton()).toHaveTextContent(C.confirm(2));
 
     await rereadWith(
       makeReply({
@@ -735,10 +756,48 @@ describe("FR3-1 (UF-UCR-1): a re-read keeps the edits of every line it leaves un
       })
     );
 
+    expect(checkboxes()[0]).toHaveAttribute("data-state", "unchecked");
+    expect(quantities()[0].value).toBe("6");
+    expect(quantities()[0]).toBeDisabled();
+    expect(screen.getByText("TIRZ 30mg — 6 back to Office")).toBeInTheDocument();
+    expect(quantities()[1].value).toBe("2");
+    expect(confirmButton()).toHaveTextContent(C.confirm(2));
+    // And Confirm leaves it out of the body.
+    await confirmAndSettle();
+    expect(postedBody().items).toEqual([{ itemId: "it-2", productId: 502, quantity: 2, locationId: 4, expectedUnits: 4 }]);
+  });
+
+  it("FR4-2: the reset unticked row is an ordinary row again: ticking it counts it at the new maxUnits", async () => {
+    renderDialog();
+    await loaded();
+    fireEvent.click(checkboxes()[0]);
+    await rereadWith(
+      makeReply({
+        generatedAt: "2026-12-07T10:05:00.000Z",
+        lines: [single("it-1", "TIRZ 30mg", 501, 6), single("it-2", "KVP 10mg", 502, 4, 4, "Annex")],
+      })
+    );
+    expect(checkboxes()[0]).toHaveAttribute("data-state", "unchecked");
+    expect(confirmButton()).toHaveTextContent(C.confirm(4));
+    fireEvent.click(checkboxes()[0]);
     expect(checkboxes()[0]).toHaveAttribute("data-state", "checked");
     expect(quantities()[0].value).toBe("6");
-    expect(quantities()[1].value).toBe("2");
-    expect(confirmButton()).toHaveTextContent(C.confirm(8));
+    expect(confirmButton()).toHaveTextContent(C.confirm(10));
+  });
+
+  it("FR4-2 control: a TICKED row whose maxUnits changed stays ticked, at the new maxUnits (its typed quantity reset)", async () => {
+    renderDialog();
+    await loaded();
+    fireEvent.change(quantities()[0], { target: { value: "5" } });
+    await rereadWith(
+      makeReply({
+        generatedAt: "2026-12-07T10:05:00.000Z",
+        lines: [single("it-1", "TIRZ 30mg", 501, 6), single("it-2", "KVP 10mg", 502, 4, 4, "Annex")],
+      })
+    );
+    expect(checkboxes()[0]).toHaveAttribute("data-state", "checked");
+    expect(quantities()[0].value).toBe("6");
+    expect(confirmButton()).toHaveTextContent(C.confirm(10));
   });
 
   it("a changed location resets that row too", async () => {
@@ -753,6 +812,23 @@ describe("FR3-1 (UF-UCR-1): a re-read keeps the edits of every line it leaves un
     );
     expect(quantities()[1].value).toBe("4");
     expect(screen.getByText("KVP 10mg — 4 back to Office")).toBeInTheDocument();
+  });
+
+  it("FR4-2: a changed location keeps an untick too", async () => {
+    renderDialog();
+    await loaded();
+    fireEvent.change(quantities()[1], { target: { value: "2" } });
+    fireEvent.click(checkboxes()[1]);
+    await rereadWith(
+      makeReply({
+        generatedAt: "2026-12-07T10:05:00.000Z",
+        lines: [single("it-1", "TIRZ 30mg", 501, 8), single("it-2", "KVP 10mg", 502, 4, 3, "Office")],
+      })
+    );
+    expect(checkboxes()[1]).toHaveAttribute("data-state", "unchecked");
+    expect(quantities()[1].value).toBe("4");
+    expect(screen.getByText("KVP 10mg — 4 back to Office")).toBeInTheDocument();
+    expect(confirmButton()).toHaveTextContent(C.confirm(8));
   });
 
   it("a line the re-read no longer lists drops; when it comes back it starts from its default", async () => {
@@ -922,6 +998,33 @@ describe("FR3-10 (UF-UOC-3 + UF-UOC-4): the live region, focus to Close, and the
     await confirmAndSettle();
     expect(live()).toContainElement(result());
     expect(live()).toHaveTextContent(C.putBack(12));
+  });
+
+  it("FR4-3 (UF-FD3-5): once there is a result, Close is described by it (its aria-describedby resolves to the result's text); before, the button has none", async () => {
+    renderDialog();
+    await loaded();
+    expect(footerButton(C.cancel)).not.toHaveAttribute("aria-describedby");
+    readAnswer = answer(200, makeReply());
+    postAnswer = answer(200, { restored: [{ itemId: "it-1", quantity: 8, locationId: 3 }, { itemId: "it-2", quantity: 4, locationId: 4 }], ledgerChecked: true });
+    await confirmAndSettle();
+    const close = footerButton(C.close)!;
+    const describedBy = close.getAttribute("aria-describedby");
+    expect(describedBy).toBeTruthy();
+    expect(document.getElementById(describedBy!)).toBe(result());
+    expect(close).toHaveAccessibleDescription(C.putBack(12));
+  });
+
+  it("FR4-3: a result of several sentences describes Close with all of them", async () => {
+    postAnswer = answer(200, { restored: [{ itemId: "it-1", quantity: 8, locationId: 3 }], ledgerChecked: false });
+    renderDialog();
+    await loaded();
+    await confirmAndSettle();
+    expect(resultSentences()).toEqual([C.putBack(8), C.notPutBack("KVP 10mg", 4), C.noLedgerCheck]);
+    const close = footerButton(C.close)!;
+    expect(document.getElementById(close.getAttribute("aria-describedby")!)).toBe(result());
+    for (const sentence of resultSentences()) {
+      expect(close).toHaveAccessibleDescription(new RegExp(sentence!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    }
   });
 
   it("focus lands on Close once there is a result (from Confirm, which the result takes away)", async () => {

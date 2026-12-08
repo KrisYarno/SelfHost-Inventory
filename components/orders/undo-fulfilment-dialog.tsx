@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
   Dialog,
   DialogContent,
@@ -57,8 +57,9 @@ import type { UndoFulfilmentReply, UndoLine, UndoRefusalReason } from "@/types/u
  *
  * THE ROWS (FR3, UF-UCR-1): a row's edits (ticked, quantity) survive every
  * re-read that leaves its line unchanged, the same `itemId` with the same
- * `maxUnits` and `locationId`. A changed line starts again from its default;
- * a line the re-read no longer lists drops.
+ * `maxUnits` and `locationId`. A changed line starts again from its default
+ * quantity, but a row the operator unticked stays unticked (FR4-2,
+ * UF-FD3-2); a line the re-read no longer lists drops.
  *
  * ACCESSIBILITY (FR3, UF-UOC-3..UF-UOC-7): a polite status region is mounted
  * from the first render and the result is written into it; focus moves to
@@ -191,15 +192,24 @@ const defaultRow = (line: UndoLine): RowState => ({
   locationId: line.locationId,
 });
 
-/** The edits a re-read keeps: only those whose line it lists unchanged (FR3-1, UF-UCR-1). */
+/** A row's edits were made on this line as the read lists it now (FR3-1, UF-UCR-1). */
 const sameLine = (row: RowState | undefined, line: UndoLine): row is RowState =>
   row !== undefined && row.maxUnits === line.maxUnits && row.locationId === line.locationId;
 
+/**
+ * The edits a re-read keeps (FR3-1, UF-UCR-1): all of them on a line it lists
+ * unchanged. A CHANGED line (FR4-2, UF-FD3-2) starts again from its new
+ * default quantity, keeping only the tick: a row the operator unticked is not
+ * ticked back on for them.
+ */
 function keptRows(rows: Readonly<Record<string, RowState>>, reply: UndoFulfilmentReply): Record<string, RowState> {
   const kept: Record<string, RowState> = {};
   for (const line of reply.lines) {
     const row = rows[line.itemId];
-    if (sameLine(row, line)) kept[line.itemId] = row;
+    if (row === undefined) continue;
+    // Read before `sameLine`, whose guard leaves nothing of `row` on its false side.
+    const { ticked } = row;
+    kept[line.itemId] = sameLine(row, line) ? row : { ...defaultRow(line), ticked };
   }
   return kept;
 }
@@ -321,6 +331,9 @@ function OpenUndoFulfilmentDialog({
   useEffect(() => {
     if (result !== null) closeRef.current?.focus();
   }, [result]);
+  // FR4-3 (UF-FD3-5): and Close is described by the result, so a screen reader
+  // that drops the live region's update on that focus move still reads it.
+  const resultId = useId();
 
   const lines = reply !== null && !reply.cancelled ? reply.lines : [];
   const rowOf = (line: UndoLine): RowState => {
@@ -507,7 +520,9 @@ function OpenUndoFulfilmentDialog({
         )}
 
         {manualLeg !== null && manualLeg.units > 0 && <p className={muted}>{manualLegSentence(manualLeg.units)}</p>}
-        {manualLeg === null && (lines.length > 0 || refused.length > 0) && <p className={muted}>{MANUAL_LEG_UNKNOWN}</p>}
+        {/* FR4-4 (UF-QA-2): an unknown count is said with or without rows, so
+            "Nothing to undo" never hides units still out. */}
+        {manualLeg === null && <p className={muted}>{MANUAL_LEG_UNKNOWN}</p>}
 
         {lines.length > 0 && (
           <div className="space-y-1">
@@ -538,7 +553,7 @@ function OpenUndoFulfilmentDialog({
             before. */}
         <div role="status" aria-live="polite" data-testid="undo-fulfilment-live" className="text-sm empty:absolute">
           {result !== null && (
-            <div data-testid="undo-fulfilment-result" className="space-y-1">
+            <div id={resultId} data-testid="undo-fulfilment-result" className="space-y-1">
               {resultSentences(result.outcome, result.sent).map((sentence, index) => (
                 <p key={index}>{sentence}</p>
               ))}
@@ -553,6 +568,7 @@ function OpenUndoFulfilmentDialog({
             ref={closeRef}
             type="button"
             variant="outline"
+            aria-describedby={result !== null ? resultId : undefined}
             onClick={() => guardedOpenChange(false)}
             className="min-h-[44px]"
           >
