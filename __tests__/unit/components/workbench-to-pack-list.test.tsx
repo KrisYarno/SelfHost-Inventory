@@ -30,7 +30,8 @@
 // the pills, the banner pill, the skew) are in workbench-to-pack-s1r.test.tsx.
 
 import * as React from "react";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import type { QueueAllReply, QueueListReply } from "@/types/workbench-queue";
 import type { SelectedExternalOrder } from "@/types/workbench";
@@ -1091,5 +1092,138 @@ describe("M3-3 (R2-8) — the open error sits under its row, outside the row's b
     const alert = screen.getByRole("alert");
     expect(alert).toHaveTextContent(CART_IN_THE_WAY);
     expect(within(alert).queryByRole("button")).toBeNull();
+  });
+});
+
+// ===========================================================================
+// Undo fulfilment M3 (plan 2026-12-07-undo-fulfilment U-7, UF-G1R-3): THE
+// THREADING. The list hands `onUndoFulfilmentDone` to the banner's Order
+// details panel exactly as it hands `onRecheckOrderFacts`, so a done undo from
+// the panel's dialog reaches the page's rebuild with the order's id. The real
+// panel and dialog, over a fetch stub (only these cases mount reads, so only
+// they render with a query client).
+// ===========================================================================
+
+describe("[M3, U-7] the banner's Order details panel gets onUndoFulfilmentDone", () => {
+  // The queue hooks' module is mocked above; the panel's and the dialog's reads take their clock from it.
+  const queueModule = jest.requireMock("@/hooks/use-workbench-queue") as Record<string, unknown>;
+
+  const SELECTED: SelectedExternalOrder = {
+    id: "ord-1",
+    orderNumber: "9001",
+    customerName: "Ada L",
+    builtAtLocationId: 1,
+    builtCartCount: 1,
+    builtLinesByProduct: {},
+    builtFacts: null,
+    storeName: "Advanced Research Pep",
+  };
+  const json = (body: unknown) => ({ ok: true, status: 200, json: async () => body }) as unknown as Response;
+  const EXPLAIN = {
+    scope: "ok",
+    generatedAt: "2026-12-07T10:00:00.000Z",
+    orderId: "ord-1",
+    truncated: false,
+    movements: [
+      {
+        batchId: "b-fulfil",
+        at: "2026-12-07T09:00:00.000Z",
+        path: "fulfil",
+        pathSource: "recorded",
+        products: [{ productId: 501, name: "Widget 10mg", out: 3, back: 0 }],
+        movedBy: { username: "packer1" },
+        movedByUnavailable: null,
+      },
+    ],
+  };
+  const UNDO_READ = {
+    scope: "ok",
+    generatedAt: "2026-12-07T10:00:00.000Z",
+    orderId: "ord-1",
+    orderNumber: "9001",
+    storeName: "Advanced Research Pep",
+    cancelled: false,
+    lines: [
+      { itemId: "l-1", lineName: "Widget 10mg", productId: 501, productName: "Widget 10mg", components: null, locationId: 1, locationName: "Main", maxUnits: 3, isBundle: false },
+    ],
+    refused: [],
+    manualLeg: { units: 0 },
+  };
+
+  let fetchMock: jest.Mock;
+  let meta: HTMLMetaElement;
+  const savedFetch = global.fetch;
+  beforeEach(() => {
+    queueModule.QUEUE_READ_TIMEOUT_MS = 15_000;
+    meta = document.createElement("meta");
+    meta.name = "csrf-token";
+    meta.content = "tok-1";
+    document.head.appendChild(meta);
+    fetchMock = jest.fn(async (url: unknown, init?: RequestInit) => {
+      const u = String(url);
+      if (u === "/api/workbench/explain?orderId=ord-1") return json(EXPLAIN);
+      if (u === "/api/orders/ord-1/undo-fulfilment") return json(UNDO_READ);
+      if (u === "/api/orders/ord-1/unfulfill" && init?.method === "POST") {
+        return json({ success: true, restored: [{ itemId: "l-1", productId: 501, quantity: 3, locationId: 1 }], skipped: [], ledgerChecked: true });
+      }
+      throw new Error(`unexpected fetch ${u}`);
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+  });
+  afterEach(() => {
+    delete queueModule.QUEUE_READ_TIMEOUT_MS;
+    meta.remove();
+    global.fetch = savedFetch;
+  });
+
+  function renderWithClient(over: Partial<Props>) {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const props: Props = {
+      selectedOrder: SELECTED,
+      onClear: jest.fn(),
+      onOrderSelected: jest.fn(),
+      opening: null,
+      openError: null,
+      onRetryOpen: jest.fn(),
+      noLocation: false,
+      locationList: LOADED_LIST,
+      stockLoading: false,
+      stockFailed: false,
+      onRetryStock: jest.fn(),
+      onRecheckOrderFacts: jest.fn(async () => true),
+      ...over,
+    };
+    render(
+      <QueryClientProvider client={client}>
+        <ToPackList {...props} />
+      </QueryClientProvider>
+    );
+    return props;
+  }
+
+  it("a done undo from the panel's dialog calls it ONCE with the order's id", async () => {
+    const user = userEvent.setup();
+    const onUndoFulfilmentDone = jest.fn(async (_orderId: string) => undefined);
+    renderWithClient({ onUndoFulfilmentDone });
+
+    await user.click(screen.getByRole("button", { name: "Details" }));
+    const undo = await screen.findByRole("button", { name: "Undo fulfilment…" });
+    await user.click(undo);
+    const confirm = await screen.findByRole("button", { name: "Put back 3 units" });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
+    await waitFor(() => expect(onUndoFulfilmentDone).toHaveBeenCalledTimes(1));
+    expect(onUndoFulfilmentDone).toHaveBeenCalledWith("ord-1");
+    const posts = fetchMock.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === "POST");
+    expect(posts).toHaveLength(1);
+    expect(JSON.parse(String((posts[0][1] as RequestInit).body)).notes).toBe("Undone from the workbench");
+  });
+
+  it("without it, the panel offers no 'Undo fulfilment…' (nothing would rebuild the cart)", async () => {
+    const user = userEvent.setup();
+    renderWithClient({});
+    await user.click(screen.getByRole("button", { name: "Details" }));
+    await screen.findByText(/completing the order/);
+    expect(screen.queryByRole("button", { name: "Undo fulfilment…" })).toBeNull();
   });
 });

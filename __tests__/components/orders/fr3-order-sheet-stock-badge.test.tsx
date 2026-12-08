@@ -13,7 +13,7 @@
 // no units there.
 
 import * as React from "react";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 jest.mock("next-auth/react", () => ({
@@ -206,5 +206,187 @@ describe("FR3-4 — the order sheet's stock badge states its read", () => {
     await settle();
     expect(screen.getByText("In Stock: 5")).toBeInTheDocument();
     expect(screen.queryByText(FAILED)).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Undo fulfilment M2 (plan 2026-12-07-undo-fulfilment REV 1.4, U-7, K-1, K-2)
+// — THE ORDERS HOST. The sheet's footer offers "Undo fulfilment…" (outline,
+// size lg, h-12, beside Fulfill and Recheck) when anything on the order is
+// fulfilled AND the page has a CSRF token; it opens the shared dialog with
+// host="orders". A done undo refreshes the sheet through the dialog's own
+// invalidations (the page suite pins that half).
+// ---------------------------------------------------------------------------
+
+describe("Undo fulfilment — the order sheet hosts the dialog", () => {
+  const UNDO = "Undo fulfilment…";
+  const UNDO_REPLY = {
+    scope: "ok",
+    generatedAt: "2026-12-07T10:00:00.000Z",
+    orderId: "ord-1",
+    orderNumber: "9001",
+    storeName: "Awake",
+    cancelled: false,
+    lines: [
+      {
+        itemId: "it-0",
+        lineName: "Line",
+        productId: 501,
+        productName: "Widget",
+        components: null,
+        locationId: 2,
+        locationName: "Office",
+        maxUnits: 2,
+        isBundle: false,
+      },
+    ],
+    refused: [],
+    manualLeg: { units: 0 },
+  };
+  const fulfilled = (fulfilledQty: number) =>
+    ({
+      ...ORDER,
+      stockedOut: fulfilledQty > 0,
+      items: [{ ...(ORDER.items ?? [])[0], fulfilledQty }],
+    }) as unknown as ExternalOrder;
+
+  let undoCalls: Array<{ url: string; init?: RequestInit }>;
+  beforeEach(() => {
+    stockRead = { mode: "ok", inventory: [{ productId: 501, quantity: 5 }] };
+    undoCalls = [];
+    const base = fetchMock;
+    global.fetch = jest.fn(async (url: unknown, init?: RequestInit) => {
+      const path = String(url);
+      if (path === "/api/csrf") {
+        return { ok: true, status: 200, json: async () => ({ token: "t" }) } as unknown as Response;
+      }
+      if (path === "/api/orders/ord-1/undo-fulfilment" || path === "/api/orders/ord-1/unfulfill") {
+        undoCalls.push({ url: path, init });
+        if (path.endsWith("/unfulfill")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ restored: [{ itemId: "it-0", quantity: 2, locationId: 2 }], ledgerChecked: true }),
+          } as unknown as Response;
+        }
+        return { ok: true, status: 200, json: async () => UNDO_REPLY } as unknown as Response;
+      }
+      return base(url, init);
+    }) as unknown as typeof fetch;
+  });
+
+  function renderWith(order: ExternalOrder, csrfToken?: string) {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ExternalOrderDetailsSheet order={order} open onOpenChange={jest.fn()} csrfToken={csrfToken} />
+      </QueryClientProvider>
+    );
+  }
+
+  it("nothing fulfilled: no Undo button", async () => {
+    renderWith(fulfilled(0), "t");
+    await settle();
+    expect(screen.queryByRole("button", { name: UNDO })).toBeNull();
+    expect(screen.getByRole("button", { name: "Recheck Status" })).toBeInTheDocument();
+  });
+
+  it("fulfilled but no CSRF token: no Undo button", async () => {
+    renderWith(fulfilled(2));
+    await settle();
+    expect(screen.queryByRole("button", { name: UNDO })).toBeNull();
+  });
+
+  it("fulfilled > 0 with a token: the outline lg h-12 button in the footer, beside Recheck; nothing is read until it is pressed", async () => {
+    renderWith(fulfilled(1), "t");
+    await settle();
+    const undo = screen.getByRole("button", { name: UNDO });
+    expect(undo).toHaveClass("h-12", "flex-1", "border");
+    const recheck = screen.getByRole("button", { name: "Recheck Status" });
+    expect(undo.parentElement).toBe(recheck.parentElement);
+    expect(undoCalls).toHaveLength(0);
+  });
+
+  it("pressing it opens the dialog for this order, with host='orders'", async () => {
+    renderWith(fulfilled(2), "t");
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: UNDO }));
+    const dialog = await screen.findByRole("dialog", { name: /^Undo fulfilment/ });
+    await waitFor(() => expect(within(dialog).getByRole("heading").textContent).toContain("Undo fulfilment — #9001"));
+    expect(undoCalls[0].url).toBe("/api/orders/ord-1/undo-fulfilment");
+    expect(within(dialog).getByText("Line — 2 back to Office")).toBeInTheDocument();
+
+    const confirm = within(dialog).getByRole("button", { name: "Put back 2 units" });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
+    expect(await within(dialog).findByText("Put back 2 units.")).toBeInTheDocument();
+    const post = undoCalls.find((call) => call.url.endsWith("/unfulfill"))!;
+    expect(JSON.parse(String(post.init!.body)).notes).toBe("Undone from the Orders page");
+  });
+
+  // -------------------------------------------------------------------------
+  // Undo fulfilment FR3-6 (UF-UCR-10) and FR3-10 (UF-UOC-4): a done undo
+  // refreshes through the page's `onRefresh` (the dialog's `onDone`); when
+  // the dialog closes, focus goes back to its opener, or to the sheet when the
+  // opener is gone.
+  // -------------------------------------------------------------------------
+
+  function renderHost(order: ExternalOrder, onRefresh = jest.fn()) {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <ExternalOrderDetailsSheet order={order} open onOpenChange={jest.fn()} onRefresh={onRefresh} csrfToken="t" />
+      </QueryClientProvider>
+    );
+    const rerender = (next: ExternalOrder) =>
+      view.rerender(
+        <QueryClientProvider client={queryClient}>
+          <ExternalOrderDetailsSheet order={next} open onOpenChange={jest.fn()} onRefresh={onRefresh} csrfToken="t" />
+        </QueryClientProvider>
+      );
+    return { onRefresh, rerender };
+  }
+
+  async function openUndo() {
+    fireEvent.click(screen.getByRole("button", { name: UNDO }));
+    const dialog = await screen.findByRole("dialog", { name: /^Undo fulfilment/ });
+    const confirm = await within(dialog).findByRole("button", { name: "Put back 2 units" });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    return { dialog, confirm };
+  }
+
+  it("[FR3-6] a done undo calls the page's onRefresh (the dialog's onDone), once", async () => {
+    const { onRefresh } = renderHost(fulfilled(2));
+    await settle();
+    const { dialog, confirm } = await openUndo();
+    expect(onRefresh).not.toHaveBeenCalled();
+    fireEvent.click(confirm);
+    expect(await within(dialog).findByText("Put back 2 units.")).toBeInTheDocument();
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("[FR3-10] closing the dialog puts focus back on its opener", async () => {
+    renderHost(fulfilled(2));
+    await settle();
+    const opener = screen.getByRole("button", { name: UNDO });
+    const { dialog } = await openUndo();
+    expect(opener).not.toHaveFocus();
+    fireEvent.click(within(within(dialog).getByTestId("undo-fulfilment-footer")).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /^Undo fulfilment/ })).toBeNull());
+    await waitFor(() => expect(opener).toHaveFocus());
+  });
+
+  it("[FR3-10] when the opener is gone (nothing fulfilled any more), focus goes to the sheet", async () => {
+    const { rerender } = renderHost(fulfilled(2));
+    await settle();
+    const { dialog, confirm } = await openUndo();
+    fireEvent.click(confirm);
+    expect(await within(dialog).findByText("Put back 2 units.")).toBeInTheDocument();
+    // The page's refresh lands: nothing is fulfilled, so the button goes.
+    rerender(fulfilled(0));
+    expect(screen.queryByRole("button", { name: UNDO })).toBeNull();
+    fireEvent.click(within(within(dialog).getByTestId("undo-fulfilment-footer")).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /^Undo fulfilment/ })).toBeNull());
+    await waitFor(() => expect(screen.getByRole("dialog")).toHaveFocus());
   });
 });

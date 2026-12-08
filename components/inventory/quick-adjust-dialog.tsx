@@ -25,6 +25,7 @@ import { IntentChip } from "@/components/inventory/intent-chip";
 import { OrderNumberField, type OrderCapture } from "@/components/inventory/order-number-field";
 import { noLocationSentence } from "@/lib/locations/no-location-sentence";
 import type { DeductionIntent } from "@/lib/inventory/intent";
+import { orderNumberInNote } from "@/lib/inventory/order-number-in-note";
 import { apiErrorMessage } from "@/lib/api-error";
 import { SELECTED_ORDER_REJECTED_SENTENCE } from "@/lib/orders/order-capture-sentences";
 import { ORDER_REFERENCE_SHAPE } from "@/lib/orders/order-reference-shape";
@@ -231,6 +232,13 @@ export function QuickAdjustDialog({
 
   const summary = `${verb} ${unitsPhrase} of ${product.name}${location !== null ? ` at ${location}` : ""}`;
   const actionLabel = busy ? `${isRemove ? "Removing" : "Adding"} ${unitsPhrase}…` : `${verb} ${unitsPhrase}`;
+  // U-8 (K-4), the Note nudge: under Remove + `order` with the order field
+  // EMPTY, a Note holding exactly one plausible order number gets asked about
+  // it, in the "won't be linked" line's place. `Use {n}` takes the typed path;
+  // the Note is never edited and Save is never blocked. Any text or pick in the
+  // field ends it; clearing the field brings it back.
+  const noteNumber =
+    captureLive && capture.picked === null && capture.text === "" ? orderNumberInNote(notes.trim()) : null;
   const orderLine = !captureLive
     ? null
     : capture.picked !== null
@@ -238,7 +246,9 @@ export function QuickAdjustDialog({
       : textWellShaped
         ? `Order number to save: ${capture.text}`
         : capture.text === ""
-          ? "No order number — this removal won't be linked to an order."
+          ? noteNumber !== null
+            ? `Is ${noteNumber} the order number? Put it in the order field to link it.`
+            : "No order number — this removal won't be linked to an order."
           : null;
   const rejectedNotice =
     rejectedPick === null
@@ -865,11 +875,32 @@ export function QuickAdjustDialog({
               <p data-testid="adjust-summary" className="break-words text-sm font-medium">
                 {isCount ? countSummary : summary}
               </p>
-              {orderLine !== null && (
-                <p data-testid="adjust-order-line" className="break-words text-[11px] text-muted-foreground">
-                  {orderLine}
-                </p>
-              )}
+              {orderLine !== null &&
+                (noteNumber === null ? (
+                  <p data-testid="adjust-order-line" className="break-words text-[11px] text-muted-foreground">
+                    {orderLine}
+                  </p>
+                ) : (
+                  // U-8: the nudge, in the order line's slot, with its one tap.
+                  <div className="flex items-center justify-between gap-2">
+                    <p
+                      data-testid="adjust-order-line"
+                      className="min-w-0 break-words text-[11px] text-muted-foreground"
+                    >
+                      {orderLine}
+                    </p>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      data-testid="adjust-use-note-number"
+                      className="min-h-[44px] shrink-0"
+                      onClick={() => handleCaptureChange({ text: noteNumber, picked: null })}
+                    >
+                      {`Use ${noteNumber}`}
+                    </Button>
+                  </div>
+                ))}
               {footerMessage !== null && (
                 <p
                   data-testid="adjust-message"

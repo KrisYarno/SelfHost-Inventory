@@ -355,8 +355,13 @@ describe('source pins (pack CB2a.1)', () => {
   // spelling ONLY. The explain read's `id: 'desc'` tie-break is held by the
   // explain route suite's own `orderBy` pin
   // (`__tests__/integration/api/f3-workbench-explain.test.ts`), not here.
-  it("exactly THREE files under lib/ spell the attempt ordering (the helper, the report and the explain read)", () => {
+  // Undo fulfilment M1a (plan U-1 step 3): the undo-fulfilment read is the
+  // fourth, on the same terms as explain: it reads the LATEST attempt of every
+  // batch on one order in one plain statement, with the ordering byte-for-byte
+  // explain's (`[{ attemptedAt: 'desc' }, { id: 'desc' }]`).
+  it("exactly FOUR files under lib/ spell the attempt ordering (the helper, the report, the explain read and the undo-fulfilment read)", () => {
     expect(libFilesContaining("attemptedAt: 'desc'")).toEqual([
+      'lib/orders/undo-fulfilment.ts',
       'lib/reconciliation/attribution.ts',
       'lib/reconciliation/lock-attributable-batch.ts',
       'lib/workbench/explain.ts',

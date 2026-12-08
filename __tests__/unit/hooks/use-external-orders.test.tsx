@@ -14,7 +14,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import * as React from "react";
 
-import { useExternalOrders } from "@/hooks/use-external-orders";
+import { ExternalOrderReadError, useExternalOrder, useExternalOrders } from "@/hooks/use-external-orders";
 import type { ExternalOrderFilters } from "@/types/external-orders";
 
 let fetchMock: jest.Mock;
@@ -60,5 +60,54 @@ describe("F1-17 — useExternalOrders' `debounceSearch` option", () => {
     await act(async () => {});
     expect(searches()).not.toContain("9001");
     await waitFor(() => expect(searches()).toContain("9001"));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Undo fulfilment FR3 (UF-UCR-2, UF-UCR-3, UF-UOC-12) — `useExternalOrder`,
+// the Orders deep link's read: the id is ENCODED into the path (it is a
+// URL-controlled value); a non-ok answer throws `ExternalOrderReadError`
+// carrying its status, with the message every caller saw before; a caller may
+// set `staleTime` (the deep link: 0), and without it the app default stands.
+// ---------------------------------------------------------------------------
+
+describe("FR3 — useExternalOrder", () => {
+  let client: QueryClient;
+  const own = ({ children }: { children: React.ReactNode }) => (
+    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+  );
+  beforeEach(() => {
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  });
+
+  it("encodes the id into the path", async () => {
+    fetchMock.mockImplementation(async () => ({ ok: true, status: 200, json: async () => ({ id: "a b/c?d" }) }));
+    const { result } = renderHook(() => useExternalOrder("a b/c?d"), { wrapper: own });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(String(fetchMock.mock.calls[0][0])).toBe("/api/orders/external/a%20b%2Fc%3Fd");
+  });
+
+  it.each([404, 401, 403, 500])("a %i throws ExternalOrderReadError with that status and the old message", async (status) => {
+    fetchMock.mockImplementation(async () => ({ ok: false, status, json: async () => ({ error: "x" }) }));
+    const { result } = renderHook(() => useExternalOrder("ord-1"), { wrapper: own });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    const error = result.current.error;
+    expect(error).toBeInstanceOf(ExternalOrderReadError);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as ExternalOrderReadError).status).toBe(status);
+    expect((error as Error).message).toBe("Failed to fetch order details");
+  });
+
+  it("`staleTime` is the caller's when given (the deep link's 0), and absent otherwise", async () => {
+    fetchMock.mockImplementation(async () => ({ ok: true, status: 200, json: async () => ({ id: "ord-1" }) }));
+    const withStale = renderHook(() => useExternalOrder("ord-1", { staleTime: 0 }), { wrapper: own });
+    await waitFor(() => expect(withStale.result.current.isSuccess).toBe(true));
+    expect((client.getQueryCache().find({ queryKey: ["external-order", "ord-1"] })!.options as { staleTime?: number }).staleTime).toBe(0);
+    withStale.unmount();
+    client.clear();
+
+    const without = renderHook(() => useExternalOrder("ord-1"), { wrapper: own });
+    await waitFor(() => expect(without.result.current.isSuccess).toBe(true));
+    expect((client.getQueryCache().find({ queryKey: ["external-order", "ord-1"] })!.options as { staleTime?: number }).staleTime).toBeUndefined();
   });
 });

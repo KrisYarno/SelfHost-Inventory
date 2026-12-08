@@ -1,10 +1,10 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useSession } from "next-auth/react";
 import { useLocation } from "@/contexts/location-context";
-import { Package, Check, AlertTriangle, ExternalLink, ShoppingCart, RefreshCw, Link2 } from "lucide-react";
+import { Package, Check, AlertTriangle, ExternalLink, ShoppingCart, RefreshCw, Link2, RotateCcw } from "lucide-react";
 import {
   Sheet,
   SheetContent,
@@ -19,6 +19,7 @@ import { Separator } from "@/components/ui/separator";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { PlatformBadge } from "@/components/orders/platform-badge";
 import { FulfillOrderDialog } from "@/components/orders/fulfill-order-dialog";
+import { UNDO_FULFILMENT_BUTTON, UndoFulfilmentDialog } from "@/components/orders/undo-fulfilment-dialog";
 import { BundleLineItemRow } from "@/components/orders/bundle-line-item-row";
 import { ProductMapDialog } from "@/components/products/product-map-dialog";
 import { cn } from "@/lib/utils";
@@ -43,6 +44,12 @@ export function ExternalOrderDetailsSheet({
   csrfToken,
 }: ExternalOrderDetailsSheetProps) {
   const [showFulfillDialog, setShowFulfillDialog] = useState(false);
+  const [showUndoDialog, setShowUndoDialog] = useState(false);
+  // Undo fulfilment FR3-10 (UF-UOC-4): where focus goes back to when the undo
+  // dialog closes — its opener, or this sheet when a full undo took the
+  // opener away.
+  const undoOpenerRef = useRef<HTMLButtonElement>(null);
+  const sheetContentRef = useRef<HTMLDivElement>(null);
   const [isRechecking, setIsRechecking] = useState(false);
   const { data: session } = useSession();
   const isAdmin = session?.user?.isAdmin ?? false;
@@ -115,13 +122,18 @@ export function ExternalOrderDetailsSheet({
   const canFulfill = !order.stockedOut && order.internalStatus !== "cancelled";
   const hasUnmappedItems = order.items?.some((item) => !item.isMapped) || false;
 
+  // Undo fulfilment (plan 2026-12-07-undo-fulfilment U-7, K-1, K-2): offered to
+  // any member who can see the order, whenever anything on it is fulfilled.
+  // The dialog's own read decides what can go back, and where.
+  const canUndo = fulfilledItems > 0 && !!csrfToken;
+
   const statusColors = STATUS_COLORS;
   const statusColor = statusColors[order.internalStatus];
 
   return (
     <>
       <Sheet open={open} onOpenChange={onOpenChange}>
-        <SheetContent side="bottom" className="h-[85vh] flex flex-col">
+        <SheetContent ref={sheetContentRef} side="bottom" className="h-[85vh] flex flex-col">
           <SheetHeader className="pb-4">
             <div className="flex items-start justify-between gap-4">
               <div className="flex-1">
@@ -499,7 +511,7 @@ export function ExternalOrderDetailsSheet({
           </ScrollArea>
 
           {/* Footer Actions */}
-          {(canFulfill && remainingItems > 0) || csrfToken ? (
+          {(canFulfill && remainingItems > 0) || csrfToken || canUndo ? (
             <>
               <Separator />
               <SheetFooter className="gap-2 sm:gap-2">
@@ -549,6 +561,19 @@ export function ExternalOrderDetailsSheet({
                   <RefreshCw className={cn("w-4 h-4 mr-2", isRechecking && "animate-spin")} />
                   Recheck Status
                 </Button>
+                {canUndo && (
+                  <Button
+                    ref={undoOpenerRef}
+                    type="button"
+                    variant="outline"
+                    size="lg"
+                    onClick={() => setShowUndoDialog(true)}
+                    className="flex-1 h-12"
+                  >
+                    <RotateCcw className="w-4 h-4 mr-2" />
+                    {UNDO_FULFILMENT_BUTTON}
+                  </Button>
+                )}
               </SheetFooter>
             </>
           ) : null}
@@ -573,6 +598,27 @@ export function ExternalOrderDetailsSheet({
           csrfToken={csrfToken}
         />
       )}
+
+      {/* Undo fulfilment — it renders nothing while closed, so every open reads
+          afresh. A done undo refreshes this sheet through the dialog's own
+          invalidations (the orders list, which the page rebinds the open
+          order from, and `["external-order", id]`, which a deep link reads)
+          AND through the page's own refresh (FR3-6, UF-UCR-10: a deep link
+          whose param differs from the order's id in case reads under the
+          param's key, which the dialog's invalidation does not name). On
+          close, focus goes back to the opener, or to the sheet when the
+          opener is gone (FR3-10, UF-UOC-4). */}
+      <UndoFulfilmentDialog
+        orderId={order.id}
+        open={showUndoDialog}
+        onOpenChange={setShowUndoDialog}
+        host="orders"
+        onDone={() => onRefresh?.()}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          (undoOpenerRef.current ?? sheetContentRef.current)?.focus();
+        }}
+      />
 
       {/* Product Mapping Dialog */}
       {mappingItem && order.integration && (

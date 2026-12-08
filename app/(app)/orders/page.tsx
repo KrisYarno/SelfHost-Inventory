@@ -1,7 +1,16 @@
 "use client";
 
-import { useState, useCallback, useEffect, useLayoutEffect, useMemo } from "react";
+import {
+  useState,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  type ReactNode,
+} from "react";
 import Link from "next/link";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { toast } from "sonner";
 import { Package, RefreshCw, Loader2, Plug } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -11,9 +20,16 @@ import { Page } from "@/components/layout/page";
 import { ExternalOrderCard } from "@/components/orders/external-order-card";
 import { OrderFilters } from "@/components/orders/order-filters";
 import { ExternalOrderDetailsSheet } from "@/components/orders/external-order-details-sheet";
-import { useExternalOrders, useUserCompanies } from "@/hooks/use-external-orders";
+import { DEEP_LINK_LOAD_FAILED } from "@/components/orders/undo-fulfilment-dialog";
+import {
+  ExternalOrderReadError,
+  useExternalOrder,
+  useExternalOrders,
+  useUserCompanies,
+} from "@/hooks/use-external-orders";
 import { useCSRF } from "@/hooks/use-csrf";
 import { useDebounce } from "@/hooks/use-debounce";
+import { SESSION_ENDED_SENTENCE } from "@/hooks/use-workbench-queue";
 import { cn } from "@/lib/utils";
 import type { ExternalOrder, PlatformType, InternalOrderStatus } from "@/types/external-orders";
 
@@ -21,6 +37,36 @@ import type { ExternalOrder, PlatformType, InternalOrderStatus } from "@/types/e
 // client caps it: past 200, search or filter narrows the list instead.
 const ORDERS_PAGE_STEP = 50;
 const ORDERS_PAGE_CAP = 200;
+
+// Undo fulfilment UF-OC-10 (plan 2026-12-07-undo-fulfilment, "Copy"): a deep
+// link to an order that is missing or another company's.
+const ORDER_NOT_AVAILABLE = "That order isn't available.";
+
+/**
+ * FR3 (UF-UCR-3): the only `?order=` values the page reads. Anything else is
+ * never fetched; the page says the order isn't available.
+ */
+const DEEP_LINK_ID = /^[A-Za-z0-9_-]{1,191}$/;
+
+/**
+ * FR3 (UF-UCR-10): a reply opens only when it IS the order the link asked
+ * for: an object whose `id` is a string equal to it, case aside.
+ */
+function isOrderFor(reply: unknown, id: string): reply is ExternalOrder {
+  if (typeof reply !== "object" || reply === null) return false;
+  const replyId = (reply as { id?: unknown }).id;
+  return typeof replyId === "string" && replyId.toLowerCase() === id.toLowerCase();
+}
+
+/** FR3 (UF-UCR-2): a failed deep-link read says WHY, by its status. */
+function deepLinkFailure(error: unknown): string {
+  if (error instanceof ExternalOrderReadError) {
+    if (error.status === 404) return ORDER_NOT_AVAILABLE;
+    if (error.status === 401 || error.status === 403) return SESSION_ENDED_SENTENCE;
+  }
+  // Any other status, a network error, a body that does not parse.
+  return DEEP_LINK_LOAD_FAILED;
+}
 
 export default function OrdersPage() {
   // State for filters
@@ -35,6 +81,62 @@ export default function OrdersPage() {
   const [selectedOrder, setSelectedOrder] = useState<ExternalOrder | null>(null);
   const [isSheetOpen, setIsSheetOpen] = useState(false);
   const { token: csrfToken } = useCSRF();
+
+  // THE DEEP LINK (undo fulfilment UF-OC-10, U-7): `?order=<id>` opens that
+  // order's sheet from its OWN read (`["external-order", id]`), never from the
+  // loaded list, so an order of another company, or older than the list, still
+  // opens. Closing removes the param with `router.replace` (no reload). A card
+  // still opens its sheet exactly as before, through `selectedOrder`.
+  //
+  // FR3: the param is URL-controlled, so only an id of the expected shape is
+  // read (UF-UCR-3); any other says the order isn't available and fetches
+  // nothing. The read is never served from the cache (`staleTime: 0`,
+  // UF-UOC-12). Its reply opens the sheet only when it is an order whose `id`
+  // is the one asked for, case aside, and from then on the sheet uses the
+  // reply's own id (UF-UCR-10). A read that fails says why, once per link, and
+  // opens nothing (UF-UCR-2): a 404, the order isn't available; a 401 or 403,
+  // the session ended; anything else, or a reply that is not the order, it
+  // couldn't be loaded.
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const rawDeepLink = searchParams?.get("order") || null;
+  const deepLinkMalformed = rawDeepLink !== null && !DEEP_LINK_ID.test(rawDeepLink);
+  const deepLinkId = deepLinkMalformed ? null : rawDeepLink;
+  const deepLinkQuery = useExternalOrder(deepLinkId, { staleTime: 0 });
+  const deepLinkReply = deepLinkId !== null ? deepLinkQuery.data : undefined;
+  const deepLinkOrder =
+    deepLinkId !== null && isOrderFor(deepLinkReply, deepLinkId) ? deepLinkReply : null;
+  // The sheet closes at once; the param goes with the navigation that follows.
+  const [closedDeepLink, setClosedDeepLink] = useState<string | null>(null);
+  if (deepLinkId === null && closedDeepLink !== null) setClosedDeepLink(null);
+  const deepLinkOpen = deepLinkOrder !== null && closedDeepLink !== deepLinkId;
+
+  const toastedDeepLinkRef = useRef<string | null>(null);
+  // What the link says (null: nothing, while it reads or once it opened).
+  let deepLinkSentence: string | null = null;
+  if (deepLinkMalformed) {
+    deepLinkSentence = ORDER_NOT_AVAILABLE;
+  } else if (deepLinkId !== null && deepLinkReply === undefined && deepLinkQuery.isError) {
+    deepLinkSentence = deepLinkFailure(deepLinkQuery.error);
+  } else if (deepLinkReply !== undefined && deepLinkOrder === null) {
+    // A 200 that is not the order asked for (no string id, or another id).
+    deepLinkSentence = DEEP_LINK_LOAD_FAILED;
+  }
+  useEffect(() => {
+    if (deepLinkSentence === null || toastedDeepLinkRef.current === rawDeepLink) return;
+    toastedDeepLinkRef.current = rawDeepLink;
+    toast.error(deepLinkSentence);
+  }, [deepLinkSentence, rawDeepLink]);
+
+  const closeDeepLink = useCallback(() => {
+    setClosedDeepLink(deepLinkId);
+    const params = new URLSearchParams(searchParams?.toString() ?? "");
+    params.delete("order");
+    const query = params.toString();
+    const base = pathname ?? "/orders";
+    router.replace(query ? `${base}?${query}` : base, { scroll: false });
+  }, [deepLinkId, searchParams, pathname, router]);
 
   // Fetch user's companies
   const companiesQuery = useUserCompanies();
@@ -136,6 +238,23 @@ export default function OrdersPage() {
     await refetch();
   }, [refetch]);
 
+  const { refetch: refetchDeepLink } = deepLinkQuery;
+  const handleDeepLinkRefresh = useCallback(async () => {
+    await Promise.all([refetchDeepLink(), refetch()]);
+  }, [refetchDeepLink, refetch]);
+
+  const deepLinkSheet = deepLinkOrder && (
+    <ExternalOrderDetailsSheet
+      order={deepLinkOrder}
+      open={deepLinkOpen}
+      onOpenChange={(open) => {
+        if (!open) closeDeepLink();
+      }}
+      onRefresh={handleDeepLinkRefresh}
+      csrfToken={csrfToken || undefined}
+    />
+  );
+
   // Issue 1b fix: when the orders list refetches, find the currently-selected
   // order in the new list and rebind selectedOrder to the fresh version.
   // Without this, the detail sheet keeps rendering stale data after a mapping
@@ -151,8 +270,19 @@ export default function OrdersPage() {
   // Facelift F1-7: the companies read says its own states inside the page
   // frame — loading, a failed read (never "no companies"), and an ANSWER of
   // none. A list with companies renders the page below.
+  //
+  // FR3 (UF-UOC-12): the deep-linked sheet sits at ONE position, beside
+  // either frame, so the companies read landing after the order never
+  // remounts it (both returns give [frame, sheet]).
+  const withDeepLinkSheet = (frame: ReactNode) => (
+    <>
+      {frame}
+      {deepLinkSheet}
+    </>
+  );
+
   if (companies.length === 0) {
-    return (
+    return withDeepLinkSheet(
       <Page title="Orders" width="wide">
         <QueryState
           query={companiesQuery}
@@ -179,7 +309,7 @@ export default function OrdersPage() {
     );
   }
 
-  return (
+  return withDeepLinkSheet(
     <Page
       title="Orders"
       description="Manage external orders from Shopify and WooCommerce"

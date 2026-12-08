@@ -140,6 +140,11 @@ const READ_ONLY_FILES = [
   "lib/workbench/read-budget.ts",
   "app/api/workbench/explain/route.ts",
   "types/workbench-explain.ts",
+  // Undo fulfilment M1a (plan 2026-12-07 REV 1.4, U-1): the undo read, its
+  // route and its wire types.
+  "lib/orders/undo-fulfilment.ts",
+  "app/api/orders/[orderId]/undo-fulfilment/route.ts",
+  "types/undo-fulfilment.ts",
 ];
 
 describe("I4 — the queue core and its route make no Prisma write call (parser scan)", () => {
@@ -257,6 +262,22 @@ describe("R2-1 — the queue core never value-imports the Prisma singleton (pars
 
   it("the explain route DOES import it (the explain core's positive control)", () => {
     const rel = "app/api/workbench/explain/route.ts";
+    expect(singletonValueImports(rel, source(rel))).toEqual(["import"]);
+  });
+
+  // Undo fulfilment M1a (plan 2026-12-07 REV 1.4, U-1): the undo read and its
+  // shared helper ride their injected client; the wire types import nothing.
+  it.each(["lib/orders/undo-fulfilment.ts", "types/undo-fulfilment.ts"])(
+    "%s has no value import of @/lib/prisma",
+    (rel) => {
+      const text = source(rel);
+      expect(text.length).toBeGreaterThan(500);
+      expect(singletonValueImports(rel, text)).toEqual([]);
+    },
+  );
+
+  it("the undo-fulfilment route DOES import it (the undo core's positive control)", () => {
+    const rel = "app/api/orders/[orderId]/undo-fulfilment/route.ts";
     expect(singletonValueImports(rel, source(rel))).toEqual(["import"]);
   });
 
