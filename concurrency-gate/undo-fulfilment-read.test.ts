@@ -38,6 +38,27 @@
  * And every read is WRITE-FREE: `CHECKSUM TABLE` of the six tables the read
  * touches is unchanged across each read.
  *
+ * THE WRITE (milestone M1b; U-9 as amended by UF-G1R-5, UF-OCR-5 and UF-OCR-7;
+ * K-6; UF-OCR-8): the read's own lines POSTed to the real unfulfill route WITH
+ * `expect: "ledger"`, which re-derives the verdict with the same helper INSIDE
+ * its order lock and refuses the whole request on any disagreement:
+ *   (g) the read's lines POSTed back: 200 with `ledgerChecked: true`;
+ *       `product_locations` gains EXACTLY the read's units at the read's
+ *       locations and nothing anywhere else; no order-status push (K-6) while
+ *       the stock push runs; a second read lists nothing;
+ *   (h) the wrong location under the flag: 409 `UNDO_LEDGER_MISMATCH`, and
+ *       `CHECKSUM TABLE` of every table the route writes is unchanged; any
+ *       other flag value is the schema's 400 on the wire;
+ *   (i) THE RACE: two POSTs of the same full line with the flag, OBSERVED
+ *       queued together on the order lock (a third session holds it until the
+ *       engine shows both waiting). The lock serialises them and the second
+ *       derivation no longer lists the line: exactly one 200, the other
+ *       DETERMINISTICALLY the 409; the stock restored once;
+ *   (j) a bundle undone under the flag at its ONE location (L2, never a
+ *       default): every component restored there, exactly.
+ * They live in this file, not their own, so the lane keeps ONE fixture
+ * products writer for `no-mirror-writes.test.ts`'s allowlist to name.
+ *
  * THE BELT (the explain file's ritual). `beforeAll` sets `DATABASE_URL` from
  * the harness state and calls `jest.resetModules()` BEFORE the first app
  * import, every app import is dynamic, and BOTH the injected client and the
@@ -49,9 +70,10 @@
  * egress (a blocked order-status push would commit a `platform_write_attempts`
  * row and an INTEGRATION audit row no cleanup names; the stock push is
  * fire-and-forget on a singleton this file disconnects). The belt that proves
- * the egress mock held is the last test.
+ * the egress mock held is the last test. Both pushes are jest.fns, so the
+ * write cases also prove K-6 on the real route.
  *
- * ISOLATION: users 9501-9503, products 9501-9507, and every company,
+ * ISOLATION: users 9501-9503, products 9501-9513, and every company,
  * integration, link, order and item id prefixed `ufr-` (no other gate file
  * names a 95xx id or a `ufr-` id, grepped 2026-12-07). Everything the routes
  * wrote is taken back in `afterAll` by those ids and by the batch ids derived
@@ -59,7 +81,8 @@
  * so no table-wide count another gate file pins (`concurrency.test.ts`
  * scenario 2's absolute audit count) moves.
  *
- * AUTHORED IN M1a, RUN BY THE CONCURRENCY GATE (the disposable-fixture carve-out).
+ * AUTHORED IN M1a (the read) AND M1b (the write), RUN BY THE CONCURRENCY GATE
+ * (the disposable-fixture carve-out).
  */
 
 import type { PrismaClient } from "@prisma/client";
@@ -113,6 +136,8 @@ let fulfillRoute: ParamRoute<{ orderId: string }>;
 let unfulfillRoute: ParamRoute<{ orderId: string }>;
 let deductSimpleRoute: SingleArgRoute;
 let reverseRoute: ParamRoute<{ batchId: string }>;
+let pushOrderStatus: jest.Mock;
+let pushStock: jest.Mock;
 let client: PrismaClient;
 let singleton: PrismaClient;
 
@@ -139,7 +164,22 @@ const MEMBER = { id: 9502, isAdmin: false };
 const FOREIGN = { id: 9503, isAdmin: false };
 const USER_IDS = [ADMIN.id, MEMBER.id, FOREIGN.id];
 
-const P = { a: 9501, c: 9502, d: 9503, e: 9504, manual: 9505, f1: 9506, f2: 9507 } as const;
+const P = {
+  a: 9501,
+  c: 9502,
+  d: 9503,
+  e: 9504,
+  manual: 9505,
+  f1: 9506,
+  f2: 9507,
+  // M1b's write cases.
+  g1: 9508,
+  g2: 9509,
+  h: 9510,
+  i: 9511,
+  j1: 9512,
+  j2: 9513,
+} as const;
 const PRODUCT_IDS: number[] = Object.values(P);
 const productName = (id: number) => `UFR product ${id}`;
 
@@ -151,9 +191,27 @@ const CASES = {
   e: { order: "ufr-order-e", item: "ufr-item-e", link: "ufr-link-e", quantity: 2, productId: P.e as number | null },
   f: { order: "ufr-order-f", item: "ufr-item-f", link: "ufr-link-f", quantity: 1, productId: null as number | null },
 };
-const ORDER_IDS = Object.values(CASES).map((c) => c.order);
-const ITEM_IDS = Object.values(CASES).map((c) => c.item);
-const LINK_IDS = Object.values(CASES).map((c) => c.link);
+type WriteLine = { item: string; link: string; quantity: number; productId: number | null };
+
+/** M1b's write cases: one order each; (g) carries TWO single lines, (j) one bundle line. */
+const WRITE_CASES: Record<"g" | "h" | "i" | "j", { order: string; lines: WriteLine[] }> = {
+  g: {
+    order: "ufr-order-g",
+    lines: [
+      { item: "ufr-item-g1", link: "ufr-link-g1", quantity: 3, productId: P.g1 },
+      { item: "ufr-item-g2", link: "ufr-link-g2", quantity: 2, productId: P.g2 },
+    ],
+  },
+  h: { order: "ufr-order-h", lines: [{ item: "ufr-item-h", link: "ufr-link-h", quantity: 2, productId: P.h }] },
+  i: { order: "ufr-order-i", lines: [{ item: "ufr-item-i", link: "ufr-link-i", quantity: 4, productId: P.i }] },
+  j: { order: "ufr-order-j", lines: [{ item: "ufr-item-j", link: "ufr-link-j", quantity: 2, productId: null }] },
+};
+const WRITE_LINES = Object.values(WRITE_CASES).flatMap((w) => w.lines.map((line) => ({ ...line, order: w.order })));
+const WRITE_ORDER_IDS = Object.values(WRITE_CASES).map((w) => w.order);
+
+const ORDER_IDS = [...Object.values(CASES).map((c) => c.order), ...WRITE_ORDER_IDS];
+const ITEM_IDS = [...Object.values(CASES).map((c) => c.item), ...WRITE_LINES.map((line) => line.item)];
+const LINK_IDS = [...Object.values(CASES).map((c) => c.link), ...WRITE_LINES.map((line) => line.link)];
 
 /** Seeded so the projection has something to leave out. */
 const PII_MARKERS = ["ufr-customer-secret", "ufr-payload-secret", "ufr-variant-secret", "ufr-store-url-secret", "ufr-sku-secret"];
@@ -251,6 +309,40 @@ async function seedFixture(): Promise<void> {
       isMapped: true,
     })),
   });
+
+  // M1b's write cases (their orders are in ORDER_IDS, seeded above): their
+  // links, the bundle's components (j1 x1, j2 x2) and their lines, in the same
+  // shapes.
+  await client.productLink.createMany({
+    data: WRITE_LINES.map((line) => ({
+      id: line.link,
+      integrationId: INT,
+      externalProductId: `ext-${line.link}`,
+      internalProductId: line.productId,
+      isBundle: line.productId === null,
+    })),
+  });
+  await client.bundleComponent.createMany({
+    data: [
+      { productLinkId: "ufr-link-j", internalProductId: P.j1, quantity: 1, sortOrder: 0 },
+      { productLinkId: "ufr-link-j", internalProductId: P.j2, quantity: 2, sortOrder: 1 },
+    ],
+  });
+  await client.externalOrderItem.createMany({
+    data: WRITE_LINES.map((line) => ({
+      id: line.item,
+      orderId: line.order,
+      externalItemId: `ext-${line.item}`,
+      externalProductId: `ext-${line.link}`,
+      name: `UFR line ${line.item}`,
+      variantName: "ufr-variant-secret",
+      sku: "ufr-sku-secret",
+      quantity: line.quantity,
+      price: 0,
+      productLinkId: line.link,
+      isMapped: true,
+    })),
+  });
 }
 
 /** FK order. Every statement names this file's ids, or batch ids derived from this file's own ledger rows. Idempotent. */
@@ -298,6 +390,9 @@ beforeAll(async () => {
   reverseRoute = (await import("@/app/api/inventory/batches/[batchId]/reverse/route")) as unknown as ParamRoute<{
     batchId: string;
   }>;
+  // The SAME registry the routes resolved: these are the mocks they call (M1b's K-6 pins).
+  pushOrderStatus = (await import("@/lib/external-orders/shared")).pushOrderStatusToExternal as unknown as jest.Mock;
+  pushStock = (await import("@/lib/external-orders/stock-sync")).pushStockForProducts as unknown as jest.Mock;
   singleton = (await import("@/lib/prisma")).default;
   client = openClient();
 
@@ -455,6 +550,107 @@ const single = (c: { item: string }, productId: number, locationId: number, maxU
 });
 
 // --------------------------------------------------------------------------
+// M1b's helpers: the write under the flag
+// --------------------------------------------------------------------------
+
+/** The REAL unfulfill route with whatever body the case sends; the answer, unjudged. */
+function postUnfulfill(orderId: string, body: unknown): Promise<RouteAnswer> {
+  return postParam(unfulfillRoute, `/api/orders/${orderId}/unfulfill`, { orderId }, body);
+}
+
+/** The dialog's body (U-4): the read's own lines, the host's notes, the flag; a bundle sends components[0] (UF-OCR-5). */
+function undoBody(lines: any[]): { items: Array<Record<string, number | string>>; notes: string; expect: "ledger" } {
+  return {
+    items: lines.map((line) => ({
+      itemId: line.itemId,
+      productId: line.isBundle ? line.components[0].productId : line.productId,
+      quantity: line.maxUnits,
+      locationId: line.locationId,
+    })),
+    notes: "Undone from the Orders page",
+    expect: "ledger",
+  };
+}
+
+/** Every fixture key's on-hand, as `product@location`. */
+async function stock(): Promise<Record<string, number>> {
+  const rows = await client.product_locations.findMany({
+    where: { productId: { in: PRODUCT_IDS } },
+    select: { productId: true, locationId: true, quantity: true },
+  });
+  expect(rows).toHaveLength(PRODUCT_IDS.length * 2);
+  return Object.fromEntries(rows.map((row) => [`${row.productId}@${row.locationId}`, row.quantity]));
+}
+
+/** What moved between two `stock()` reads: only the keys that changed. */
+function moved(before: Record<string, number>, after: Record<string, number>): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const key of Object.keys(after)) {
+    const delta = after[key] - before[key];
+    if (delta !== 0) out[key] = delta;
+  }
+  return out;
+}
+
+/** What the read says its lines put back, per `product@location`. */
+function expectedGain(lines: any[]): Record<string, number> {
+  const out: Record<string, number> = {};
+  const add = (productId: number, locationId: number, units: number) => {
+    const key = `${productId}@${locationId}`;
+    out[key] = (out[key] ?? 0) + units;
+  };
+  for (const line of lines) {
+    if (line.isBundle) for (const component of line.components) add(component.productId, line.locationId, component.units);
+    else add(line.productId, line.locationId, line.maxUnits);
+  }
+  return out;
+}
+
+/** The unfulfill route's put-back events for one order. */
+function unfulfilEvents(orderId: string): Promise<number> {
+  return client.auditLog.count({
+    where: { actionType: "EXTERNAL_ORDER_UNFULFILLMENT", entityType: "ORDER", entityId: orderId },
+  });
+}
+
+async function fulfilledQty(itemId: string): Promise<number> {
+  const row = await client.externalOrderItem.findUnique({ where: { id: itemId }, select: { fulfilledQty: true } });
+  if (row === null) throw new Error(`no item ${itemId}`);
+  return row.fulfilledQty;
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Block until `parties` DISTINCT transactions are WAITING on a row lock of the
+ * gate database's `external_orders` (the order lock), scoped by schema and
+ * table as `concurrency-4.test.ts`'s rendezvous is (`data_lock_waits` alone is
+ * server-wide). Distinct requesters, because a waiter queued behind another
+ * waiter can appear once per blocker. The gate's doctrine: simultaneity is
+ * OBSERVED, never inferred.
+ */
+async function waitForOrderLockWaiters(probe: PrismaClient, parties: number, timeoutMs = 10_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const rows = await probe.$queryRawUnsafe<{ n: bigint | number }[]>(
+      `SELECT COUNT(DISTINCT w.REQUESTING_ENGINE_TRANSACTION_ID) AS n
+         FROM performance_schema.data_lock_waits w
+         JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
+        WHERE l.OBJECT_SCHEMA = ? AND l.OBJECT_NAME = 'external_orders' AND l.LOCK_STATUS = 'WAITING'`,
+      GATE_DB_NAME,
+    );
+    if (Number(rows[0]?.n ?? 0) >= parties) return true;
+    await sleep(10);
+  }
+  return false;
+}
+
+const MISMATCH_BODY = {
+  error: "The order changed while this was open. Nothing was put back.",
+  code: "UNDO_LEDGER_MISMATCH",
+};
+
+// --------------------------------------------------------------------------
 
 describe("the undo fulfilment read on real MySQL, over the real writers' ledgers (UF-OC-14)", () => {
   jest.setTimeout(120_000);
@@ -596,6 +792,186 @@ describe("the undo fulfilment read on real MySQL, over the real writers' ledgers
     expect(reply.lines).toEqual([]);
     expect(reply.manualLeg).toBeNull();
     expect(reply.refused).toEqual([{ itemId: CASES.e.item, lineName: `UFR line ${CASES.e.item}`, reason: "too-large" }]);
+  });
+
+  // ------------------------------------------------------------------------
+  // M1b: the write under expect: "ledger" (U-9, K-6, UF-OCR-8)
+  // ------------------------------------------------------------------------
+
+  test("(g) the read's own lines POSTed back with the flag: 200 + ledgerChecked; exactly the read's units at the read's locations; no status push; a second read lists nothing", async () => {
+    const w = WRITE_CASES.g;
+    const [g1, g2] = w.lines;
+    await fulfil(w.order, g1.item, 3, L1);
+    await fulfil(w.order, g2.item, 2, L2);
+
+    const reply = await read(w.order);
+    expect(reply.lines).toEqual([single(g1, P.g1, L1, 3), single(g2, P.g2, L2, 2)]);
+    expect(reply.refused).toEqual([]);
+
+    const before = await stock();
+    pushOrderStatus.mockClear();
+    pushStock.mockClear();
+    const answer = await postUnfulfill(w.order, undoBody(reply.lines));
+
+    expect(answer.status).toBe(200);
+    expect(answer.body.ledgerChecked).toBe(true);
+    expect(answer.body.skipped).toEqual([]);
+    expect(answer.body.restored.map((r: any) => [r.itemId, r.productId, r.quantity, r.locationId])).toEqual([
+      [g1.item, P.g1, 3, L1],
+      [g2.item, P.g2, 2, L2],
+    ]);
+    // EXACTLY the read's units at the read's locations, and nothing anywhere else.
+    expect(moved(before, await stock())).toEqual(expectedGain(reply.lines));
+    expect(await onHand(P.g1, L1)).toBe(OPENING);
+    expect(await onHand(P.g2, L2)).toBe(OPENING);
+
+    // K-6 on the real route: no order-status push; the stock push as ever.
+    expect(pushOrderStatus).not.toHaveBeenCalled();
+    expect(pushStock).toHaveBeenCalledTimes(1);
+    expect(pushStock).toHaveBeenCalledWith(INT, [P.g1, P.g2]);
+    // The audit event as ever: one put-back event.
+    expect(await unfulfilEvents(w.order)).toBe(1);
+
+    // A second read: nothing left to undo.
+    expect(await read(w.order)).toMatchObject({ lines: [], refused: [], manualLeg: { units: 0 } });
+  });
+
+  test("(h) the wrong location under the flag: 409, and CHECKSUM TABLE of every table the route writes is unchanged; a bad flag value is a 400", async () => {
+    const w = WRITE_CASES.h;
+    const [h] = w.lines;
+    await fulfil(w.order, h.item, 2, L1);
+    const reply = await read(w.order);
+    expect(reply.lines).toEqual([single(h, P.h, L1, 2)]);
+
+    const before = await checksums();
+    const stockBefore = await stock();
+    const eventsBefore = await unfulfilEvents(w.order);
+    const auditBefore = await client.auditLog.count();
+
+    const body = undoBody(reply.lines);
+    const answer = await postUnfulfill(w.order, { ...body, items: [{ ...body.items[0], locationId: L2 }] });
+
+    expect(answer).toEqual({ status: 409, body: MISMATCH_BODY });
+    expect(await checksums()).toEqual(before);
+    expect(await stock()).toEqual(stockBefore);
+    expect(await fulfilledQty(h.item)).toBe(2);
+    expect(await unfulfilEvents(w.order)).toBe(eventsBefore);
+    expect(await client.auditLog.count()).toBe(auditBefore);
+
+    // Any other flag value is the schema's 400 on the wire, before any transaction.
+    const badFlag = await postUnfulfill(w.order, { ...body, expect: "other" });
+    expect(badFlag.status).toBe(400);
+    expect(badFlag.body.code).toBe("VALIDATION_ERROR");
+    expect(await checksums()).toEqual(before);
+
+    // The read still offers the line, untouched.
+    expect((await read(w.order)).lines).toEqual(reply.lines);
+  });
+
+  test("(i) the race: two POSTs of the same full line with the flag, observed queued on the order lock — exactly one 200, the other DETERMINISTICALLY the 409; stock restored once", async () => {
+    const w = WRITE_CASES.i;
+    const [i] = w.lines;
+    await fulfil(w.order, i.item, 4, L1);
+    const reply = await read(w.order);
+    expect(reply.lines).toEqual([single(i, P.i, L1, 4)]);
+
+    const before = await stock();
+    const body = undoBody(reply.lines);
+
+    // The rendezvous: a third session holds the order's row lock while BOTH
+    // POSTs are sent, and lets go only once the engine shows both queued on
+    // it. Neither has pinned a read view yet: the lock is statement 1.
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let held!: () => void;
+    const holding = new Promise<void>((resolve) => {
+      held = resolve;
+    });
+    const holder = client.$transaction(
+      async (tx) => {
+        await tx.$queryRawUnsafe("SELECT id FROM external_orders WHERE id = ? FOR UPDATE", w.order);
+        held();
+        await released;
+      },
+      { maxWait: 10_000, timeout: 60_000 },
+    );
+    let racers: Promise<RouteAnswer[]> | undefined;
+    let bothQueued = false;
+    try {
+      await holding;
+      racers = Promise.all([postUnfulfill(w.order, body), postUnfulfill(w.order, body)]);
+      bothQueued = await waitForOrderLockWaiters(client, 2);
+    } finally {
+      release();
+      await holder;
+    }
+    expect(bothQueued).toBe(true);
+    const answers = await racers;
+
+    expect(answers.map((a) => a.status).sort()).toEqual([200, 409]);
+    const winner = answers.find((a) => a.status === 200) as RouteAnswer;
+    const loser = answers.find((a) => a.status === 409) as RouteAnswer;
+    expect(loser.body).toEqual(MISMATCH_BODY);
+    expect(winner.body.ledgerChecked).toBe(true);
+    expect(winner.body.skipped).toEqual([]);
+    expect(winner.body.restored.map((r: any) => [r.itemId, r.quantity, r.locationId])).toEqual([[i.item, 4, L1]]);
+
+    // Restored ONCE: the read's units, one CORRECTION row, one put-back event.
+    expect(moved(before, await stock())).toEqual(expectedGain(reply.lines));
+    expect(await onHand(P.i, L1)).toBe(OPENING);
+    expect(await fulfilledQty(i.item)).toBe(0);
+    expect(await unfulfilEvents(w.order)).toBe(1);
+    const corrections = await client.inventory_logs.findMany({
+      where: { productId: P.i, logType: "CORRECTION" },
+      select: { delta: true, locationId: true, orderRecordId: true },
+    });
+    expect(corrections).toEqual([{ delta: 4, locationId: L1, orderRecordId: w.order }]);
+    expect(await read(w.order)).toMatchObject({ lines: [], refused: [] });
+  });
+
+  test("(j) a bundle under the flag: every component restored at its ONE location (L2), exactly (UF-OCR-5)", async () => {
+    const w = WRITE_CASES.j;
+    const [j] = w.lines;
+    await fulfil(w.order, j.item, 2, L2);
+    const reply = await read(w.order);
+    expect(reply.lines).toEqual([
+      {
+        itemId: j.item,
+        lineName: `UFR line ${j.item}`,
+        productId: null,
+        productName: null,
+        components: [
+          { productId: P.j1, productName: productName(P.j1), units: 2 },
+          { productId: P.j2, productName: productName(P.j2), units: 4 },
+        ],
+        locationId: L2,
+        locationName: "Gate Overflow",
+        maxUnits: 2,
+        isBundle: true,
+      },
+    ]);
+
+    const before = await stock();
+    pushOrderStatus.mockClear();
+    const answer = await postUnfulfill(w.order, undoBody(reply.lines));
+
+    expect(answer.status).toBe(200);
+    expect(answer.body.ledgerChecked).toBe(true);
+    expect(answer.body.skipped).toEqual([]);
+    expect(answer.body.restored).toEqual([
+      { itemId: j.item, quantity: 2, locationId: L2, isBundle: true, componentIds: [P.j1, P.j2] },
+    ]);
+    const gained = moved(before, await stock());
+    expect(gained).toEqual({ [`${P.j1}@${L2}`]: 2, [`${P.j2}@${L2}`]: 4 });
+    expect(gained).toEqual(expectedGain(reply.lines));
+    for (const productId of [P.j1, P.j2]) {
+      expect(await onHand(productId, L1)).toBe(OPENING);
+      expect(await onHand(productId, L2)).toBe(OPENING);
+    }
+    expect(pushOrderStatus).not.toHaveBeenCalled();
+    expect(await read(w.order)).toMatchObject({ lines: [], refused: [], manualLeg: { units: 0 } });
   });
 
   test("the egress mock held: no platform write attempt and no PLATFORM_WRITE_ATTEMPT audit row for this file's store", async () => {

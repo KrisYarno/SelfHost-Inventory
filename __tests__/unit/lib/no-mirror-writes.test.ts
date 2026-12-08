@@ -349,6 +349,8 @@ const ALLOWLIST = [
   'concurrency-gate/f3-workbench-queue.test.ts',
   // A fixture seed in the disposable gate DB, the same class as concurrency-gate/seed.ts (facelift F3 S1R-b, M1).
   'concurrency-gate/f3-workbench-explain.test.ts',
+  // A fixture seed in the disposable gate DB, the same class as concurrency-gate/seed.ts (undo fulfilment, M1a/M1b).
+  'concurrency-gate/undo-fulfilment-read.test.ts',
 ] as const;
 
 /** The one allowlist entry that is expected to match NOTHING. */

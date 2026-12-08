@@ -27,6 +27,11 @@ export const UnfulfillRequestSchema = z.object({
     .min(1, 'At least one item is required')
     .max(MAX_UNFULFILL_ITEMS, capMessage(MAX_UNFULFILL_ITEMS, 'items')),
   notes: z.string().trim().max(1000).optional(),
+  // Undo fulfilment U-9 (plan 2026-12-07 REV 1.4): the Undo fulfilment dialog
+  // opts in to the route re-checking the request against the stock ledger
+  // inside its order lock (and skipping the order-status push, K-6). Absent,
+  // the route behaves exactly as before; any other value is a 400.
+  expect: z.literal('ledger').optional(),
 });
 
 /**

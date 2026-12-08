@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireApproved, requireCompanyMembership, apiHandler, requireCSRF } from '@/lib/api-utils';
-import { UnfulfillRequestSchema } from '@/lib/validation/unfulfill';
+import { UnfulfillRequestSchema, type UnfulfillItem } from '@/lib/validation/unfulfill';
 import {
   BUNDLE_SENTINEL_PRODUCT_ID,
   BUNDLE_SENTINEL_INVENTORY_LOG_ID,
@@ -24,8 +24,70 @@ import {
 } from '@/lib/inventory/prelock';
 import { pushOrderStatusToExternal } from '@/lib/external-orders/shared';
 import { pushStockForProducts } from '@/lib/external-orders/stock-sync';
+import { deriveUndoFulfilment, UNDO_ROW_LIMIT } from '@/lib/orders/undo-fulfilment';
+import { orderGate } from '@/lib/workbench/order-status';
 
 export const dynamic = 'force-dynamic';
+
+/**
+ * THE LEDGER CHECK (undo fulfilment U-9, plan 2026-12-07 REV 1.4 as amended by
+ * UF-G1R-4, UF-G1R-5, UF-OCR-5, UF-OCR-7 and UF-G1R-7). Runs ONLY under the
+ * opt-in `expect: "ledger"` (the Undo fulfilment dialog), inside the order lock,
+ * after the order load and BEFORE pass 1: a refusal throws, the transaction rolls
+ * back, and nothing is written (no `fulfilledQty`, no stock, no audit, no push).
+ *
+ * The verdict is the undo read's own, re-derived on THIS transaction by the
+ * shared helper (it opens no transaction of its own), so a stale dialog, a race
+ * the lock lost, or a crafted body is refused rather than restored somewhere the
+ * ledger does not say the units left from. In order:
+ *   1. CANCELLED as the workbench reads it (K-5): the completion gate, which
+ *      counts a cancelled NATIVE status too. Same code as the legacy check.
+ *   2. The derivation; an over-large ledger is `UNDO_TOO_LARGE`, never a partial
+ *      check.
+ *   3. Every body item against the derived lines, by `itemId`. A missing line
+ *      (refused, nothing fulfilled, unknown), another location, another product
+ *      on a single line, or units past `maxUnits` summed per `itemId` across the
+ *      whole body (duplicates included) refuses the WHOLE request. A bundle line
+ *      is checked by its location only: the bundle branch reads the item's frozen
+ *      snapshot, never the body's `productId` (the dialog sends its first
+ *      component's, UF-OCR-5).
+ * The refusal names no item: `AppError` carries only `{ error, code }`, and the
+ * dialog re-reads after every outcome.
+ */
+async function assertMatchesLedger(
+  tx: Prisma.TransactionClient,
+  order: { id: string; internalStatus: string; nativeStatus: string },
+  items: readonly UnfulfillItem[]
+): Promise<void> {
+  if (orderGate({ internalStatus: order.internalStatus, nativeStatus: order.nativeStatus }) === 'cancelled') {
+    throw new AppError('Cannot unfulfill cancelled order', 'ORDER_CANCELLED', 400);
+  }
+
+  const derived = await deriveUndoFulfilment(tx, { orderId: order.id, rowLimit: UNDO_ROW_LIMIT });
+  if (derived.refused.some((line) => line.reason === 'too-large')) {
+    throw new AppError('This order is too large to undo here.', 'UNDO_TOO_LARGE', 409);
+  }
+
+  const lineByItem = new Map(derived.lines.map((line) => [line.itemId, line]));
+  const unitsByItem = new Map<string, number>();
+  for (const item of items) {
+    const line = lineByItem.get(item.itemId);
+    const units = (unitsByItem.get(item.itemId) ?? 0) + item.quantity;
+    unitsByItem.set(item.itemId, units);
+    if (
+      line === undefined ||
+      item.locationId !== line.locationId ||
+      (!line.isBundle && item.productId !== line.productId) ||
+      units > line.maxUnits
+    ) {
+      throw new AppError(
+        'The order changed while this was open. Nothing was put back.',
+        'UNDO_LEDGER_MISMATCH',
+        409
+      );
+    }
+  }
+}
 
 /**
  * ONE item that SURVIVED pass 1 — its `fulfilledQty` is already decremented and
@@ -66,6 +128,10 @@ export const POST = apiHandler(async (
   await requireCSRF(request);
 
   const body = UnfulfillRequestSchema.parse(await request.json());
+
+  // Undo fulfilment U-9 / K-6 / UF-OCR-8: the opt-in. Without it (the workbench
+  // toast, the complete dialog's rollback) every step below runs as before.
+  const ledgerChecked = body.expect === 'ledger';
 
   // P0-4: Verify user belongs to the order's company.
   const orderCompany = await prisma.externalOrder.findUnique({
@@ -144,6 +210,12 @@ export const POST = apiHandler(async (
 
       if (order.internalStatus === 'cancelled') {
         throw new AppError(`Cannot unfulfill cancelled order ${params.orderId}`, 'ORDER_CANCELLED', 400);
+      }
+
+      // Undo fulfilment U-9: under the flag, the request must match the ledger
+      // as derived NOW, under this lock — or pass 1 never runs (see above).
+      if (ledgerChecked) {
+        await assertMatchesLedger(tx, order, body.items);
       }
 
       // Capture external order info for fulfillment push
@@ -555,7 +627,11 @@ export const POST = apiHandler(async (
   });
 
   // Push status revert to external platform (best-effort, never fails the unfulfillment)
-  if (orderIntegrationId && orderExternalId && restored.length > 0) {
+  //
+  // Undo fulfilment K-6: a ledger-checked undo never changes the store's order
+  // status, so under the flag this block is skipped entirely. The stock-level
+  // push below still runs.
+  if (!ledgerChecked && orderIntegrationId && orderExternalId && restored.length > 0) {
     try {
       // LANE 6: the caller-side `fulfillmentPushEnabled` check is gone. The gate
       // now lives inside egress.pushOrderStatus (fresh DB read, ANDed with the
@@ -621,6 +697,9 @@ export const POST = apiHandler(async (
     restored: publicRestored,
     skipped,
     newOrderStatus,
+    // UF-OCR-8: the echo that the ledger check ran. Without the flag the key is
+    // absent and the reply is exactly as before.
+    ...(ledgerChecked ? { ledgerChecked: true } : {}),
   });
 
   return applyRateLimitHeaders(response, rateLimitHeaders);
