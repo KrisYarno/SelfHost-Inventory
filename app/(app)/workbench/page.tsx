@@ -39,7 +39,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { SearchInput } from "@/components/ui/search-input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { ProductWithQuantity } from "@/types/product";
-import type { SelectedExternalOrder } from "@/types/workbench";
+import type { OrderItem, SelectedExternalOrder } from "@/types/workbench";
 import { isQueueOrderReply } from "@/types/workbench-queue";
 import { UNKNOWN_DEDUCTION, type OrderDeduction } from "@/lib/reconciliation/order-deduction-state";
 import { RotateCcw, Undo2 } from "lucide-react";
@@ -159,6 +159,18 @@ function orderFactsFrom(
 function deductionRefusal(order: SelectedExternalOrder): string | null {
   return orderGates({ ...order, status: undefined }).refusal;
 }
+
+/**
+ * A cart line added by hand: the fulfil leg does not carry it (no
+ * `fulfillmentItemId`; the completion dialog's split). A rebuild from the
+ * order replaces the cart, so these lines go (the location rebuild's toast
+ * and the undo rebuild's, Undo fulfilment M3).
+ */
+const isHandAdded = (item: OrderItem): boolean => !item.fulfillmentItemId;
+
+/** Undo fulfilment M3 (plan "Copy", "Workbench rebuild"; approved by Kris 2026-12-07). VERBATIM. */
+const CART_REBUILT_SENTENCE = "The cart was rebuilt from the order.";
+const removedFromCart = (names: readonly string[]) => `Removed from the cart: ${names.join(", ")}.`;
 
 export default function WorkbenchPage() {
   const [selectedProduct, setSelectedProduct] = useState<ProductWithQuantity | null>(null);
@@ -1072,7 +1084,7 @@ export default function WorkbenchPage() {
     rebuildInFlightRef.current = mine;
     setRebuildSeq(seq);
     // Manual lines are the ones the fulfil leg does not carry (the dialog's split).
-    const handAdded = orderItems.some((item) => !item.fulfillmentItemId);
+    const handAdded = orderItems.some(isHandAdded);
     void refetchExternalOrder({ quiet: true }).then((result) => {
       if (rebuildInFlightRef.current === mine) {
         rebuildInFlightRef.current = null;
@@ -1312,6 +1324,49 @@ export default function WorkbenchPage() {
   }, [checkOrderId, selectionSeq, recheckOrderFacts]);
 
   /**
+   * Undo fulfilment M3 (plan 2026-12-07-undo-fulfilment REV 1.4, U-7 as
+   * amended by UF-G1R-3 + UF-OCR-3): AFTER A DONE UNDO FROM THE ORDER DETAILS
+   * PANEL, THE CART IS REBUILT FROM THE ORDER. The panel exists only for the
+   * order in the cart, so the cart must never be left holding the fulfilled
+   * facts the undo just reversed. Handed to `ToPackList` (both render sites)
+   * as `onUndoFulfilmentDone`, and on to the panel's dialog.
+   *   1. The names of the lines added by hand, captured first: the rebuild
+   *      replaces the cart, and the toast says which went.
+   *   2. `refetchProducts()`, AWAITED, so the build reads the stock after
+   *      the undo (a product the fulfilment emptied has its units back).
+   *   3. `refetchExternalOrder({ quiet: true })`, whose answer decides:
+   *      `true` toasts the rebuild (naming the lines that went); `false` (the
+   *      order read failed, the cart untouched) re-checks the order's facts,
+   *      so the changed-since-open refusal shows at once through its own
+   *      sentence, with no toast of its own; `"stale"` does nothing.
+   * The rebuild's own rules stand untouched: latest wins, and a rebuild whose
+   * deduction read comes back unknown keeps a refusal it cannot disprove (S1R-b
+   * FR3), so a fully taken out order stays refused until Check again.
+   *
+   * Only while the order is STILL the selected one at each step, and no open
+   * is in flight (the operator's newer choice, as the location rebuild
+   * yields to it): otherwise the operator has moved on and nothing happens.
+   * `refetchExternalOrder` reads the order id it was made with, so a call
+   * after the selection moved would rebuild an order nobody has open. It
+   * never rejects (each step below never does).
+   */
+  const handleUndoFulfilmentDone = async (orderId: string): Promise<void> => {
+    const stillSelected = () =>
+      pageAliveRef.current && useWorkbench.getState().selectedExternalOrder?.id === orderId && !openInFlightNow();
+    if (!stillSelected()) return;
+    const removed = useWorkbench.getState().orderItems.filter(isHandAdded).map((item) => item.product.name);
+    await refetchProducts();
+    if (!stillSelected()) return;
+    const result = await refetchExternalOrder({ quiet: true });
+    if (result === "stale" || !stillSelected()) return;
+    if (result) {
+      toast.info(removed.length > 0 ? `${CART_REBUILT_SENTENCE} ${removedFromCart(removed)}` : CART_REBUILT_SENTENCE);
+      return;
+    }
+    await recheckOrderFacts(orderId);
+  };
+
+  /**
    * F3 S1 (plan M3-4; Kris round 3): the selected store order's own gates. A
    * cancelled or fully deducted order is view-only: Complete is disabled and
    * the notice slot says why (the dialog refuses too, and asks for the
@@ -1467,6 +1522,7 @@ export default function WorkbenchPage() {
                         openError={openError}
                         onRetryOpen={retryOpen}
                         onRecheckOrderFacts={recheckOrderFacts}
+                        onUndoFulfilmentDone={handleUndoFulfilmentDone}
                         noLocation={selectedLocationId === null}
                         locationList={locationList}
                         stockLoading={!stockArrived && !stockFailed}
@@ -1746,6 +1802,7 @@ export default function WorkbenchPage() {
                         openError={openError}
                         onRetryOpen={retryOpen}
                         onRecheckOrderFacts={recheckOrderFacts}
+                        onUndoFulfilmentDone={handleUndoFulfilmentDone}
                         noLocation={selectedLocationId === null}
                         locationList={locationList}
                         stockLoading={!stockArrived && !stockFailed}

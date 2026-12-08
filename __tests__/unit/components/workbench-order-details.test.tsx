@@ -33,7 +33,7 @@
 // The real hook and a REAL QueryClient over a fetch stub.
 
 import * as React from "react";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 
@@ -43,6 +43,7 @@ import { SESSION_ENDED_SENTENCE } from "@/hooks/use-workbench-queue";
 import { UNKNOWN_DEDUCTION, type OrderDeduction } from "@/lib/reconciliation/order-deduction-state";
 import { CANCELLED_SENTENCE } from "@/lib/workbench/order-status";
 import { SKIPPED_LINE_COPY } from "@/lib/workbench/skipped-lines";
+import type { UndoFulfilmentReply } from "@/types/undo-fulfilment";
 import type { ExplainMovement, ExplainReply } from "@/types/workbench-explain";
 import type { SelectedExternalOrder } from "@/types/workbench";
 import { makeExplainMovement, makeExplainProduct, makeExplainReply, makeTruncatedExplainReply } from "../../fixtures/workbench-explain";
@@ -1032,6 +1033,293 @@ describe("[FV-1, spec §15.7] the gating table: each string shows only under its
     it.each(row.hidden)("hidden: %s", async (_label, hidden) => {
       await hidden();
       expect(panelText()).not.toContain(row.text);
+    });
+  });
+});
+
+// ===========================================================================
+// Undo fulfilment M3 (plan 2026-12-07-undo-fulfilment REV 1.4, U-7 as amended
+// by UF-G1R-3 + UF-OCR-3): the footer's "Undo fulfilment…", beside Check
+// again. It shows only over a loaded, untruncated explain reply for THIS order
+// that lists a `fulfil` movement (no new read decides it), and only when the
+// host wired the rebuild; it opens the shared dialog with `host="workbench"`
+// and this order's id; a DONE undo, and only a done one, hands the order's id
+// to `onUndoFulfilmentDone`. The real dialog and hooks over the fetch stub.
+// ===========================================================================
+
+const UNDO_BUTTON = "Undo fulfilment…";
+const UNDO_READ_URL = "/api/orders/ord-1/undo-fulfilment";
+const UNFULFILL_URL = "/api/orders/ord-1/unfulfill";
+
+function undoReply(over: Partial<UndoFulfilmentReply> = {}): UndoFulfilmentReply {
+  return {
+    scope: "ok",
+    generatedAt: "2026-12-07T10:00:00.000Z",
+    orderId: "ord-1",
+    orderNumber: "9001",
+    storeName: "Test Store",
+    cancelled: false,
+    lines: [
+      {
+        itemId: "l-1",
+        lineName: "Widget 10mg",
+        productId: 501,
+        productName: "Widget 10mg",
+        components: null,
+        locationId: 1,
+        locationName: "Main",
+        maxUnits: 3,
+        isBundle: false,
+      },
+    ],
+    refused: [],
+    manualLeg: { units: 0 },
+    ...over,
+  };
+}
+
+const FULFIL = makeExplainMovement({ batchId: "b-fulfil", path: "fulfil" });
+const RESTORED_ALL = { success: true, restored: [{ itemId: "l-1", productId: 501, quantity: 3, locationId: 1 }], skipped: [], ledgerChecked: true };
+
+describe("[M3, U-7] Undo fulfilment… in the Order details footer", () => {
+  type Done = jest.Mock<Promise<void>, [string]>;
+  let undoReadAnswer: Answer;
+  let postAnswer: Answer;
+  let meta: HTMLMetaElement;
+
+  const undoReads = () => fetchMock.mock.calls.filter(([u, init]) => String(u) === UNDO_READ_URL && !(init as RequestInit | undefined)?.method);
+  const posts = () => fetchMock.mock.calls.filter(([u, init]) => String(u) === UNFULFILL_URL && (init as RequestInit | undefined)?.method === "POST");
+  const undoButton = () => within(footer()).queryByRole("button", { name: UNDO_BUTTON });
+  const undoDialog = () => screen.getByRole("dialog", { name: /^Undo fulfilment/ });
+
+  beforeEach(() => {
+    // The dialog's CSRF token, as the page's meta tag gives it (`useCSRF`).
+    meta = document.createElement("meta");
+    meta.name = "csrf-token";
+    meta.content = "tok-1";
+    document.head.appendChild(meta);
+    undoReadAnswer = ok(undoReply());
+    postAnswer = ok(RESTORED_ALL);
+    answers = [ok(makeExplainReply({ orderId: "ord-1", movements: [FULFIL] }))];
+    fetchMock = jest.fn(async (url: unknown, init?: RequestInit) => {
+      if (String(url) === UNDO_READ_URL) return undoReadAnswer();
+      if (String(url) === UNFULFILL_URL && init?.method === "POST") return postAnswer();
+      return (answers.length > 1 ? answers.shift()! : answers[0])();
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+  });
+
+  afterEach(() => {
+    meta.remove();
+  });
+
+  /** Renders the panel with the host's rebuild (or without it: `done: null`), opens it, and (by default) waits for the read. */
+  async function openUndoPanel(
+    selected: SelectedExternalOrder = order(),
+    { done = jest.fn(async (_orderId: string) => undefined) as Done | null, settle = true }: { done?: Done | null; settle?: boolean } = {}
+  ) {
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider client={client}>
+        <OrderDetails
+          order={selected}
+          onRecheckOrderFacts={resolvedRecheck()}
+          {...(done ? { onUndoFulfilmentDone: done } : {})}
+        />
+      </QueryClientProvider>
+    );
+    await user.click(screen.getByRole("button", { name: "Details" }));
+    if (settle) await waitFor(() => expect(screen.queryByTestId("order-details-loading")).toBeNull());
+    return { user, done };
+  }
+
+  /** Opens the panel over a fulfil movement, then the dialog, and waits for the undo read. */
+  async function openUndoDialog(done?: Done) {
+    const opened = await openUndoPanel(order(), done ? { done } : {});
+    await opened.user.click(undoButton()!);
+    await waitFor(() => expect(within(undoDialog()).queryByTestId("undo-fulfilment-loading")).toBeNull());
+    return opened;
+  }
+
+  describe("shown", () => {
+    it("a loaded reply listing a fulfil movement: 'Undo fulfilment…' after Check again in the footer, outline and 44 px like it", async () => {
+      await openUndoPanel();
+      const button = undoButton();
+      expect(button).not.toBeNull();
+      expect(button).toHaveClass("min-h-[44px]");
+      // The same variant and size as Check again (outline, sm), so the same classes.
+      expect(button!.className).toBe(checkAgain().className);
+      expect(within(footer()).getAllByRole("button").map((b) => b.textContent)).toEqual(["Check again", UNDO_BUTTON]);
+      // Showing it reads nothing new: only the panel's explain read.
+      expect(undoReads()).toHaveLength(0);
+      expect(explainCalls()).toHaveLength(1);
+    });
+
+    it("a fulfil movement among others, recorded or worked out from the log", async () => {
+      answers = [
+        ok(
+          makeExplainReply({
+            orderId: "ord-1",
+            movements: [
+              makeExplainMovement({ batchId: "b-1", path: "cart" }),
+              makeExplainMovement({ batchId: "b-2", path: "fulfil", pathSource: "derived" }),
+              makeExplainMovement({ batchId: "b-3", path: "put-back" }),
+            ],
+          })
+        ),
+      ];
+      await openUndoPanel();
+      expect(undoButton()).not.toBeNull();
+    });
+
+    it("a refetch (Check again) keeps it while the list stays on screen", async () => {
+      const { user } = await openUndoPanel();
+      const next = held(ok(makeExplainReply({ orderId: "ord-1", movements: [FULFIL] })));
+      answers = [next.answer];
+      await user.click(checkAgain());
+      expect(within(takenOut()).getByTestId("order-details-movements")).toBeInTheDocument();
+      expect(undoButton()).not.toBeNull();
+      next.release();
+      await waitFor(() => expect(checkAgain()).toBeEnabled());
+      expect(undoButton()).not.toBeNull();
+    });
+  });
+
+  describe("hidden", () => {
+    it("while the explain read is loading", async () => {
+      const first = held(ok(makeExplainReply({ orderId: "ord-1", movements: [FULFIL] })));
+      answers = [first.answer];
+      await openUndoPanel(order(), { settle: false });
+      expect(screen.getByTestId("order-details-loading")).toBeInTheDocument();
+      expect(undoButton()).toBeNull();
+      first.release();
+      await waitFor(() => expect(undoButton()).not.toBeNull());
+    });
+
+    it.each<[string, Answer]>([
+      ["a 503", refused(503, { code: "EXPLAIN_UNAVAILABLE" })],
+      ["a 404 with no code (no explain route)", refused(404)],
+      ["a 404 NOT_FOUND", refused(404, { code: "NOT_FOUND" })],
+      ["a 401 (session ended)", refused(401, {})],
+      ["a 200 that is not an explain reply", ok({ scope: "ok", movements: "nope" })],
+    ])("when the read failed: %s", async (_label, answer) => {
+      answers = [answer];
+      await openUndoPanel();
+      expect(undoButton()).toBeNull();
+    });
+
+    it("when the reply is truncated (too many movements: explain cannot say what was taken out)", async () => {
+      answers = [ok({ ...makeTruncatedExplainReply({ orderId: "ord-1" }), movements: [FULFIL] })];
+      await openUndoPanel();
+      expect(panelText()).toContain(TOO_MANY);
+      expect(undoButton()).toBeNull();
+    });
+
+    it.each<[string]>([["cart"], ["admin-linked"], ["adjust"], ["put-back"], ["unknown"], ["teleport"]])(
+      "with no fulfil movement: only '%s'",
+      async (pathName) => {
+        answers = [ok(makeExplainReply({ orderId: "ord-1", movements: [makeExplainMovement({ path: pathName as ExplainMovement["path"] })] }))];
+        await openUndoPanel();
+        expect(within(takenOut()).getByTestId("order-details-movements")).toBeInTheDocument();
+        expect(undoButton()).toBeNull();
+      }
+    );
+
+    it("with no movements at all", async () => {
+      answers = [ok(makeExplainReply({ orderId: "ord-1", movements: [] }))];
+      await openUndoPanel();
+      expect(undoButton()).toBeNull();
+    });
+
+    it("[R2-3] when the reply is ANOTHER order's, even with a fulfil movement", async () => {
+      answers = [ok(makeExplainReply({ orderId: "ord-2", movements: [FULFIL] }))];
+      await openUndoPanel();
+      expect(undoButton()).toBeNull();
+    });
+
+    it("when a refetch fails (FV-5 (b)): the failure replaces the list, and the button goes with it", async () => {
+      const { user } = await openUndoPanel();
+      expect(undoButton()).not.toBeNull();
+      answers = [refused(503, { code: "EXPLAIN_UNAVAILABLE" })];
+      await user.click(checkAgain());
+      await waitFor(() => expect(within(takenOut()).getByText(LOAD_FAILED)).toBeInTheDocument());
+      expect(undoButton()).toBeNull();
+    });
+
+    it("when the host wired no rebuild (no onUndoFulfilmentDone): nothing would rebuild the cart", async () => {
+      await openUndoPanel(order(), { done: null });
+      expect(within(takenOut()).getByTestId("order-details-movements")).toBeInTheDocument();
+      expect(undoButton()).toBeNull();
+      expect(footer().textContent).not.toContain(UNDO_BUTTON);
+    });
+  });
+
+  describe("what it opens", () => {
+    it("the shared dialog for THIS order: its own read of the order, the title with the number; nothing sent, nothing rebuilt", async () => {
+      const { done } = await openUndoDialog();
+      expect(undoReads()).toHaveLength(1);
+      // The title, then the store's badge (the dialog's own header).
+      expect(within(undoDialog()).getByRole("heading", { name: /^Undo fulfilment — #9001\b/ })).toBeInTheDocument();
+      expect(within(undoDialog()).getByText("Widget 10mg — 3 back to Main")).toBeInTheDocument();
+      expect(posts()).toHaveLength(0);
+      expect(done).not.toHaveBeenCalled();
+    });
+
+    it("[host='workbench'] Confirm sends ONE ledger-checked POST with the workbench's notes; a DONE undo hands the order's id to the rebuild, once", async () => {
+      const done: Done = jest.fn(async (_orderId: string) => undefined);
+      await openUndoDialog(done);
+      fireEvent.click(within(undoDialog()).getByRole("button", { name: "Put back 3 units" }));
+      await waitFor(() => expect(screen.getByTestId("undo-fulfilment-result")).toHaveTextContent("Put back 3 units."));
+      expect(posts()).toHaveLength(1);
+      const body = JSON.parse(String((posts()[0][1] as RequestInit).body));
+      expect(body).toEqual({
+        items: [{ itemId: "l-1", productId: 501, quantity: 3, locationId: 1, expectedUnits: 3 }],
+        notes: "Undone from the workbench",
+        expect: "ledger",
+      });
+      expect(done).toHaveBeenCalledTimes(1);
+      expect(done).toHaveBeenCalledWith("ord-1");
+    });
+
+    it.each<[string, Answer]>([
+      ["a ledger mismatch (409)", refused(409, { error: "changed", code: "UNDO_LEDGER_MISMATCH" })],
+      ["a cancelled order (400)", refused(400, { error: "cancelled", code: "ORDER_CANCELLED" })],
+      ["a 500 (couldn't tell)", refused(500, {})],
+      ["a 429", refused(429, {})],
+    ])("an undo that is not done never rebuilds: %s", async (_label, answer) => {
+      const done: Done = jest.fn(async (_orderId: string) => undefined);
+      postAnswer = answer;
+      await openUndoDialog(done);
+      fireEvent.click(within(undoDialog()).getByRole("button", { name: "Put back 3 units" }));
+      await waitFor(() => expect(screen.getByTestId("undo-fulfilment-result")).toBeInTheDocument());
+      expect(posts()).toHaveLength(1);
+      expect(done).not.toHaveBeenCalled();
+    });
+
+    it("a rebuild while it is open (a new selection: the explain read loads again, the button goes) keeps the dialog and its result", async () => {
+      const done: Done = jest.fn(async (_orderId: string) => {
+        // The page's rebuild is a new selection of the same order.
+        act(() => {
+          useWorkbench.setState((s) => ({ selectionSeq: s.selectionSeq + 1 }));
+        });
+      });
+      const next = held(ok(makeExplainReply({ orderId: "ord-1", movements: [FULFIL] })));
+      await openUndoDialog(done);
+      const seq = useWorkbench.getState().selectionSeq;
+      answers = [next.answer];
+      fireEvent.click(within(undoDialog()).getByRole("button", { name: "Put back 3 units" }));
+      await waitFor(() => expect(done).toHaveBeenCalledTimes(1));
+      // The new selection's explain read is out (and held): the panel shows its skeleton behind the dialog.
+      await waitFor(() => expect(client.getQueryCache().find({ queryKey: ["workbench-explain", "ord-1", seq + 1] })).toBeDefined());
+      expect(screen.getByTestId("order-details-loading")).toBeInTheDocument();
+      // (The panel sits under the modal, aria-hidden, so its footer is read by text.)
+      expect(footer().textContent).not.toContain(UNDO_BUTTON);
+      expect(screen.getByTestId("undo-fulfilment-result")).toHaveTextContent("Put back 3 units.");
+      expect(undoDialog()).toBeInTheDocument();
+      next.release();
+      await waitFor(() => expect(screen.queryByTestId("order-details-loading")).toBeNull());
+      expect(footer().textContent).toContain(UNDO_BUTTON);
+      expect(screen.getByTestId("undo-fulfilment-result")).toHaveTextContent("Put back 3 units.");
     });
   });
 });

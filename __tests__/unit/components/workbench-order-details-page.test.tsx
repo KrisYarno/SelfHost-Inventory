@@ -808,3 +808,398 @@ describe("[FR3 FD2-3] a cancelled order, then a SUCCESSFUL re-check answering 'p
     expect(completeButton()).toBeDisabled();
   });
 });
+
+// ===========================================================================
+// Undo fulfilment M3 (plan 2026-12-07-undo-fulfilment REV 1.4, U-7 as amended
+// by UF-G1R-3 + UF-OCR-3): THE PAGE'S REBUILD AFTER A DONE UNDO.
+//
+//   - BOTH render sites hand the list `onUndoFulfilmentDone`;
+//   - the order: the products are re-read and AWAITED before the order read
+//     (`refetchExternalOrder({ quiet: true })`) goes out;
+//   - `true`: "The cart was rebuilt from the order.", plus "Removed from the
+//     cart: {lines}." naming the lines added by hand (none: no clause);
+//   - `false`: the order's facts are re-checked (`recheckOrderFacts`), so the
+//     changed-since-open refusal shows at once, and NO toast (quiet);
+//   - `"stale"`: nothing; another order selected (or the order cleared, or an
+//     open in flight) meanwhile: nothing;
+//   - the rebuilt cart reflects the stock AFTER the undo: a product the
+//     fulfilment emptied shows its restored quantity (the products read
+//     changes between calls);
+//   - S1R-b FR3, untouched: a rebuild whose deduction read is unknown keeps
+//     a fully taken out order refused.
+//
+// The products hook is swapped, for these cases only, for a stub whose rows
+// change when its `refetch` lands (`useSyncExternalStore`, so the page
+// re-renders with them as it does with react-query's).
+// ===========================================================================
+
+describe("[M3, U-7] the page's rebuild after a done undo (onUndoFulfilmentDone)", () => {
+  type UndoDone = (orderId: string) => Promise<void>;
+  type Toasts = jest.Mock & Record<"error" | "success" | "info" | "warning" | "message", jest.Mock>;
+  const toastMock = () => (jest.requireMock("sonner") as { toast: Toasts }).toast;
+  const productsModule = jest.requireMock("@/hooks/use-inventory-products") as { useInventoryProducts: (...args: unknown[]) => unknown };
+
+  const REBUILT = "The cart was rebuilt from the order.";
+
+  /** The order before the undo: its one line fully fulfilled, the stock emptied by it. */
+  const ORDER_DONE = {
+    ...ORDER,
+    items: [{ ...(ORDER.items as unknown as Array<Record<string, unknown>>)[0], fulfilledQty: 2 }],
+  } as unknown as ExternalOrder;
+  /** After the undo: the line not packed again (ORDER, fulfilledQty 0). */
+  const ORDER_UNDONE = ORDER;
+  const ORDER_2 = { ...ORDER, id: "ord-2", orderNumber: "9002", externalId: "9002" } as unknown as ExternalOrder;
+
+  const rowsAt = (quantity: number) =>
+    [{ id: 501, name: "Widget 10mg", currentQuantity: quantity }] as unknown as ProductWithQuantity[];
+  const STOCK_BEFORE = rowsAt(0);
+  const STOCK_AFTER = rowsAt(2);
+
+  /** What the order's open read: fully taken out (Done, view only). */
+  const FULL_OPENED: OrderDeduction = {
+    state: "full",
+    reasons: [],
+    orderedUnits: 2,
+    takenUnits: 2,
+    owedUnits: 0,
+    elsewhereUnits: 0,
+    elsewhereByProduct: {},
+    untrackedLines: 0,
+  };
+  /** What the queue reads after the undo: nothing taken out, 2 to pack. */
+  const NONE_AFTER = makeQueueDeduction({ state: "none", orderedUnits: 2, takenUnits: 0, elsewhereUnits: 0 });
+
+  // -- The products stub --
+  const stock = { rows: STOCK_BEFORE, listeners: new Set<() => void>() };
+  const setStockRows = (rows: ProductWithQuantity[]) => {
+    stock.rows = rows;
+    stock.listeners.forEach((listener) => listener());
+  };
+  let productsRefetch: jest.Mock<Promise<boolean>, []>;
+  /** Each products re-read in flight; `land(rows)` puts the new rows on screen, then resolves it. */
+  let productsReads: Array<{ land: (rows: ProductWithQuantity[]) => Promise<void> }>;
+  function useProductsStub() {
+    const data = React.useSyncExternalStore(
+      (listener) => {
+        stock.listeners.add(listener);
+        return () => {
+          stock.listeners.delete(listener);
+        };
+      },
+      () => stock.rows
+    );
+    return { data, isLoading: false, isPlaceholderData: false, isSuccess: true, isFetching: false, isError: false, refetch: productsRefetch };
+  }
+
+  // -- The network: the order read and the queue (deduction) read --
+  let orderAnswer: (url: string) => Promise<Response>;
+  let queueAnswer: () => Promise<Response>;
+  const orderReads = () => fetchMock.mock.calls.filter(([u]) => String(u).startsWith("/api/orders/external/"));
+
+  let spy: jest.SpyInstance;
+  beforeEach(() => {
+    stock.rows = STOCK_BEFORE;
+    stock.listeners.clear();
+    productsReads = [];
+    productsRefetch = jest.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          productsReads.push({
+            land: async (rows) => {
+              await act(async () => {
+                setStockRows(rows);
+                resolve(true);
+              });
+            },
+          });
+        })
+    );
+    spy = jest.spyOn(productsModule, "useInventoryProducts").mockImplementation(useProductsStub);
+    orderAnswer = async (url) =>
+      url === "/api/orders/external/ord-1" ? okResponse(ORDER_UNDONE) : okResponse(ORDER_2);
+    queueAnswer = async () => replyWith(NONE_AFTER);
+    fetchMock = jest.fn(async (input: unknown) => {
+      const url = String(input);
+      if (url.startsWith("/api/workbench/queue")) return queueAnswer();
+      if (url.startsWith("/api/orders/external/")) return orderAnswer(url);
+      return okResponse({});
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+    // The order as it stood when the undo was done: Done, the cart empty.
+    act(() => {
+      useWorkbench.getState().clearOrder();
+      useWorkbench.getState().selectExternalOrder(ORDER_DONE, STOCK_BEFORE, 1, FULL_OPENED);
+    });
+  });
+
+  afterEach(() => {
+    spy.mockRestore();
+  });
+
+  /** The page's handler, as the list was last handed it. */
+  const undoDone = (): UndoDone => {
+    const latest = listRenders[listRenders.length - 1];
+    const handler = (latest?.props as ListProps & { onUndoFulfilmentDone?: UndoDone }).onUndoFulfilmentDone;
+    if (!handler) throw new Error("the list was not handed onUndoFulfilmentDone");
+    return handler;
+  };
+  const settle = async () => {
+    for (let i = 0; i < 6; i += 1) await flush();
+  };
+  const toastCalls = () => {
+    const t = toastMock();
+    return [t, t.error, t.success, t.info, t.warning, t.message].reduce((n, fn) => n + fn.mock.calls.length, 0);
+  };
+
+  /** Renders the page, then calls the handler for ord-1 (the panel's dialog just reported a done undo). */
+  async function undoneOnPage() {
+    renderPage();
+    await flush();
+    expect(refusalNow()).toBe(ALREADY_DONE);
+    jest.clearAllMocks();
+    let state!: { settled: boolean; rejected: boolean };
+    act(() => {
+      state = track(undoDone()("ord-1"));
+    });
+    return state;
+  }
+
+  it.each<[string, number, boolean]>([
+    ["the desktop Order Panel", 1024, true],
+    ["the phone, above the products", 375, false],
+  ])("[threading] %s (%i px) hands the list onUndoFulfilmentDone, the page's rebuild", async (_label, width, inPanel) => {
+    setWidth(width);
+    renderPage();
+    await flush();
+    expect(screen.getAllByTestId("to-pack-list-stub")).toHaveLength(1);
+    const latest = listRenders[listRenders.length - 1];
+    expect(latest.inOrderPanel()).toBe(inPanel);
+    const handler = (latest.props as ListProps & { onUndoFulfilmentDone?: UndoDone }).onUndoFulfilmentDone;
+    expect(typeof handler).toBe("function");
+    // Rendering hands it over; nothing calls it.
+    expect(productsRefetch).not.toHaveBeenCalled();
+    // And it is the page's rebuild at this site too: the products are re-read first.
+    act(() => {
+      void handler!("ord-1");
+    });
+    expect(productsRefetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("[order] the products are re-read and AWAITED before the order is: no order read while the stock is out", async () => {
+    const state = await undoneOnPage();
+    expect(productsRefetch).toHaveBeenCalledTimes(1);
+    await settle();
+    expect(orderReads()).toHaveLength(0);
+    expect(queueCalls()).toHaveLength(0);
+    expect(state.settled).toBe(false);
+
+    await productsReads[0].land(STOCK_AFTER);
+    await settle();
+    // Then ONE rebuild: the order and its deduction, side by side, as `refetchExternalOrder` reads them.
+    expect(orderReads().map(([u]) => String(u))).toEqual(["/api/orders/external/ord-1"]);
+    expect(queueCalls().map(([u]) => String(u))).toEqual(["/api/workbench/queue?orderId=ord-1"]);
+    expect(state).toEqual({ settled: true, rejected: false });
+  });
+
+  it("[true] the rebuilt cart reflects the stock AFTER the undo: the product the fulfilment emptied shows its restored quantity; the toast says it was rebuilt, with no 'Removed' clause", async () => {
+    // Before: the line fully fulfilled, the product at 0 here, nothing in the cart.
+    expect(useWorkbench.getState().orderItems).toEqual([]);
+    const state = await undoneOnPage();
+    // Anything that went out early has its answer by now (a build from the old rows would be done).
+    await settle();
+    expect(useWorkbench.getState().orderItems).toEqual([]);
+    await productsReads[0].land(STOCK_AFTER);
+    await settle();
+    expect(state).toEqual({ settled: true, rejected: false });
+
+    const items = useWorkbench.getState().orderItems;
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ quantity: 2, fulfillmentItemId: "l-1", source: "wc-order" });
+    expect(items[0].product).toMatchObject({ id: 501, currentQuantity: 2 });
+    // Never built from the old rows: no "has none in stock here" line.
+    expect(useWorkbench.getState().unmappedExternalItems).toEqual([]);
+    expect(selected()?.orderLines).toEqual([{ itemId: "l-1", name: "Widget 10mg", quantity: 2, skippedClass: null }]);
+    // The known deduction lifts Done.
+    expect(refusalNow()).toBeNull();
+
+    const t = toastMock();
+    expect(t.info).toHaveBeenCalledTimes(1);
+    expect(t.info).toHaveBeenCalledWith(REBUILT);
+    expect(toastCalls()).toBe(1);
+  });
+
+  it("[true] with lines added by hand: the toast names them ('Removed from the cart: …'), and they are gone", async () => {
+    act(() => {
+      useWorkbench.getState().addItem({ id: 601, name: "Extra A", currentQuantity: 5 } as unknown as ProductWithQuantity, 1, "manual");
+      useWorkbench.getState().addItem({ id: 602, name: "Extra B 5mg", currentQuantity: 5 } as unknown as ProductWithQuantity, 2, "manual");
+    });
+    expect(useWorkbench.getState().orderItems.map((item) => item.product.name)).toEqual(["Extra A", "Extra B 5mg"]);
+    await undoneOnPage();
+    await productsReads[0].land(STOCK_AFTER);
+    await settle();
+
+    expect(useWorkbench.getState().orderItems.map((item) => item.product.name)).toEqual(["Widget 10mg"]);
+    const t = toastMock();
+    expect(t.info).toHaveBeenCalledTimes(1);
+    expect(t.info).toHaveBeenCalledWith(`${REBUILT} Removed from the cart: Extra A, Extra B 5mg.`);
+    expect(toastCalls()).toBe(1);
+  });
+
+  it("[false] the order read fails: the order's facts are re-checked, so the changed-since-open refusal shows at once; NO toast (quiet), the cart untouched", async () => {
+    orderAnswer = async () => ({ ok: false, status: 500, json: async () => ({}) }) as unknown as Response;
+    const before = useWorkbench.getState();
+    const state = await undoneOnPage();
+    await productsReads[0].land(STOCK_AFTER);
+    await settle();
+    expect(state).toEqual({ settled: true, rejected: false });
+
+    // The rebuild's own deduction read, then the re-check's: the same read, once more, after the order read failed.
+    expect(orderReads()).toHaveLength(1);
+    expect(queueCalls().map(([u]) => String(u))).toEqual([
+      "/api/workbench/queue?orderId=ord-1",
+      "/api/workbench/queue?orderId=ord-1",
+    ]);
+    const order = fetchMock.mock.calls.findIndex(([u]) => String(u).startsWith("/api/orders/external/"));
+    const lastQueue = fetchMock.mock.calls.map(([u]) => String(u)).lastIndexOf("/api/workbench/queue?orderId=ord-1");
+    expect(lastQueue).toBeGreaterThan(order);
+
+    // Re-stamped onto the same selection: nothing is taken out now, the cart was built from "all taken out".
+    expect(refusalNow()).toBe(CHANGED_SINCE_OPEN);
+    expect(screen.getByText(CHANGED_SINCE_OPEN)).toBeInTheDocument();
+    expect(useWorkbench.getState().selectionSeq).toBe(before.selectionSeq);
+    expect(useWorkbench.getState().orderItems).toBe(before.orderItems);
+    expect(toastCalls()).toBe(0);
+  });
+
+  it("[false] a thrown order read is the same: re-checked, no toast", async () => {
+    orderAnswer = async () => {
+      throw new TypeError("Failed to fetch");
+    };
+    await undoneOnPage();
+    await productsReads[0].land(STOCK_AFTER);
+    await settle();
+    expect(queueCalls()).toHaveLength(2);
+    expect(refusalNow()).toBe(CHANGED_SINCE_OPEN);
+    expect(toastCalls()).toBe(0);
+  });
+
+  it("['stale'] the selection moved while the order read was out (same order, a new generation): nothing — no toast, no re-check, no build", async () => {
+    let releaseOrder!: () => void;
+    orderAnswer = () =>
+      new Promise<Response>((resolve) => {
+        releaseOrder = () => resolve(okResponse(ORDER_UNDONE));
+      });
+    const state = await undoneOnPage();
+    await productsReads[0].land(STOCK_AFTER);
+    await settle();
+    expect(orderReads()).toHaveLength(1);
+    act(() => {
+      useWorkbench.getState().invalidateInFlightReads();
+    });
+    const before = useWorkbench.getState();
+    await act(async () => {
+      releaseOrder();
+    });
+    await settle();
+    expect(state).toEqual({ settled: true, rejected: false });
+    expect(queueCalls()).toHaveLength(1);
+    expect(useWorkbench.getState().selectedExternalOrder).toBe(before.selectedExternalOrder);
+    expect(useWorkbench.getState().orderItems).toBe(before.orderItems);
+    expect(refusalNow()).toBe(ALREADY_DONE);
+    expect(toastCalls()).toBe(0);
+  });
+
+  it.each<[string, () => void]>([
+    ["another order was selected", () => useWorkbench.getState().selectExternalOrder(ORDER_2, STOCK_AFTER, 1, OPENED)],
+    ["the order was cleared", () => useWorkbench.getState().clearExternalOrder()],
+  ])("[moved on] %s while the stock was re-read: nothing — no order read, no re-check, no toast", async (_label, moveOn) => {
+    const state = await undoneOnPage();
+    act(() => {
+      moveOn();
+    });
+    const after = useWorkbench.getState();
+    await productsReads[0].land(STOCK_AFTER);
+    await settle();
+    expect(state).toEqual({ settled: true, rejected: false });
+    expect(orderReads()).toHaveLength(0);
+    expect(queueCalls()).toHaveLength(0);
+    expect(useWorkbench.getState().selectedExternalOrder).toBe(after.selectedExternalOrder);
+    expect(useWorkbench.getState().orderItems).toBe(after.orderItems);
+    expect(toastCalls()).toBe(0);
+  });
+
+  it("[moved on] another order selected while the order read was out: its answer is stale, and the new order stands", async () => {
+    let releaseOrder!: () => void;
+    orderAnswer = () =>
+      new Promise<Response>((resolve) => {
+        releaseOrder = () => resolve(okResponse(ORDER_UNDONE));
+      });
+    await undoneOnPage();
+    await productsReads[0].land(STOCK_AFTER);
+    await settle();
+    act(() => {
+      useWorkbench.getState().selectExternalOrder(ORDER_2, STOCK_AFTER, 1, OPENED);
+    });
+    await act(async () => {
+      releaseOrder();
+    });
+    await settle();
+    expect(selected()?.id).toBe("ord-2");
+    expect(queueCalls()).toHaveLength(1);
+    expect(toastCalls()).toBe(0);
+  });
+
+  it("[moved on] an open in flight (the operator's newer choice) when the stock lands: nothing is rebuilt, and the open completes", async () => {
+    let releaseOpen!: () => void;
+    orderAnswer = (url) =>
+      url === "/api/orders/external/ord-2"
+        ? new Promise<Response>((resolve) => {
+            releaseOpen = () => resolve(okResponse(ORDER_2));
+          })
+        : Promise.resolve(okResponse(ORDER_UNDONE));
+    await undoneOnPage();
+    const latest = listRenders[listRenders.length - 1];
+    const open = (latest.props as ListProps & { onOrderSelected?: (id: string, n: string) => void }).onOrderSelected!;
+    act(() => {
+      void open("ord-2", "9002");
+    });
+    await settle();
+    expect(orderReads().map(([u]) => String(u))).toEqual(["/api/orders/external/ord-2"]);
+    await productsReads[0].land(STOCK_AFTER);
+    await settle();
+    // ord-1 is still the selection, but it is being replaced: no rebuild of it.
+    expect(orderReads().map(([u]) => String(u))).toEqual(["/api/orders/external/ord-2"]);
+    await act(async () => {
+      releaseOpen();
+    });
+    await settle();
+    expect(selected()?.id).toBe("ord-2");
+    expect(toastMock().info).not.toHaveBeenCalled();
+  });
+
+  it("[FR3 keep, untouched] the rebuild's deduction read is unknown (a 503): the cart is rebuilt, but the fully taken out order STAYS refused", async () => {
+    queueAnswer = async () => unavailable503();
+    const keptDeduction = selected()?.deduction;
+    await undoneOnPage();
+    await productsReads[0].land(STOCK_AFTER);
+    await settle();
+
+    // Rebuilt (a new selection, from the stock after the undo) ...
+    expect(useWorkbench.getState().orderItems.map((item) => [item.product.id, item.quantity])).toEqual([[501, 2]]);
+    // ... yet it cannot disprove "all taken out": the deduction and the refusal are kept.
+    expect(selected()?.deduction).toBe(keptDeduction);
+    expect(selected()?.deduction?.state).toBe("full");
+    expect(refusalNow()).toBe(ALREADY_DONE);
+    expect(screen.getByText(ALREADY_DONE)).toBeInTheDocument();
+    expect(completeButton()).toBeDisabled();
+    expect(toastMock().info).toHaveBeenCalledWith(REBUILT);
+  });
+
+  it("[FR3 control] a KNOWN deduction in the rebuild lifts the refusal (the keep is only for an unknown one)", async () => {
+    await undoneOnPage();
+    await productsReads[0].land(STOCK_AFTER);
+    await settle();
+    expect(selected()?.deduction?.state).toBe("none");
+    expect(refusalNow()).toBeNull();
+  });
+});

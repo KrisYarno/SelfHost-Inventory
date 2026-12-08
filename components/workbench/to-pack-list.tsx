@@ -136,6 +136,13 @@ interface ToPackListProps {
    * re-reads only what was taken out.
    */
   onRecheckOrderFacts?: (orderId: string) => Promise<boolean>;
+  /**
+   * Undo fulfilment M3 (plan 2026-12-07-undo-fulfilment U-7, UF-G1R-3): the
+   * page's rebuild after a done undo from the Order details panel, handed
+   * through as `onRecheckOrderFacts` is. Optional: without it the panel
+   * offers no "Undo fulfilment…".
+   */
+  onUndoFulfilmentDone?: (orderId: string) => Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -298,6 +305,7 @@ export function ToPackList({
   stockFailed,
   onRetryStock,
   onRecheckOrderFacts,
+  onUndoFulfilmentDone,
 }: ToPackListProps) {
   const [search, setSearch] = useState("");
   // Today's selector timing (R2-15): the list waits 300 ms after the last key.
@@ -416,6 +424,7 @@ export function ToPackList({
                 key={selectedOrder.id}
                 order={selectedOrder}
                 onRecheckOrderFacts={onRecheckOrderFacts}
+                onUndoFulfilmentDone={onUndoFulfilmentDone}
               />
             </div>
           </div>
