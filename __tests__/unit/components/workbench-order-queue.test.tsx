@@ -117,6 +117,8 @@ describe("F3 PANEL-1 (Kris P-1) — the Order Queue starts collapsed when nothin
     expectExpanded();
     expect(queueInput()).toHaveValue("C-300");
     expect(screen.getByRole("button", { name: /Add/ })).toBeEnabled();
+    // FD1-3: nothing was added on collapse (the first Add would set the reference, not the queue).
+    expect(useWorkbench.getState().orderReference).toBe("");
     expect(useWorkbench.getState().orderQueue).toEqual([]);
   });
 

@@ -43,6 +43,7 @@ import {
   makeQueueListReply,
   makeQueueRow,
 } from "../../fixtures/workbench-queue";
+import { dropsAutoMinHeight, shrinkableChildren, utilityOf } from "../../support/flex-shrink";
 
 // ---------------------------------------------------------------------------
 // The queue hooks, as typed states per view
@@ -377,16 +378,13 @@ describe("M3-3 (G1-9, OC-3) — the list scrolls inside a bounded region", () =>
     Array.from(root.querySelectorAll("*")).filter((el) =>
       el.getAttribute("class")?.split(/\s+/).some((c) => /(^|:)overflow(-y)?-(auto|scroll)$/.test(c)),
     );
-  // CR-5: in the flex column only the region may shrink. Any other direct child
-  // of the list root with `min-h-0` or an overflow class (which drops its
-  // automatic minimum height to 0) could be squeezed below its content: the
-  // header, search or Find any order would then clip instead of staying whole.
-  const shrinkableSiblingsOfRegion = (root: Element) =>
-    Array.from(root.children).filter(
-      (el) =>
-        el !== region() &&
-        el.getAttribute("class")?.split(/\s+/).some((c) => /(^|:)(min-h-0|overflow(-[xy])?-(auto|scroll|hidden|clip))$/.test(c)),
-    );
+  // CR-5 (FD1-1/FD1-5): in the flex column only the region may shrink. Any
+  // other direct child of the list root that loses its automatic minimum
+  // height (an explicit min-h, a non-visible overflow, truncate, line-clamp,
+  // contain, an inline style: see __tests__/support/flex-shrink.ts) could be
+  // squeezed below its content, so the header, search or Find any order would
+  // clip instead of staying whole.
+  const shrinkableSiblingsOfRegion = (root: Element) => shrinkableChildren(root, region());
 
   it("phone 55dvh; the desktop panel fills the free space (no cap, a 12rem floor); the header, search and Find any order sit above it", () => {
     renderList();
@@ -395,8 +393,11 @@ describe("M3-3 (G1-9, OC-3) — the list scrolls inside a bounded region", () =>
     const listRoot = region().parentElement as HTMLElement;
     expect(listRoot).toHaveClass("space-y-2", "md:flex", "md:min-h-0", "md:flex-col");
     expect(scrollersUnder(listRoot)).toEqual([region()]);
-    expect(listRoot.children.length).toBeGreaterThan(1);
+    // The header row, the search and the region.
+    expect(listRoot.children).toHaveLength(3);
     expect(shrinkableSiblingsOfRegion(listRoot)).toEqual([]);
+    // FD1-4: the region is the one child that must stay shrinkable.
+    expect(region()).not.toHaveClass("shrink-0", "md:shrink-0");
     expect(region()).toContainElement(orderRow());
     for (const above of [
       screen.getByPlaceholderText("Search order number"),
@@ -444,8 +445,40 @@ describe("M3-3 (G1-9, OC-3) — the list scrolls inside a bounded region", () =>
     expect(screen.getByRole("button", { name: "Retry loading stock" })).toBeInTheDocument();
     const listRoot = region().parentElement as HTMLElement;
     expect(scrollersUnder(listRoot)).toEqual([region()]);
+    // The header row, the search, the stock-failed line, the truncated line and the region.
+    expect(listRoot.children).toHaveLength(5);
     expect(shrinkableSiblingsOfRegion(listRoot)).toEqual([]);
     for (const row of ["8001", "8002", "7001"]) expect(region()).toContainElement(orderRow(row));
+  });
+});
+
+describe("PANEL-1 FD1-1 — the shrink check catches every way a class drops a flex item's automatic minimum height", () => {
+  it.each([
+    "min-h-0", "md:min-h-0", "md:!min-h-0", "min-h-[44px]", "min-h-px", "md:min-h-[0px]", "max-lg:min-h-11",
+    "overflow-hidden", "overflow-y-auto", "md:overflow-x-clip", "overflow-scroll",
+    "truncate", "md:truncate", "line-clamp-2", "contain-strict",
+    "[overflow:hidden]", "md:[min-height:0]", "data-[state=active]:overflow-hidden",
+  ])("flags %s", (token) => {
+    expect(dropsAutoMinHeight(utilityOf(token))).toBe(true);
+  });
+
+  it.each(["flex", "md:flex", "shrink-0", "flex-1", "basis-48", "h-10", "max-h-[55dvh]", "md:max-h-none", "overflow-visible", "line-clamp-none", "space-y-2", "data-[state=active]:flex"])(
+    "passes %s",
+    (token) => {
+      expect(dropsAutoMinHeight(utilityOf(token))).toBe(false);
+    },
+  );
+
+  it("an inline style counts; the allowed child never does", () => {
+    const root = document.createElement("div");
+    const keep = document.createElement("div");
+    keep.className = "overflow-y-auto md:min-h-48";
+    const styled = document.createElement("p");
+    styled.setAttribute("style", "min-height: 0");
+    const plain = document.createElement("p");
+    plain.className = "text-xs text-muted-foreground";
+    root.append(plain, styled, keep);
+    expect(shrinkableChildren(root, keep)).toEqual([styled]);
   });
 });
 
